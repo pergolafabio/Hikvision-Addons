@@ -59,6 +59,17 @@ def _generate_config_with_shared_availability(entity: Discoverable) -> dict[str,
 # The library only supports a separate availability topic for each entity
 Discoverable.generate_config = _generate_config_with_shared_availability
 
+def _use_tls(config: AppConfig.MQTT) -> bool:
+    """Whether to connect with TLS. Older versions ignored the ssl option, so configurations with ssl enabled on the
+    plain-text port 1883 used to work. Trying TLS there makes the broker drop the connection, so keep it plain"""
+    if not config.ssl:
+        return False
+    if config.port == 1883:
+        logger.warning("MQTT ssl is enabled but port 1883 is the plain-text MQTT port, connecting without TLS. "
+                       "Disable ssl, or set port 8883 to use TLS")
+        return False
+    return True
+
 def get_shared_client(config: AppConfig.MQTT, doorbell_name: str) -> mqtt.Client:
     """Return the connected client of the given doorbell. Raise an OSError if it cannot connect to the broker"""
     if doorbell_name not in _shared_clients:
@@ -69,7 +80,7 @@ def get_shared_client(config: AppConfig.MQTT, doorbell_name: str) -> mqtt.Client
         client.will_set(_availability_topic(doorbell_name), "offline", qos=1, retain=True)
         if config.username:
             client.username_pw_set(config.username, config.password)
-        if config.ssl:
+        if _use_tls(config):
             client.tls_set()
         client.on_connect = _on_connect
         client.on_disconnect = _on_disconnect

@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.0.0-beta.172 - 2026-12-06
+
+### Fix
+
+- No MQTT connection when `ssl` is enabled on the plain-text port 1883, it is now ignored with a warning (#406)
+
 ## 3.0.0-beta.171 - 2026-11-26
 
 ### Fix

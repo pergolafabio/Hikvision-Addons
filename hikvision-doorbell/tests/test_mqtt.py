@@ -310,3 +310,15 @@ class TestUnlockUserName:
 
         mocked_doorbell.get_user_name.assert_not_called()
         mocked_doorbell.get_card_employee_no.assert_not_called()
+
+
+@pytest.mark.parametrize("ssl,port,expected", [
+    (False, 1883, False),
+    (None, 1883, False),
+    (True, 1883, False),  # ssl on the plain-text port used to work, since the option was ignored
+    (True, 8883, True),
+    (False, 8883, False),
+])
+def test_tls_is_not_used_on_the_plain_text_port(ssl, port, expected):
+    from mqtt import _use_tls
+    assert _use_tls(AppConfig.MQTT(host="localhost", port=port, ssl=ssl)) is expected
