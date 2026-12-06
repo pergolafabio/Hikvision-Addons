@@ -1,11 +1,12 @@
 import asyncio
+import json
 from ctypes import c_void_p
 import pytest
 from pytest_mock import MockerFixture
 from config import AppConfig
 from doorbell import DeviceType, Doorbell, Registry
-from mqtt import DEVICE_TRIGGERS_DEFINITIONS, MQTTHandler, extract_device_info
-from ha_mqtt_discoverable import DeviceInfo
+from mqtt import DEVICE_TRIGGERS_DEFINITIONS, EVENT_ENTITIES, Event, EventInfo, MQTTHandler, extract_device_info
+from ha_mqtt_discoverable import DeviceInfo, Settings
 from paho.mqtt.client import Client
 import xml.etree.ElementTree as ET
 
@@ -46,6 +47,7 @@ def handler(mocked_doorbell: Doorbell, mocker: MockerFixture) -> MQTTHandler:
     mocker.patch("mqtt.Sensor")
     mocker.patch("mqtt.Switch")
     mocker.patch("mqtt.DeviceTrigger")
+    mocker.patch("mqtt.Event", side_effect=lambda *args, **kwargs: mocker.Mock())
 
     # Instantiate the handler
     handler = MQTTHandler(mqtt_config, registry)
@@ -61,6 +63,7 @@ def test_online_sensor_is_created_when_enabled(mocked_doorbell: Doorbell, mocker
     mocker.patch("mqtt.Sensor")
     mocker.patch("mqtt.Switch")
     mocker.patch("mqtt.DeviceTrigger")
+    mocker.patch("mqtt.Event", side_effect=lambda *args, **kwargs: mocker.Mock())
 
     handler = MQTTHandler(AppConfig.MQTT(host="localhost"), registry)
 
@@ -322,3 +325,93 @@ class TestUnlockUserName:
 def test_tls_is_not_used_on_the_plain_text_port(ssl, port, expected):
     from mqtt import _use_tls
     assert _use_tls(AppConfig.MQTT(host="localhost", port=port, ssl=ssl)) is expected
+
+
+def _event_entity(mocker: MockerFixture, event_types: list[str]) -> tuple[Event, Client]:
+    client = Client()
+    publish = mocker.patch.object(client, "publish")
+    device = DeviceInfo(name="Outdoor unit", identifiers="id")
+    info = EventInfo(name="Test event", unique_id="id-test_event", device=device, event_types=event_types)
+    return Event(Settings(mqtt=Settings.MQTT(client=client), entity=info)), publish
+
+
+def test_event_entity_fires_json_payload_without_retain(mocker: MockerFixture):
+    event, publish = _event_entity(mocker, ["ring"])
+    event.write_config()
+    publish.reset_mock()
+
+    event.fire("ring", {"type": "alarm", "device_number": "1"})
+
+    topic, payload = publish.call_args.args
+    assert topic == event.state_topic
+    assert json.loads(payload) == {"type": "alarm", "device_number": "1", "event_type": "ring"}
+    assert publish.call_args.kwargs["retain"] is False
+
+
+def test_event_entity_publishes_config_again_for_a_new_event_type(mocker: MockerFixture):
+    event, publish = _event_entity(mocker, ["ring"])
+    event.write_config()
+    publish.reset_mock()
+
+    event.fire("ring")
+    assert [call.args[0] for call in publish.call_args_list] == [event.state_topic]
+
+    publish.reset_mock()
+    event.fire("Zone 1")
+    topics = [call.args[0] for call in publish.call_args_list]
+    assert topics == [event.config_topic, event.state_topic]
+    config = json.loads(publish.call_args_list[0].args[1])
+    assert config["event_types"] == ["ring", "Zone 1"]
+    assert config["device"]["name"] == "Outdoor unit"
+
+
+def test_device_trigger_is_fired_on_the_event_entity_of_its_category(handler: MQTTHandler, mocked_doorbell: Doorbell, mocker: MockerFixture):
+    mocker.patch("mqtt.extract_device_info", return_value=DeviceInfo(name="Outdoor unit", identifiers="id"))
+    mocker.patch("mqtt.DeviceTrigger")
+    trigger = DEVICE_TRIGGERS_DEFINITIONS[VideoInterComAlarmType.TAMPERING_ALARM]
+
+    handler.handle_device_trigger(mocked_doorbell, trigger, "video_intercom_alarm")
+
+    sensors = handler._sensors[mocked_doorbell]
+    sensors["event_video_intercom_alarm"].fire.assert_called_once_with("tampering_alarm", {"type": "alarm", "subtype": "tampering"})
+    for category in EVENT_ENTITIES.keys() - {"video_intercom_alarm"}:
+        sensors[f"event_{category}"].fire.assert_not_called()
+
+
+def test_device_trigger_without_category_does_not_fire_events(handler: MQTTHandler, mocked_doorbell: Doorbell, mocker: MockerFixture):
+    mocker.patch("mqtt.extract_device_info", return_value=DeviceInfo(name="Outdoor unit", identifiers="id"))
+    mocker.patch("mqtt.DeviceTrigger")
+
+    handler.handle_device_trigger(mocked_doorbell, DEVICE_TRIGGERS_DEFINITIONS[VideoInterComAlarmType.TAMPERING_ALARM])
+
+    for category in EVENT_ENTITIES:
+        handler._sensors[mocked_doorbell][f"event_{category}"].fire.assert_not_called()
+
+
+def test_ringing_is_fired_once_on_the_ring_entity(handler: MQTTHandler, mocked_doorbell: Doorbell):
+    mocked_doorbell._config.snapshot = False
+
+    handler._set_call_state(mocked_doorbell, "ringing")
+    handler._set_call_state(mocked_doorbell, "ringing")
+    handler._set_call_state(mocked_doorbell, "idle")
+
+    handler._sensors[mocked_doorbell]["event_ring"].fire.assert_called_once_with("ringing", None)
+
+
+def test_event_entities_are_created_at_startup(handler: MQTTHandler, mocked_doorbell: Doorbell):
+    for category in EVENT_ENTITIES:
+        handler._sensors[mocked_doorbell][f"event_{category}"].set_availability.assert_called_once_with(True)
+
+
+def test_every_event_entity_has_event_types():
+    # Home Assistant requires at least one event type
+    assert all(event_types for _, _, event_types in EVENT_ENTITIES.values())
+
+
+def test_event_entity_discovery_config(mocker: MockerFixture):
+    event, publish = _event_entity(mocker, ["ringing"])
+    config = event.generate_config()
+    assert event.config_topic == "homeassistant/event/Outdoor-unit/Test-event/config"
+    assert config["event_types"] == ["ringing"]
+    assert config["state_topic"] == event.state_topic
+    assert config["unique_id"] == "id-test_event"

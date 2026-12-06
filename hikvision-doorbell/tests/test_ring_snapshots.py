@@ -50,6 +50,7 @@ class RingSnapshots(unittest.IsolatedAsyncioTestCase):
             self.snapshots.append(door)
 
         obj._publish_call_snapshot = capture
+        obj._fire_event = lambda *args, **kwargs: None
         return obj
 
     async def finish(self, obj):
@@ -96,6 +97,7 @@ class RingSnapshots(unittest.IsolatedAsyncioTestCase):
         async def capture(d):
             self.snapshots.append(d); await blocked.wait()
         obj._publish_call_snapshot = capture
+        obj._fire_event = lambda *args, **kwargs: None
         obj._set_call_state(door, 'ring'); await asyncio.sleep(0)
         obj._set_call_state(door, 'idle'); obj._set_call_state(door, 'ring')
         blocked.set(); await self.finish(obj)

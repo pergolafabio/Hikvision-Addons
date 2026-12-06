@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.0.0-beta.173 - 2026-12-06
+
+### Added
+
+- Event entities: `Ring` (doorbell) and one for each category of events (video intercom alarm, video intercom event, access control alarm, ISAPI alarm, motion detection), fired together with the device triggers
+
 ## 3.0.0-beta.172 - 2026-12-06
 
 ### Fix
