@@ -1034,9 +1034,10 @@ class MQTTInput():
         text_entity = cast(Text, self._sensors[doorbell]['isapi_text'])
         text_entity.set_text(text_string)
         
-        # Decode the HTTP method, URL and request body by splitting the input string
+        # Decode the HTTP method, URL and request body by splitting the input string.
+        # Split only twice, so the body keeps its whitespace (e.g. a name with spaces inside a JSON payload)
         try:
-            http_method, url, *request_body = text_string.split()
+            http_method, url, *request_body = text_string.split(None, 2)
         except ValueError:
             logger.warning(
                 "Invalid ISAPI input (expected format: METHOD URL [BODY]): {}",

@@ -132,13 +132,15 @@ def call_ISAPI(sdk: CDLL, user_id: int, http_method: str, url: str, requestBody:
     # addressof() instead of cast(): cast() links the buffer into its own _objects dict, creating a
     # reference cycle that only the cyclic GC can free. With 2x1MB buffers per call and polling every few
     # seconds that leaked hundreds of MB between GC runs. See GH issue #371.
-    requestUrlBuffer = create_string_buffer(bytes(inUrl, "ascii"))
+    requestUrlBuffer = create_string_buffer(inUrl.encode("utf-8"))
     inputStruct.lpRequestUrl = addressof(requestUrlBuffer)
     inputStruct.dwRequestUrlLen = len(urlSize)
 
-    inputBuffer = create_string_buffer(bytes(requestBody, "ascii"))
+    # The body is UTF-8, so its size in bytes can be larger than its number of characters
+    requestBodyBytes = requestBody.encode("utf-8")
+    inputBuffer = create_string_buffer(requestBodyBytes)
     inputStruct.lpInBuffer = addressof(inputBuffer)
-    inputStruct.dwInBufferSize = len(requestBody)
+    inputStruct.dwInBufferSize = len(requestBodyBytes)
 
     inputStruct.dwSize = sizeof(inputStruct)
 

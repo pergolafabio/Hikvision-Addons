@@ -1,5 +1,5 @@
 
-from ctypes import CDLL, c_char_p, cast
+from ctypes import CDLL, c_char_p, cast, string_at
 import os
 from pathlib import Path
 
@@ -75,3 +75,21 @@ def test_call_ISAPI(sdk: CDLL, doorbell: Doorbell):
 
     assert output is not None
     assert len(response_body) > 1
+
+
+def test_call_ISAPI_sends_the_body_as_utf8(mocker):
+    sdk = mocker.Mock()
+    sent = {}
+
+    def fake_config(user_id, input_struct, output_struct):
+        sent['body'] = string_at(input_struct.lpInBuffer, input_struct.dwInBufferSize)
+        sent['url'] = string_at(input_struct.lpRequestUrl)
+        return True
+
+    sdk.NET_DVR_STDXMLConfig.side_effect = fake_config
+    body = '{"name":"Andreas__Schlüssel alt"}'
+
+    call_ISAPI(sdk, 1, "PUT", "/ISAPI/AccessControl/UserInfo/Modify?format=json", body)
+
+    assert sent['body'] == body.encode('utf-8')
+    assert sent['url'] == b"PUT /ISAPI/AccessControl/UserInfo/Modify?format=json"

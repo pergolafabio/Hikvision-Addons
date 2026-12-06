@@ -40,3 +40,26 @@ def test_init(mock_doorbell: Doorbell, mocker: MockerFixture):
 
     input = MQTTInput(mqtt_config, registry)
     assert input is not None
+
+
+def _send_isapi_text(mocker: MockerFixture, mock_doorbell: Doorbell, text: str):
+    """Run the ISAPI input callback with a fake MQTT message and return the mocked doorbell"""
+    mqtt_input = object.__new__(MQTTInput)
+    mqtt_input._sensors = {mock_doorbell: {'isapi_text': mocker.Mock()}}
+    mocker.patch.object(MQTTInput, '_get_doorbell_from_args', return_value=mock_doorbell)
+    message = mocker.Mock()
+    message.payload = text.encode('utf-8')
+    mock_doorbell._call_isapi.return_value = "ok"
+    mqtt_input._isapi_input_callback(None, mock_doorbell, message)
+    return mock_doorbell
+
+
+def test_isapi_input_keeps_spaces_and_unicode_in_body(mock_doorbell: Doorbell, mocker: MockerFixture):
+    body = '{"UserInfo":{"employeeNo":"00000003","name":"Andreas__Schlüssel alt"}}'
+    doorbell = _send_isapi_text(mocker, mock_doorbell, f'PUT /ISAPI/AccessControl/UserInfo/Modify?format=json {body}')
+    doorbell._call_isapi.assert_called_once_with('PUT', '/ISAPI/AccessControl/UserInfo/Modify?format=json', body)
+
+
+def test_isapi_input_without_body(mock_doorbell: Doorbell, mocker: MockerFixture):
+    doorbell = _send_isapi_text(mocker, mock_doorbell, 'GET /ISAPI/System/deviceInfo')
+    doorbell._call_isapi.assert_called_once_with('GET', '/ISAPI/System/deviceInfo', '')

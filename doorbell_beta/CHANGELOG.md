@@ -5,6 +5,7 @@
 ### Fix
 
 - No MQTT connection when `ssl` is enabled on the plain-text port 1883, it is now ignored with a warning (#406)
+- ISAPI requests with non-ASCII characters (e.g. umlauts) or spaces in the body failed (#407)
 
 ## 3.0.0-beta.171 - 2026-11-26
 
