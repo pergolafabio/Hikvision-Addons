@@ -11,6 +11,7 @@
 - PUT /ISAPI/VideoIntercom/keyCfg/1 <KeyCfg><id>1</id><module>main</module><callNumber>1</callNumber><enableCallCenter>false</enableCallCenter><templateNo>1</templateNo></KeyCfg>
 - PUT /ISAPI/SecurityCP/control/outputs/0?format=json {"OutputsCtrl":{"switch":"open"}}
 - POST /ISAPI/SecurityCP/status/outputStatus?format=json {"OutputCond":{"maxResults":2,"outputModuleNo":0,"searchID":"1","searchResultPosition":0}}
+- GET /ISAPI/VideoIntercom/PrivilegePasswordStatus
 - POST /ISAPI/AccessControl/UserInfo/Search?format=json {"UserInfoSearchCond":{"searchID":"1","searchResultPosition": 0,"maxResults": 10,"EmployeeNoList":[{"employeeNo":"6"}]}}
 - POST /ISAPI/AccessControl/CardInfo/Search?format=json {"CardInfoSearchCond": {"searchID": "1","maxResults": 10,"searchResultPosition": 0,"EmployeeNoList": [{ "employeeNo": "6" }]}}
 - GET /ISAPI/System/Audio/AudioOut/channels/1
