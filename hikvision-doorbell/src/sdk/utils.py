@@ -4,6 +4,7 @@ from ctypes.wintypes import LPVOID
 from enum import IntEnum
 import os
 import platform
+import re
 from typing import Optional, TypedDict
 from loguru import logger
 from sdk.hcnetsdk import DWORD, LONG, NET_DVR_SETUPALARM_PARAM_V50, NET_DVR_XML_CONFIG_INPUT, NET_DVR_XML_CONFIG_OUTPUT, WORD, NET_DVR_DEVICEINFO_V30, fMessageCallBack
@@ -122,7 +123,9 @@ def call_ISAPI(sdk: CDLL, user_id: int, http_method: str, url: str, requestBody:
     # e.g.: `GET /ISAPI/System/IO/outputs`
     inUrl = f"{http_method} {url}"
 
-    logger.debug("Call ISAPI request method url body: {} {} {} ", http_method, url, requestBody)
+    # Never log the passwords of the users
+    logged_body = re.sub(r'("password"\s*:\s*")(?:[^"\\]|\\.)*', r'\1***', requestBody)
+    logger.debug("Call ISAPI request method url body: {} {} {} ", http_method, url, logged_body)
 
     # Input information
     inputStruct = NET_DVR_XML_CONFIG_INPUT()

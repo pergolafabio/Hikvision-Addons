@@ -17,6 +17,7 @@ from sdk.hcnetsdk import (NET_DVR_JPEGPARA, NET_DVR_DEVICEINFO_V30)
 import xml.etree.ElementTree as ET
 
 from sdk.utils import SDKError
+from user_management import UserManager
 
 _current_instance = None
 
@@ -42,6 +43,7 @@ class MQTTInput():
         self._notice_drafts = {}
         self._scene_sensor_tasks = {}
         self._alarm_sensor_tasks = {}
+        self._user_managers: dict[Doorbell, UserManager] = {}
 
         for doorbell in doorbells.values():
             self._sensors[doorbell] = {}
@@ -485,6 +487,10 @@ class MQTTInput():
                 broadcast_audio_path_text.set_availability(True)
                 _register_reconnect_handler(broadcast_audio_path_text)
                 self._sensors[doorbell]['broadcast_audio_path'] = broadcast_audio_path_text
+
+            # Users, badges and passwords: outdoor stations only, in their own device
+            if doorbell._type is not DeviceType.INDOOR and UserManager.is_supported(doorbell):
+                self._user_managers[doorbell] = UserManager(doorbell, device, config)
 
     def _load_persistent_data(self):
         try:
