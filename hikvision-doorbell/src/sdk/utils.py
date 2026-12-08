@@ -123,8 +123,8 @@ def call_ISAPI(sdk: CDLL, user_id: int, http_method: str, url: str, requestBody:
     # e.g.: `GET /ISAPI/System/IO/outputs`
     inUrl = f"{http_method} {url}"
 
-    # Never log the passwords of the users
-    logged_body = re.sub(r'("password"\s*:\s*")(?:[^"\\]|\\.)*', r'\1***', requestBody)
+    logged_body = re.sub(r'("(?:newPassword|password)"\s*:\s*")(?:[^"\\]|\\.)*',
+                         r'\1***', requestBody, flags=re.IGNORECASE)
     logger.debug("Call ISAPI request method url body: {} {} {} ", http_method, url, logged_body)
 
     # Input information

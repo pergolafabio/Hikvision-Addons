@@ -1,7 +1,6 @@
-"""Manage the users (employee, badge, password and time access) of an outdoor station from Home Assistant.
+"""Manage the users (employee, badges and time access) of an outdoor station from Home Assistant.
 
-All is done with entities, grouped in a separate device `<doorbell> Users`: fill the form (employee number, name,
-badge number, validity period, password), then press a button. Pick a user in the `User` select to load it in the form.
+The entities are grouped on linked child devices and prefixed with `Users -` or `Passwords -`.
 """
 import datetime
 import json
@@ -10,15 +9,19 @@ import xml.etree.ElementTree as ET
 from typing import Any, Callable, Optional
 
 from ha_mqtt_discoverable import DeviceInfo, Settings
-from ha_mqtt_discoverable.sensors import (Button, ButtonInfo, Select, SelectInfo, Sensor, SensorInfo, Text, TextInfo)
+from ha_mqtt_discoverable.sensors import (Button, ButtonInfo, Select, SelectInfo, Sensor, SensorInfo, Switch, SwitchInfo,
+                                          Text, TextInfo)
+from ha_mqtt_discoverable.utils import clean_string
 from loguru import logger
-from paho.mqtt.client import MQTTMessage
+from paho.mqtt.client import MQTT_ERR_SUCCESS, MQTTMessage
 
 from doorbell import Doorbell, sanitize_doorbell_name
 from mqtt import _register_reconnect_handler, get_mqtt_settings
 from sdk.utils import SDKError
 
 URL_PASSWORD_STATUS = "/ISAPI/VideoIntercom/PrivilegePasswordStatus"
+URL_PASSWORD_CAPABILITIES = "/ISAPI/VideoIntercom/PrivilegePasswordCfg/capabilities?format=json"
+URL_PASSWORD_CONFIG = "/ISAPI/VideoIntercom/PrivilegePasswordCfg?format=json"
 URL_CAPABILITIES = "/ISAPI/AccessControl/UserInfo/capabilities?format=json"
 URL_USER_SEARCH = "/ISAPI/AccessControl/UserInfo/Search?format=json"
 URL_USER_SETUP = "/ISAPI/AccessControl/UserInfo/SetUp?format=json"
@@ -26,6 +29,20 @@ URL_USER_DELETE = "/ISAPI/AccessControl/UserInfo/Delete?format=json"
 URL_CARD_SEARCH = "/ISAPI/AccessControl/CardInfo/Search?format=json"
 URL_CARD_RECORD = "/ISAPI/AccessControl/CardInfo/Record?format=json"
 URL_CARD_DELETE = "/ISAPI/AccessControl/CardInfo/Delete?format=json"
+LOCK_LABELS = {"1": "Lock 1", "0": "Lock 2"}
+PASSWORD_TYPE_IDS = {
+    "engineering": 5,
+    "setupAlarm": 6,
+    "householderUnlock": 7,
+    **{f"public{number}": number + 8 for number in range(1, 14)},
+}
+PASSWORD_TYPE_LABELS = {
+    "engineering": "Engineering",
+    "setupAlarm": "Setup alarm",
+    "householderUnlock": "Householder unlock",
+    **{f"public{number}": f"Public {number}" for number in range(1, 14)},
+}
+SELECT_PASSWORD_SLOT = "Select password slot"
 
 NEW_USER = "New user"
 """Option of the `User` select to fill the form with a new user"""
@@ -73,10 +90,9 @@ class UserManager:
         # key: (name, icon)
         "employee_no": ("Employee number", "mdi:identifier"),
         "name": ("Name", "mdi:account"),
-        "card_no": ("Badge number", "mdi:card-account-details"),
-        "valid_from": ("Valid from", "mdi:calendar-start"),
-        "valid_until": ("Valid until", "mdi:calendar-end"),
-        "password": ("Password", "mdi:form-textbox-password"),
+        "card_no": ("Badge numbers (comma-separated)", "mdi:card-account-details"),
+        "valid_from": ("Valid from (when not always valid)", "mdi:calendar-start"),
+        "valid_until": ("Valid until (when not always valid)", "mdi:calendar-end"),
     }
 
     def __init__(self, doorbell: Doorbell, device: DeviceInfo, config) -> None:
@@ -87,46 +103,101 @@ class UserManager:
         """Users of the device by employee number, as of the last refresh"""
         self._cards: dict[str, list[str]] = {}
         """Badge numbers of each employee number, as of the last refresh"""
-        self._loaded_card = ""
-        """Badge the form was loaded with, it is replaced or removed when the field changes"""
-
         name = doorbell._config.name
         prefix = f"{sanitize_doorbell_name(name)}_users"
-        # A separate device, shown as its own section linked to the doorbell
-        self._device = DeviceInfo(name=f"{name} Users", identifiers=f"{device.identifiers}-users",
-                                  via_device=device.identifiers, manufacturer=device.manufacturer, model=device.model)
+        self._device = device
+        parent_identifier = device.identifiers[0] if isinstance(device.identifiers, list) else device.identifiers
+        self._user_device = DeviceInfo(
+            name=f"{name} Users",
+            identifiers=f"{parent_identifier}_users",
+            manufacturer=device.manufacturer,
+            model="User Management",
+            sw_version=device.sw_version,
+            via_device=parent_identifier,
+        )
+        self._password_device = DeviceInfo(
+            name=f"{name} Passwords",
+            identifiers=f"{parent_identifier}_passwords",
+            manufacturer=device.manufacturer,
+            model="Door Password Management",
+            sw_version=device.sw_version,
+            via_device=parent_identifier,
+        )
         self._mqtt_settings = get_mqtt_settings(config, doorbell)
         self._prefix = prefix
+        self._remove_legacy_user_password_entity(device)
 
         self._texts: dict[str, Text] = {}
         for key, (field_name, icon) in self.FIELDS.items():
-            info = TextInfo(name=field_name, unique_id=f"{prefix}_{key}", device=self._device, icon=icon,
-                            default_entity_id=f"{prefix}_{key}", mode="password" if key == "password" else "text")
+            info = TextInfo(name=f"Users - {field_name}", unique_id=f"{prefix}_{key}", device=self._user_device, icon=icon,
+                            default_entity_id=f"{prefix}_{key}")
             self._texts[key] = self._register(Text(self._settings(info), self._text_callback(key)))
 
-        select_info = SelectInfo(name="User", unique_id=f"{prefix}_user", device=self._device, icon="mdi:account-search",
+        select_info = SelectInfo(name="Users - Select user", unique_id=f"{prefix}_user", device=self._user_device, icon="mdi:account-search",
                                  default_entity_id=f"{prefix}_user", options=[NEW_USER])
         self._select = self._register(Select(self._settings(select_info), self._select_callback))
 
-        self._button(f"{prefix}_save", "Save user", "mdi:content-save", self._run(self._save))
-        self._button(f"{prefix}_delete", "Delete user", "mdi:account-remove", self._run(self._delete))
-        self._button(f"{prefix}_refresh", "Refresh users", "mdi:refresh", self._run(self._refresh))
+        self._always_valid = True
+        validity_info = SwitchInfo(name="Users - Always valid", unique_id=f"{prefix}_always_valid",
+                                   device=self._user_device, icon="mdi:calendar-check",
+                                   default_entity_id=f"{prefix}_always_valid")
+        self._always_valid_switch = self._register(
+            Switch(self._settings(validity_info), self._always_valid_callback))
 
-        users_info = SensorInfo(name="Users", unique_id=f"{prefix}_count", device=self._device, icon="mdi:account-group",
+        self._button(f"{prefix}_save", "Users - Save user", "mdi:content-save", self._run(self._save), self._user_device)
+        self._button(f"{prefix}_delete", "Users - Delete user", "mdi:account-remove", self._run(self._delete), self._user_device)
+        self._button(f"{prefix}_refresh", "Users - Refresh users", "mdi:refresh", self._run(self._refresh_users), self._user_device)
+        self._button(f"{prefix}_refresh_passwords", "Passwords - Refresh door password status", "mdi:refresh",
+                     self._run(self._refresh_password_status), self._password_device)
+
+        users_info = SensorInfo(name="Users - Count", unique_id=f"{prefix}_count", device=self._user_device, icon="mdi:account-group",
                                 default_entity_id=f"{prefix}_count")
         self._users_sensor = self._register(Sensor(self._settings(users_info)))
-        result_info = SensorInfo(name="Last result", unique_id=f"{prefix}_last_result", device=self._device,
+        result_info = SensorInfo(name="Users - Last result", unique_id=f"{prefix}_last_result", device=self._user_device,
                                  icon="mdi:information-outline", default_entity_id=f"{prefix}_last_result")
         self._result_sensor = self._register(Sensor(self._settings(result_info)))
 
-        passwords_info = SensorInfo(name="Door passwords", unique_id=f"{prefix}_door_passwords", device=self._device,
+        passwords_info = SensorInfo(name="Passwords - Door password status", unique_id=f"{prefix}_door_passwords", device=self._password_device,
                                     icon="mdi:form-textbox-password", default_entity_id=f"{prefix}_door_passwords")
         self._passwords_sensor = self._register(Sensor(self._settings(passwords_info)))
+
+        self._password_type = ""
+        self._password_options: dict[str, str] = {}
+        self._password_slots: dict[str, dict[str, Any]] = {}
+        self._password_form = {"new_password": "", "remarks": ""}
+        self._password_locks = {"1": False, "0": False}
+        password_select_info = SelectInfo(name="Passwords - Select door password", unique_id=f"{prefix}_password_slot",
+                                          device=self._password_device, icon="mdi:form-textbox-password",
+                                          default_entity_id=f"{prefix}_password_slot", options=[SELECT_PASSWORD_SLOT])
+        self._password_select = self._register(
+            Select(self._settings(password_select_info), self._password_select_callback))
+        password_info = TextInfo(name="Passwords - New door password", unique_id=f"{prefix}_new_door_password",
+                                 device=self._password_device, icon="mdi:form-textbox-password",
+                                 default_entity_id=f"{prefix}_new_door_password", mode="password")
+        self._password_text = self._register(
+            Text(self._settings(password_info), self._password_text_callback))
+        remarks_info = TextInfo(name="Passwords - Remarks", unique_id=f"{prefix}_password_remarks",
+                                device=self._password_device, icon="mdi:note-text",
+                                default_entity_id=f"{prefix}_password_remarks")
+        self._password_remarks = self._register(
+            Text(self._settings(remarks_info), self._password_remarks_callback))
+        for lock_id, label in (("1", "Lock 1"), ("0", "Lock 2")):
+            lock_info = SwitchInfo(name=f"Passwords - {label}", unique_id=f"{prefix}_password_lock_{lock_id}",
+                                   device=self._password_device, icon="mdi:lock",
+                                   default_entity_id=f"{prefix}_password_lock_{lock_id}")
+            self._password_locks[lock_id] = False
+            setattr(self, f"_password_lock_{lock_id}", self._register(
+                Switch(self._settings(lock_info), self._password_lock_callback(lock_id))))
+        self._clear_password_form()
+        self._password_select.select_option(SELECT_PASSWORD_SLOT)
+        self._button(f"{prefix}_save_door_password", "Passwords - Save door password", "mdi:content-save",
+                     self._run(self._save_password_slot), self._password_device)
 
         self._clear_form()
         self._select.select_option(NEW_USER)
         self._result_sensor.set_state("Ready")
-        threading.Thread(target=self._run(self._refresh), daemon=True).start()
+        threading.Thread(target=self._run(self._refresh_users), daemon=True).start()
+        threading.Thread(target=self._run(self._refresh_password_status), daemon=True).start()
 
     @staticmethod
     def is_supported(doorbell: Doorbell) -> bool:
@@ -142,6 +213,7 @@ class UserManager:
     # Entities
 
     def _settings(self, info) -> Settings:
+        info = info.model_copy(update={"entity_category": "config"})
         return Settings(mqtt=self._mqtt_settings, entity=info, manual_availability=True)
 
     def _register(self, entity):
@@ -151,9 +223,21 @@ class UserManager:
         _register_reconnect_handler(entity)
         return entity
 
-    def _button(self, unique_id: str, name: str, icon: str, action: Callable[[], None]) -> None:
-        info = ButtonInfo(name=name, unique_id=unique_id, device=self._device, icon=icon, default_entity_id=unique_id)
+    def _button(self, unique_id: str, name: str, icon: str, action: Callable[[], None],
+                device: Optional[DeviceInfo] = None) -> None:
+        info = ButtonInfo(name=name, unique_id=unique_id, device=device or self._user_device, icon=icon,
+                          default_entity_id=unique_id)
         self._register(Button(self._settings(info), lambda client, user_data, message: action()))
+
+    def _remove_legacy_user_password_entity(self, device: DeviceInfo) -> None:
+        client = self._mqtt_settings.client
+        if client is None:
+            raise UserManagementError("Unable to remove the obsolete user-password entity: MQTT client is unavailable")
+        entity_topic = f"text/{clean_string(device.name)}/{clean_string('Users - Set user password')}"
+        config_topic = f"{self._mqtt_settings.discovery_prefix}/{entity_topic}/config"
+        result = client.publish(config_topic, "", retain=True)
+        if result.rc != MQTT_ERR_SUCCESS:
+            raise UserManagementError("Unable to remove the obsolete user-password entity from MQTT discovery")
 
     def _text_callback(self, key: str):
         def callback(client, user_data, message: MQTTMessage):
@@ -164,16 +248,67 @@ class UserManager:
         option = message.payload.decode("utf-8")
         self._run(lambda: self._load(option))()
 
+    def _always_valid_callback(self, client, user_data, message: MQTTMessage) -> None:
+        payload = message.payload.decode("utf-8")
+        self._run(lambda: self._set_always_valid_from_payload(payload))()
+
+    def _password_select_callback(self, client, user_data, message: MQTTMessage) -> None:
+        option = message.payload.decode("utf-8")
+        self._run(lambda: self._load_password_slot(option))()
+
+    def _password_text_callback(self, client, user_data, message: MQTTMessage) -> None:
+        self._set_password_field("new_password", message.payload.decode("utf-8").strip())
+
+    def _password_remarks_callback(self, client, user_data, message: MQTTMessage) -> None:
+        self._set_password_field("remarks", message.payload.decode("utf-8").strip())
+
+    def _password_lock_callback(self, lock_id: str):
+        def callback(client, user_data, message: MQTTMessage) -> None:
+            payload = message.payload.decode("utf-8")
+            self._run(lambda: self._set_password_lock_from_payload(lock_id, payload))()
+        return callback
+
+    def _set_password_lock_from_payload(self, lock_id: str, payload: str) -> str:
+        if payload not in ("ON", "OFF"):
+            raise UserManagementError(f"Invalid lock value '{payload}'")
+        self._password_locks[lock_id] = payload == "ON"
+        switch = getattr(self, f"_password_lock_{lock_id}")
+        (switch.on if payload == "ON" else switch.off)()
+        return f"{LOCK_LABELS[lock_id]} {'enabled' if payload == 'ON' else 'disabled'}"
+
+    def _set_always_valid_from_payload(self, payload: str) -> str:
+        if payload not in ("ON", "OFF"):
+            raise UserManagementError(f"Invalid Always valid value '{payload}'")
+        self._set_always_valid(payload == "ON")
+        return "Always valid" if self._always_valid else "Date range enabled"
+
+    def _set_always_valid(self, enabled: bool) -> None:
+        self._always_valid = enabled
+        (self._always_valid_switch.on if enabled else self._always_valid_switch.off)()
+
     def _set_field(self, key: str, value: str) -> None:
         self._form[key] = value
-        # Never publish the password, only whether there is one
-        shown = (PASSWORD_MASK if value else "") if key == "password" else value
-        self._texts[key].set_text(shown[:255])
+        self._texts[key].set_text(value[:255])
 
     def _clear_form(self) -> None:
         for key in self.FIELDS:
             self._set_field(key, "")
-        self._loaded_card = ""
+        self._set_always_valid(True)
+
+    def _set_password_field(self, key: str, value: str) -> None:
+        self._password_form[key] = value
+        shown = PASSWORD_MASK if key == "new_password" and value else value
+        entity = self._password_text if key == "new_password" else self._password_remarks
+        entity.set_text(shown[:255])
+
+    def _clear_password_form(self) -> None:
+        self._set_password_field("new_password", "")
+        self._set_password_field("remarks", "")
+        for lock_id in self._password_locks:
+            self._password_locks[lock_id] = False
+            switch = getattr(self, f"_password_lock_{lock_id}", None)
+            if switch is not None:
+                switch.off()
 
     def _run(self, action: Callable[[], None]) -> Callable[[], None]:
         """Run an action, one at a time, and show its result. A failure must not stop the MQTT thread"""
@@ -222,7 +357,7 @@ class UserManager:
     ##################
     # Actions
 
-    def _refresh(self) -> str:
+    def _refresh_users(self) -> str:
         users = self._search(URL_USER_SEARCH, "UserInfoSearch", "UserInfo", {})
         cards: dict[str, list[str]] = {}
         for card in self._search_cards():
@@ -234,29 +369,134 @@ class UserManager:
         self._select._entity.options = options
         self._select.write_config()
         self._select.select_option(self._label(self._users[self._form["employee_no"]]) if self._form["employee_no"] in self._users else NEW_USER)
-        self._refresh_door_passwords()
         self._users_sensor.set_state(len(self._users))
         self._users_sensor.set_attributes({"users": [
             {"employee_no": number, "name": user.get("name"), "badges": self._cards.get(number, []),
+             "always_valid": not bool((user.get("Valid") or {}).get("enable")),
+             "valid_from": format_time((user.get("Valid") or {}).get("beginTime")) if (user.get("Valid") or {}).get("enable") else "",
              "valid_until": format_time((user.get("Valid") or {}).get("endTime")) if (user.get("Valid") or {}).get("enable") else ""}
             for number, user in self._users.items()]})
         return f"{len(self._users)} users"
 
-    def _refresh_door_passwords(self) -> None:
-        """Show which door passwords (engineering, public 1-16...) are configured, the device never returns them"""
+    def _refresh_password_status(self) -> str:
+        """Show which door password slots are configured; password values are not returned by the device"""
         try:
             root = ET.fromstring(self._doorbell._call_isapi("GET", URL_PASSWORD_STATUS))
         except (SDKError, ET.ParseError) as err:
-            logger.debug("Unable to read the door passwords status of {}: {}", self._doorbell._config.name, err)
-            return
+            logger.warning("Unable to read the door password status of {}: {}", self._doorbell._config.name, err)
+            raise UserManagementError("Unable to read door password status") from err
         configured = {}
         for element in root:
             tag = element.tag.split("}")[-1]
             if tag.endswith("Configured") and element.text:
                 configured[tag[:-len("Configured")]] = element.text.strip().lower() == "true"
+        if not configured:
+            raise UserManagementError("The device returned no door password status")
+        slots = {}
+        for info in root.iter():
+            if info.tag.split("}")[-1] != "passwordInfo":
+                continue
+            password_type = info.findtext("{*}passwordType")
+            if not password_type:
+                continue
+            lock_list = info.find("{*}lockIDList")
+            lock_ids = []
+            if lock_list is not None:
+                lock_values = [item.text.strip() for item in lock_list.iter()
+                               if item is not lock_list and item.text and item.text.strip()]
+                if not lock_values and lock_list.text and lock_list.text.strip():
+                    lock_values = [lock_list.text.strip()]
+                lock_ids = [lock_id.strip() for value in lock_values for lock_id in value.split(",") if lock_id.strip()]
+            slots[password_type] = {
+                "locks": [LOCK_LABELS.get(lock_id, f"Lock {lock_id}") for lock_id in lock_ids],
+                "remarks": info.findtext("{*}passwordAlias") or info.findtext("{*}remarks") or "",
+            }
+        self._password_slots = slots
+        self._password_options = {
+            PASSWORD_TYPE_LABELS[name]: name
+            for name in PASSWORD_TYPE_IDS
+            if name in configured
+        }
+        self._password_select._entity.options = [SELECT_PASSWORD_SLOT, *self._password_options]
+        self._password_select.write_config()
+        selected = next((label for label, name in self._password_options.items()
+                         if name == self._password_type), SELECT_PASSWORD_SLOT)
+        if selected == SELECT_PASSWORD_SLOT:
+            self._password_type = ""
+            self._clear_password_form()
+        self._password_select.select_option(selected)
         self._passwords_sensor.set_state(sum(configured.values()))
         self._passwords_sensor.set_attributes({"configured": [name for name, value in configured.items() if value],
-                                               "not_configured": [name for name, value in configured.items() if not value]})
+                                               "not_configured": [name for name, value in configured.items() if not value],
+                                               "slots": [
+                                                   {"password_type": name, "configured": value,
+                                                    **slots.get(name, {"locks": [], "remarks": ""})}
+                                                   for name, value in configured.items()]})
+        return f"{sum(configured.values())} door password slots configured"
+
+    def _load_password_slot(self, option: str) -> str:
+        self._clear_password_form()
+        if option == SELECT_PASSWORD_SLOT:
+            self._password_type = ""
+            self._password_select.select_option(option)
+            return "Select a door password slot"
+        password_type = self._password_options.get(option)
+        if password_type is None:
+            raise UserManagementError(f"Unknown door password slot '{option}', refresh password status")
+        self._password_type = password_type
+        slot = self._password_slots.get(password_type, {})
+        self._set_password_field("remarks", str(slot.get("remarks", "")))
+        locks = slot.get("locks", [])
+        self._set_password_lock_from_payload("1", "ON" if "Lock 1" in locks else "OFF")
+        self._set_password_lock_from_payload("0", "ON" if "Lock 2" in locks else "OFF")
+        self._password_select.select_option(option)
+        return f"Loaded {option}"
+
+    def _save_password_slot(self) -> str:
+        password_type = self._password_type
+        if password_type not in PASSWORD_TYPE_IDS:
+            raise UserManagementError("Select a door password slot first")
+        password = self._password_form["new_password"]
+        if not password:
+            raise UserManagementError("Enter a new 4-6 character door password")
+        remarks = self._password_form["remarks"]
+        lock_ids = [int(lock_id) for lock_id, enabled in self._password_locks.items() if enabled]
+        if not lock_ids:
+            raise UserManagementError("Select at least one lock")
+
+        capabilities = self._isapi("GET", URL_PASSWORD_CAPABILITIES).get("PrivilegePasswordCfg", {})
+        password_types = (capabilities.get("passwordType") or {}).get("@opt")
+        password_range = capabilities.get("newPassword") or {}
+        lock_range = capabilities.get("lockIDList") or {}
+        alias_range = capabilities.get("passwordAlias") or {}
+        if not isinstance(password_types, list):
+            raise UserManagementError("The device returned no supported door password types")
+        try:
+            password_min, password_max = int(password_range["@min"]), int(password_range["@max"])
+            lock_min, lock_max = int(lock_range["@min"]), int(lock_range["@max"])
+            alias_min, alias_max = int(alias_range["@min"]), int(alias_range["@max"])
+        except (KeyError, TypeError, ValueError) as err:
+            raise UserManagementError("The device returned incomplete door password capabilities") from err
+        if PASSWORD_TYPE_IDS[password_type] not in password_types:
+            raise UserManagementError(f"The device does not support {PASSWORD_TYPE_LABELS[password_type]}")
+        if not password_min <= len(password) <= password_max:
+            raise UserManagementError(f"Door password must be {password_min}-{password_max} characters")
+        if not lock_min <= len(lock_ids) <= lock_max:
+            raise UserManagementError(f"Select {lock_min}-{lock_max} locks")
+        if not alias_min <= len(remarks) <= alias_max:
+            raise UserManagementError(f"Remarks must be {alias_min}-{alias_max} characters")
+
+        self._isapi("PUT", URL_PASSWORD_CONFIG, {
+            "PrivilegePasswordCfg": {
+                "passwordType": PASSWORD_TYPE_IDS[password_type],
+                "newPassword": password,
+                "lockIDList": lock_ids,
+                "passwordAlias": remarks,
+            },
+        })
+        self._set_password_field("new_password", "")
+        self._refresh_password_status()
+        return f"Saved {PASSWORD_TYPE_LABELS[password_type]} door password"
 
     @staticmethod
     def _label(user: dict[str, Any]) -> str:
@@ -273,43 +513,46 @@ class UserManager:
             raise UserManagementError(f"Unknown user {employee_no}, refresh the users")
         valid = user.get("Valid") or {}
         limited = bool(valid.get("enable"))
+        self._set_always_valid(not limited)
         self._set_field("employee_no", employee_no)
         self._set_field("name", str(user.get("name", "")))
         self._set_field("valid_from", format_time(valid.get("beginTime")) if limited else "")
         self._set_field("valid_until", format_time(valid.get("endTime")) if limited else "")
-        # The device allows several badges, the form shows the first one
-        self._loaded_card = (self._cards.get(employee_no) or [""])[0]
-        self._set_field("card_no", self._loaded_card)
+        self._set_field("card_no", ", ".join(self._cards.get(employee_no, [])))
         self._select.select_option(option)
         return f"Loaded {option}"
 
     def _save(self) -> str:
         form = self._form
-        employee_no, name, card_no = form["employee_no"], form["name"], form["card_no"]
+        employee_no, name = form["employee_no"], form["name"]
         if not employee_no or not name:
             raise UserManagementError("Employee number and name are required")
-        begin, end = parse_time(form["valid_from"]), parse_time(form["valid_until"])
+        if self._always_valid:
+            begin, end = NO_LIMIT_BEGIN, NO_LIMIT_END
+        else:
+            begin, end = parse_time(form["valid_from"]), parse_time(form["valid_until"])
+            if not begin or not end:
+                raise UserManagementError("Start and end time are required unless Always valid is enabled")
+        card_nos = list(dict.fromkeys(card.strip() for card in form["card_no"].split(",") if card.strip()))
 
         # Start from the user of the device to keep what the form doesn't edit (doors, schedule...)
         user = {key: value for key, value in (self._users.get(employee_no) or {
             "userType": "normal", "doorRight": "1", "RightPlan": [{"doorNo": 1, "planTemplateNo": "1"}]}).items()
             if key not in READ_ONLY_USER_FIELDS}
         user.update({"employeeNo": employee_no, "name": name,
-                     "Valid": {"enable": bool(begin or end), "beginTime": begin or NO_LIMIT_BEGIN,
-                               "endTime": end or NO_LIMIT_END, "timeType": "local"}})
-        if form["password"]:
-            user["password"] = form["password"]
+                     "Valid": {"enable": not self._always_valid, "beginTime": begin,
+                               "endTime": end, "timeType": "local"}})
         self._isapi("PUT", URL_USER_SETUP, {"UserInfo": user})
 
-        if card_no != self._loaded_card:
-            if self._loaded_card:
-                self._isapi("PUT", URL_CARD_DELETE, {"CardInfoDelCond": {"CardNoList": [{"cardNo": self._loaded_card}]}})
-            if card_no:
-                self._isapi("POST", URL_CARD_RECORD, {"CardInfo": {"employeeNo": employee_no, "cardNo": card_no, "cardType": "normalCard"}})
+        existing_cards = self._cards.get(employee_no, [])
+        cards_to_delete = [card for card in existing_cards if card not in card_nos]
+        if cards_to_delete:
+            self._isapi("PUT", URL_CARD_DELETE, {"CardInfoDelCond": {"CardNoList": [{"cardNo": card} for card in cards_to_delete]}})
+        cards_to_add = [card for card in card_nos if card not in existing_cards]
+        for card in cards_to_add:
+            self._isapi("POST", URL_CARD_RECORD, {"CardInfo": {"employeeNo": employee_no, "cardNo": card, "cardType": "normalCard"}})
 
-        # The password is not needed anymore
-        self._set_field("password", "")
-        self._refresh()
+        self._refresh_users()
         self._load(self._label({"employeeNo": employee_no, "name": name}))
         return f"Saved {employee_no} - {name}"
 
@@ -323,5 +566,5 @@ class UserManager:
             self._isapi("PUT", URL_CARD_DELETE, {"CardInfoDelCond": {"CardNoList": cards}})
         self._isapi("PUT", URL_USER_DELETE, {"UserInfoDelCond": {"EmployeeNoList": [{"employeeNo": employee_no}]}})
         self._clear_form()
-        self._refresh()
+        self._refresh_users()
         return f"Deleted {employee_no}"

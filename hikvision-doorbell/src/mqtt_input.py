@@ -488,7 +488,7 @@ class MQTTInput():
                 _register_reconnect_handler(broadcast_audio_path_text)
                 self._sensors[doorbell]['broadcast_audio_path'] = broadcast_audio_path_text
 
-            # Users, badges and passwords: outdoor stations only, in their own device
+            # User and door-password management: outdoor stations only, in linked child devices
             if doorbell._type is not DeviceType.INDOOR and UserManager.is_supported(doorbell):
                 self._user_managers[doorbell] = UserManager(doorbell, device, config)
 
