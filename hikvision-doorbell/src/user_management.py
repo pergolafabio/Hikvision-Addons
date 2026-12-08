@@ -232,12 +232,14 @@ class UserManager:
     def _remove_legacy_user_password_entity(self, device: DeviceInfo) -> None:
         client = self._mqtt_settings.client
         if client is None:
-            raise UserManagementError("Unable to remove the obsolete user-password entity: MQTT client is unavailable")
+            logger.warning("Unable to remove the obsolete user-password entity: MQTT client is unavailable")
+            return
         entity_topic = f"text/{clean_string(device.name)}/{clean_string('Users - Set user password')}"
         config_topic = f"{self._mqtt_settings.discovery_prefix}/{entity_topic}/config"
         result = client.publish(config_topic, "", retain=True)
         if result.rc != MQTT_ERR_SUCCESS:
-            raise UserManagementError("Unable to remove the obsolete user-password entity from MQTT discovery")
+            logger.warning("Unable to remove the obsolete user-password entity from MQTT discovery (MQTT result {})",
+                           result.rc)
 
     def _text_callback(self, key: str):
         def callback(client, user_data, message: MQTTMessage):
