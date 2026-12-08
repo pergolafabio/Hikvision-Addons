@@ -33,3 +33,12 @@ def doorbell(sdk: CDLL):
     yield doorbell
 
     doorbell.logout()
+
+@pytest.fixture(autouse=True)
+def persistent_data_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Never use the real data folder to save the last event of the event entities"""
+    import mqtt
+    path = tmp_path / "data" / "persistent_data.json"
+    monkeypatch.setattr(mqtt, "PERSISTENT_DATA_FILE", str(path))
+    monkeypatch.setattr(mqtt, "RESTORE_LAST_EVENT_DELAY_SECONDS", 3600)
+    return path

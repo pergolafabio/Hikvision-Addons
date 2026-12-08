@@ -415,3 +415,45 @@ def test_event_entity_discovery_config(mocker: MockerFixture):
     assert config["event_types"] == ["ringing"]
     assert config["state_topic"] == event.state_topic
     assert config["unique_id"] == "id-test_event"
+
+
+def test_event_entity_saves_the_last_event(mocker: MockerFixture, persistent_data_file):
+    event, _ = _event_entity(mocker, ["ring"])
+    event.fire("ring", {"type": "alarm"})
+    event.fire("Zone 1")
+
+    saved = json.loads(persistent_data_file.read_text())["Outdoor unit"]["last_events"]["id-test_event"]
+    assert saved["event_type"] == "Zone 1"
+    assert saved["event_types"] == ["ring", "Zone 1"]
+
+
+def test_event_entity_restores_the_last_event_after_a_restart(mocker: MockerFixture):
+    event, _ = _event_entity(mocker, ["ring"])
+    event.fire("ring", {"type": "alarm"})
+
+    restarted, publish = _event_entity(mocker, ["ring"])
+    assert restarted.restore_last_event() is True
+
+    topic, payload = publish.call_args.args
+    assert topic == restarted.state_topic
+    data = json.loads(payload)
+    assert data["event_type"] == "ring" and data["type"] == "alarm" and data["restored"] is True
+    assert data["original_time"]
+    assert publish.call_args.kwargs["retain"] is False
+
+
+def test_event_entity_without_saved_event_restores_nothing(mocker: MockerFixture):
+    event, publish = _event_entity(mocker, ["ring"])
+    assert event.restore_last_event() is False
+    publish.assert_not_called()
+
+
+def test_event_entity_keeps_the_other_persistent_values(mocker: MockerFixture, persistent_data_file):
+    persistent_data_file.parent.mkdir()
+    persistent_data_file.write_text(json.dumps({"Outdoor unit": {"broadcast_audio_path": "/media/a.wav"}}))
+    event, _ = _event_entity(mocker, ["ring"])
+    event.fire("ring")
+
+    saved = json.loads(persistent_data_file.read_text())["Outdoor unit"]
+    assert saved["broadcast_audio_path"] == "/media/a.wav"
+    assert saved["last_events"]["id-test_event"]["event_type"] == "ring"

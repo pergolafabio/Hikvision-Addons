@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.0.0-beta.174 - 2026-12-08
+
+### Fix
+
+- Event entities were `unknown` after restarting the add-on: the last event of each one is now saved in `persistent_data.json` (like the broadcast audio path) and fired again 10 seconds after the start, with the attributes `restored: true` and `original_time`, so the automations can ignore it. The event types learned at runtime are remembered too
+
 ## 3.0.0-beta.173 - 2026-12-06
 
 ### Added

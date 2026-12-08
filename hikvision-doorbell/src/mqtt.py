@@ -29,6 +29,7 @@ import xml.etree.ElementTree as ET
 import json
 import datetime
 import time
+import threading
 
 from sdk.utils import SDKError
 
@@ -54,6 +55,56 @@ class Event(Discoverable[EventInfo]):
             self.write_config()
         payload = {**(attributes or {}), "event_type": event_type}
         self._update_state(json.dumps(payload), retain=False)
+        _save_last_event(self._entity.device.name, self._entity.unique_id, {
+            "event_type": event_type,
+            "attributes": attributes or {},
+            "time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "event_types": self._entity.event_types,
+        })
+
+    def restore_last_event(self) -> bool:
+        """Fire again the last event saved before the restart, so the entity doesn't stay `unknown`.
+        Home Assistant ignores retained event messages, so a normal message is published.
+        The `restored` and `original_time` attributes allow the automations to ignore it. Return whether there was one"""
+        last_event = _load_last_event(self._entity.device.name, self._entity.unique_id)
+        if not last_event or last_event.get("event_type") not in self._entity.event_types:
+            return False
+        payload = {**last_event.get("attributes", {}), "event_type": last_event["event_type"],
+                   "restored": True, "original_time": last_event.get("time")}
+        self._update_state(json.dumps(payload), retain=False)
+        return True
+
+
+PERSISTENT_DATA_FILE = os.path.join("/data" if os.path.exists("/data") else "./data", "persistent_data.json")
+"""Same file of the broadcast audio path. The last event of each event entity is saved in it, under the name of the
+doorbell and the unique id of the entity, so the entities are not `unknown` after a restart"""
+
+RESTORE_LAST_EVENT_DELAY_SECONDS = 10
+"""Home Assistant needs some time to create the entities from the discovery messages, and an event published
+before it subscribes to the topic is lost"""
+
+def _load_persistent_data() -> dict[str, Any]:
+    try:
+        with open(PERSISTENT_DATA_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as err:
+        logger.warning("Unable to read {}: {}", PERSISTENT_DATA_FILE, err)
+        return {}
+
+def _load_last_event(doorbell_name: str, unique_id: str) -> dict[str, Any]:
+    return _load_persistent_data().get(doorbell_name, {}).get("last_events", {}).get(unique_id, {})
+
+def _save_last_event(doorbell_name: str, unique_id: str, last_event: dict[str, Any]) -> None:
+    data = _load_persistent_data()
+    data.setdefault(doorbell_name, {}).setdefault("last_events", {})[unique_id] = last_event
+    try:
+        os.makedirs(os.path.dirname(PERSISTENT_DATA_FILE), exist_ok=True)
+        with open(PERSISTENT_DATA_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    except OSError as err:
+        logger.warning("Unable to save the last event to {}: {}", PERSISTENT_DATA_FILE, err)
 
 
 _mqtt_broker_online = True
@@ -292,12 +343,17 @@ class MQTTHandler(EventHandler):
 
             # Event entities, one for each category of events, fired together with the device triggers
             for category, (event_name, device_class, event_types) in EVENT_ENTITIES.items():
-                event_info = EventInfo(name=event_name, device=device, device_class=device_class, event_types=list(event_types),
-                                       unique_id=f"{device.identifiers}-event_{category}")
+                event_unique_id = f"{device.identifiers}-event_{category}"
+                # Keep the event types learned at runtime, otherwise the discovery config changes at every restart
+                known_types = list(event_types)
+                known_types += [t for t in _load_last_event(device.name, event_unique_id).get("event_types", []) if t not in known_types]
+                event_info = EventInfo(name=event_name, device=device, device_class=device_class, event_types=known_types,
+                                       unique_id=event_unique_id)
                 event_entity = Event(Settings(mqtt=mqtt_settings, entity=event_info, manual_availability=True))
                 event_entity.set_availability(True)
                 _register_reconnect_handler(event_entity)
                 self._sensors[doorbell][f'event_{category}'] = event_entity
+                self._schedule_restore_last_event(event_entity)
 
             # If polling is defined, create a loop to update the call state periodically
 
@@ -398,6 +454,18 @@ class MQTTHandler(EventHandler):
                     com_switch.set_availability(True)
                     _register_reconnect_handler(com_switch)
                     self._sensors[doorbell][f'com_{com_id}'] = com_switch
+
+    @staticmethod
+    def _schedule_restore_last_event(event_entity: Event) -> None:
+        def restore():
+            try:
+                if event_entity.restore_last_event():
+                    logger.info("Restored the last event of {}", event_entity._entity.name)
+            except Exception as err:
+                logger.warning("Unable to restore the last event of {}: {}", event_entity._entity.name, err)
+        timer = threading.Timer(RESTORE_LAST_EVENT_DELAY_SECONDS, restore)
+        timer.daemon = True
+        timer.start()
 
     def _set_call_state(self, doorbell: Doorbell, state: str) -> int:
         """Keep public state values and take one opt-in snapshot per ring edge."""
