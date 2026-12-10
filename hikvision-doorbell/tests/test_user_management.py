@@ -3,7 +3,7 @@ import threading
 
 import pytest
 from ha_mqtt_discoverable import DeviceInfo, Settings
-from ha_mqtt_discoverable.sensors import TextInfo
+from ha_mqtt_discoverable.sensors import SensorInfo, TextInfo
 from paho.mqtt.client import Client
 from paho.mqtt.enums import CallbackAPIVersion
 from pytest_mock import MockerFixture
@@ -11,7 +11,8 @@ from pytest_mock import MockerFixture
 from config import AppConfig
 from doorbell import DeviceType
 from sdk.utils import SDKError
-from user_management import NEW_USER, UserManager, format_time, parse_time
+from user_management import (NEW_USER, PASSWORD_TYPE_IDS, DateTime, DateTimeInfo, UserManager,
+                             format_time, parse_time, to_ha_datetime)
 
 
 PASSWORD_STATUS = """<PrivilegePasswordStatus version="2.0" xmlns="http://www.isapi.org/ver20/XMLSchema">
@@ -93,7 +94,7 @@ def manager(mocker: MockerFixture, device: FakeDevice) -> UserManager:
     mqtt_client.publish.return_value.rc = 0
     mocker.patch("user_management.get_mqtt_settings",
                  return_value=Settings.MQTT(host="localhost", client=mqtt_client))
-    for entity in ("Text", "Select", "Button", "Sensor", "Switch"):
+    for entity in ("Text", "DateTime", "Select", "Button", "Sensor", "Switch"):
         mocker.patch(f"user_management.{entity}", side_effect=lambda *args, **kwargs: mocker.Mock())
     mocker.patch("user_management._register_reconnect_handler")
     # The first refresh runs in a thread, call it directly in the tests
@@ -124,9 +125,13 @@ def test_entities_are_available_as_the_doorbell(manager: UserManager):
     assert manager._select.doorbell_name == "Front door"
 
 
-def test_user_management_entities_use_home_assistants_configuration_category(manager: UserManager):
-    info = TextInfo(name="Test", unique_id="test", device=manager._device)
-    assert manager._settings(info).entity.entity_category == "config"
+def test_user_management_entities_use_valid_home_assistant_categories(manager: UserManager):
+    text_info = TextInfo(name="Test", unique_id="test", device=manager._device)
+    datetime_info = DateTimeInfo(name="Test dt", unique_id="test_dt", device=manager._device)
+    sensor_info = SensorInfo(name="Test sensor", unique_id="test_s", device=manager._device)
+    assert manager._settings(text_info).entity.entity_category == "config"
+    assert manager._settings(datetime_info).entity.entity_category == "config"
+    assert manager._settings(sensor_info).entity.entity_category == "diagnostic"
 
 
 def test_legacy_user_password_entity_is_removed_from_mqtt_discovery(manager: UserManager):
@@ -222,11 +227,27 @@ def test_clearing_the_badge_removes_it(manager: UserManager, device: FakeDevice)
     assert device.cards == {}
 
 
-def test_save_requires_employee_number_and_name(manager: UserManager, device: FakeDevice):
+def test_save_requires_name(manager: UserManager, device: FakeDevice):
+    fill(manager, employee_no="5")
+    manager._run(manager._save)()
+    assert result(manager) == "Error: Name is required"
+    assert device.users == {}
+
+
+def test_save_auto_assigns_next_employee_number_when_empty(manager: UserManager, device: FakeDevice):
     fill(manager, name="Alice")
     manager._run(manager._save)()
-    assert result(manager).startswith("Error")
-    assert device.users == {}
+    assert "1" in device.users and device.users["1"]["name"] == "Alice"
+    assert result(manager) == "Saved 1 - Alice"
+
+    device.users["10"] = {"employeeNo": "10", "name": "Bob"}
+    manager._run(manager._refresh_users)()
+    manager._run(lambda: manager._load(NEW_USER))()
+    fill(manager, name="Charlie")
+    manager._run(manager._save)()
+    assert "11" in device.users and device.users["11"]["name"] == "Charlie"
+    assert manager._form["employee_no"] == "11"
+    assert result(manager) == "Saved 11 - Charlie"
 
 
 def test_invalid_date_is_reported_without_saving(manager: UserManager, device: FakeDevice):
@@ -405,3 +426,151 @@ def test_save_does_not_send_the_read_only_fields_of_the_search(manager: UserMana
     sent = [body for method, url, body in device.calls if "UserInfo/SetUp" in url][0]["UserInfo"]
     assert sent["name"] == "Fabio P" and sent["roomNumber"] == 1 and sent["callNumbers"] == ["1-1-1-1"]
     assert not {"numOfFace", "numOfFP", "numOfCard", "dynamicCode"} & set(sent)
+
+
+def test_valid_from_and_valid_until_use_datetime_entities(manager: UserManager):
+    assert set(manager._datetimes) == {"valid_from", "valid_until"}
+    assert "valid_from" not in manager._texts and "valid_until" not in manager._texts
+
+
+def test_datetime_entity_discovery_config_and_state(mocker: MockerFixture):
+    client = Client(callback_api_version=CallbackAPIVersion.VERSION2)
+    publish = mocker.patch.object(client, "publish")
+    device = DeviceInfo(name="Front door Users", identifiers="serial_users")
+    info = DateTimeInfo(name="Users - Valid from", unique_id="frontdoor_users_valid_from", device=device,
+                        entity_category="config")
+    entity = DateTime(Settings(mqtt=Settings.MQTT(client=client), entity=info, manual_availability=True), lambda *a: None)
+    entity.doorbell_name = "Front door"
+    entity.set_datetime("2030-01-01T08:00:00+01:00")
+
+    config_calls = [call for call in publish.call_args_list if call.args[0].endswith("/config")]
+    assert config_calls[0].args[0].startswith("homeassistant/datetime/")
+    config = json.loads(config_calls[0].args[1])
+    assert config["command_topic"].endswith("/command")
+    assert config["availability_topic"] == "hmd/hikvision_doorbell/Front-door/availability"
+    assert config["entity_category"] == "config"
+
+    state_calls = [call for call in publish.call_args_list if call.args[0] == entity.state_topic]
+    assert state_calls[-1].args[1] == "2030-01-01T08:00:00+01:00"
+
+    entity.set_datetime(None)
+    state_calls = [call for call in publish.call_args_list if call.args[0] == entity.state_topic]
+    assert state_calls[-1].args[1] == "None"
+
+
+def test_datetime_callback_accepts_iso_utc_and_updates_entity(manager: UserManager):
+    message = type("Msg", (), {"payload": b"2030-06-15T10:30:00Z"})()
+    manager._datetime_callback("valid_from")(None, None, message)
+    assert manager._form["valid_from"] == parse_time("2030-06-15T10:30:00Z")
+    manager._datetimes["valid_from"].set_datetime.assert_called_with(to_ha_datetime(manager._form["valid_from"]))
+
+
+def test_save_rejects_valid_from_after_valid_until(manager: UserManager, device: FakeDevice):
+    manager._set_always_valid(False)
+    fill(manager, employee_no="5", name="Alice", valid_from="2030-12-31 10:00", valid_until="2030-01-01 10:00")
+    manager._run(manager._save)()
+    assert result(manager) == "Error: Valid from must be earlier than Valid until"
+    assert device.users == {}
+
+
+def test_password_actions_report_to_password_result_sensor(manager: UserManager):
+    manager._run(manager._refresh_password_status, manager._password_result_sensor)()
+    assert manager._password_result_sensor.set_state.call_args.args[0] == "2 door password slots configured"
+    assert manager._result_sensor.set_state.call_args.args[0] == "Ready"
+
+
+def test_independent_capability_checks_at_startup(mocker: MockerFixture, device: FakeDevice):
+    doorbell = mocker.Mock()
+    doorbell._config.name = "Front door"
+    doorbell._call_isapi.side_effect = lambda method, url, body="": (
+        "" if "UserInfo/capabilities" in url else device.call(method, url, body)
+    )
+    assert UserManager.is_users_supported(doorbell) is False
+    assert UserManager.is_passwords_supported(doorbell) is True
+    assert UserManager.is_supported(doorbell) is True
+
+    doorbell._call_isapi.side_effect = lambda method, url, body="": (
+        "<ResponseStatus><statusCode>4</statusCode></ResponseStatus>" if url.endswith("/PrivilegePasswordStatus")
+        else device.call(method, url, body)
+    )
+    assert UserManager.is_users_supported(doorbell) is True
+    assert UserManager.is_passwords_supported(doorbell) is False
+
+
+def test_only_supported_section_is_created(mocker: MockerFixture, device: FakeDevice):
+    doorbell = mocker.Mock()
+    doorbell._config.name = "Front door"
+    doorbell._type = DeviceType.OUTDOOR
+    doorbell._call_isapi.side_effect = device.call
+    mqtt_client = Client(callback_api_version=CallbackAPIVersion.VERSION2)
+    mocker.patch.object(mqtt_client, "publish").return_value.rc = 0
+    mocker.patch("user_management.get_mqtt_settings", return_value=Settings.MQTT(host="localhost", client=mqtt_client))
+    for entity in ("Text", "DateTime", "Select", "Button", "Sensor", "Switch"):
+        mocker.patch(f"user_management.{entity}", side_effect=lambda *args, **kwargs: mocker.Mock())
+    mocker.patch("user_management._register_reconnect_handler")
+    mocker.patch.object(threading, "Thread")
+    info = DeviceInfo(name="Front door", identifiers="serial", manufacturer="Hikvision", model="DS-KD8003")
+
+    users_only = UserManager(doorbell, info, AppConfig.MQTT(host="localhost"), users_supported=True, passwords_supported=False)
+    assert users_only._result_sensor is not None and users_only._password_result_sensor is None
+
+    passwords_only = UserManager(doorbell, info, AppConfig.MQTT(host="localhost"), users_supported=False, passwords_supported=True)
+    assert passwords_only._result_sensor is None and passwords_only._password_result_sensor is not None
+
+
+def test_callbacks_log_info_without_exposing_passwords(manager: UserManager, mocker: MockerFixture):
+    import user_management
+    info_log = mocker.patch.object(user_management.logger, "info")
+
+    manager._text_callback("name")(None, None, type("Msg", (), {"payload": b"Alice"})())
+    manager._password_text_callback(None, None, type("Msg", (), {"payload": b"987654"})())
+
+    logged = " ".join(str(call) for call in info_log.call_args_list)
+    assert "Alice" in logged
+    assert "987654" not in logged
+    assert "updated" in logged
+
+
+def test_public_password_slots_include_public16():
+    assert "public16" in PASSWORD_TYPE_IDS and PASSWORD_TYPE_IDS["public16"] == 24
+
+
+def test_employee_number_entity_is_not_created_and_removed_from_discovery(manager: UserManager):
+    assert "employee_no" not in manager._texts
+    manager._mqtt_settings.client.publish.assert_any_call(
+        "homeassistant/text/Front-door-Users/Users---Employee-number/config", "", retain=True)
+
+
+def test_save_omits_zero_room_and_floor_numbers_returned_by_search(manager: UserManager, device: FakeDevice):
+    device.users["12"] = {"employeeNo": "12", "name": "test2", "userType": "normal",
+                          "RightPlan": [{"doorNo": 1}], "roomNumber": 0, "floorNumber": 0, "localUIRight": False}
+    manager._run(manager._refresh_users)()
+    manager._run(lambda: manager._load("12 - test2"))()
+    fill(manager, card_no="4444")
+    manager._run(manager._save)()
+
+    sent = [body for method, url, body in device.calls if "UserInfo/SetUp" in url][0]["UserInfo"]
+    assert "roomNumber" not in sent and "floorNumber" not in sent
+    assert device.cards == {"4444": "12"}
+
+
+def test_save_and_delete_log_human_readable_details(manager: UserManager, device: FakeDevice, mocker: MockerFixture):
+    import user_management
+    messages = []
+    mocker.patch.object(user_management.logger, "info",
+                        side_effect=lambda fmt, *args: messages.append(fmt.format(*args)))
+
+    fill(manager, name="Alice", card_no="1111")
+    manager._run(manager._save)()
+    assert any("Creating user 1 'Alice'" in m and "badges: 1111" in m for m in messages)
+
+    messages.clear()
+    fill(manager, name="Alice B", card_no="2222")
+    manager._run(manager._save)()
+    assert any("Updating user 1 'Alice B'" in m and "name 'Alice' -> 'Alice B'" in m
+               and "adding badges [2222]" in m and "removing badges [1111]" in m for m in messages)
+
+    messages.clear()
+    manager._run(manager._delete)()
+    assert any("Deleting user 1 'Alice B' (badges: 2222)" in m for m in messages)
+    assert result(manager) == "Deleted 1 - Alice B"

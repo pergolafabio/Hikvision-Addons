@@ -489,8 +489,15 @@ class MQTTInput():
                 self._sensors[doorbell]['broadcast_audio_path'] = broadcast_audio_path_text
 
             # User and door-password management: outdoor stations only, in linked child devices
-            if doorbell._type is not DeviceType.INDOOR and UserManager.is_supported(doorbell):
-                self._user_managers[doorbell] = UserManager(doorbell, device, config)
+            if doorbell._type is not DeviceType.INDOOR:
+                users_supported = UserManager.is_users_supported(doorbell)
+                passwords_supported = UserManager.is_passwords_supported(doorbell)
+                if users_supported or passwords_supported:
+                    self._user_managers[doorbell] = UserManager(
+                        doorbell, device, config,
+                        users_supported=users_supported,
+                        passwords_supported=passwords_supported,
+                    )
 
     def _load_persistent_data(self):
         try:
