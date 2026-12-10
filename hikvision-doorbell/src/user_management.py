@@ -30,14 +30,15 @@ URL_CARD_SEARCH = "/ISAPI/AccessControl/CardInfo/Search?format=json"
 URL_CARD_RECORD = "/ISAPI/AccessControl/CardInfo/Record?format=json"
 URL_CARD_DELETE = "/ISAPI/AccessControl/CardInfo/Delete?format=json"
 LOCK_LABELS = {"1": "Lock 1", "0": "Lock 2"}
+USER_LOCK_LABELS = {"1": "Lock 1", "2": "Lock 2"}
 PASSWORD_TYPE_IDS = {f"public{number}": number + 5 for number in range(1, 17)}
 PASSWORD_TYPE_LABELS = {f"public{number}": f"Public {number}" for number in range(1, 17)}
 SELECT_PASSWORD_SLOT = "Select password slot"
 
 NEW_USER = "New user"
 """Option of the `User` select to fill the form with a new user"""
-PAGE_SIZE = 30
-MAX_PAGES = 100
+PAGE_SIZE = 10
+MAX_PAGES = 200
 PASSWORD_MASK = "********"
 """The password is only kept in memory and never published, this is what the text entity shows"""
 READ_ONLY_USER_FIELDS = ("numOfFace", "numOfFP", "numOfCard", "dynamicCode")
@@ -198,6 +199,14 @@ class UserManager:
                                    default_entity_id=f"{prefix}_always_valid")
         self._always_valid_switch = self._register(
             Switch(self._settings(validity_info), self._always_valid_callback))
+
+        self._user_locks = {"1": True, "2": False}
+        for door_id, label in USER_LOCK_LABELS.items():
+            lock_info = SwitchInfo(name=f"Users - {label}", unique_id=f"{prefix}_lock_{door_id}",
+                                   device=self._user_device, icon="mdi:lock",
+                                   default_entity_id=f"{prefix}_lock_{door_id}")
+            setattr(self, f"_user_lock_{door_id}", self._register(
+                Switch(self._settings(lock_info), self._user_lock_callback(door_id))))
 
         users_info = SensorInfo(name="Users - Count", unique_id=f"{prefix}_count", device=self._user_device, icon="mdi:account-group",
                                 default_entity_id=f"{prefix}_count")
@@ -379,6 +388,13 @@ class UserManager:
         logger.info("User 'Always valid' set to '{}' on {}", payload, self._doorbell._config.name)
         self._run(lambda: self._set_always_valid_from_payload(payload), self._result_sensor)()
 
+    def _user_lock_callback(self, door_id: str):
+        def callback(client, user_data, message: MQTTMessage) -> None:
+            payload = message.payload.decode("utf-8")
+            logger.info("User {} set to '{}' on {}", USER_LOCK_LABELS[door_id], payload, self._doorbell._config.name)
+            self._run(lambda: self._set_user_lock_from_payload(door_id, payload), self._result_sensor)()
+        return callback
+
     def _password_select_callback(self, client, user_data, message: MQTTMessage) -> None:
         option = message.payload.decode("utf-8")
         logger.info("Selected door password slot '{}' on {}", option, self._doorbell._config.name)
@@ -432,6 +448,30 @@ class UserManager:
         self._always_valid = enabled
         (self._always_valid_switch.on if enabled else self._always_valid_switch.off)()
 
+    def _set_user_lock_from_payload(self, door_id: str, payload: str) -> str:
+        if payload not in ("ON", "OFF"):
+            raise UserManagementError(f"Invalid lock value '{payload}'")
+        enabled = payload == "ON"
+        if enabled:
+            # A user can only be assigned to Lock 1 OR Lock 2
+            for other_id in self._user_locks:
+                if other_id != door_id and self._user_locks[other_id]:
+                    self._user_locks[other_id] = False
+                    getattr(self, f"_user_lock_{other_id}").off()
+        self._user_locks[door_id] = enabled
+        switch = getattr(self, f"_user_lock_{door_id}")
+        (switch.on if enabled else switch.off)()
+        return f"{USER_LOCK_LABELS[door_id]} {'enabled' if enabled else 'disabled'}"
+
+    def _set_user_lock(self, door_id: str) -> None:
+        target = door_id if door_id in self._user_locks else "1"
+        for lock_id in self._user_locks:
+            enabled = lock_id == target
+            self._user_locks[lock_id] = enabled
+            switch = getattr(self, f"_user_lock_{lock_id}", None)
+            if switch is not None:
+                (switch.on if enabled else switch.off)()
+
     def _set_field(self, key: str, value: str) -> None:
         self._form[key] = value
         if key in self._datetimes:
@@ -450,6 +490,7 @@ class UserManager:
         for key in self.FIELDS:
             self._set_field(key, "")
         self._set_always_valid(True)
+        self._set_user_lock("1")
 
     def _set_password_field(self, key: str, value: str) -> None:
         self._password_form[key] = value
@@ -533,6 +574,7 @@ class UserManager:
         self._users_sensor.set_state(len(self._users))
         self._users_sensor.set_attributes({"users": [
             {"employee_no": number, "name": user.get("name"), "badges": self._cards.get(number, []),
+             "lock": USER_LOCK_LABELS.get(str(self._user_door_no(user)), f"Lock {self._user_door_no(user)}"),
              "always_valid": not bool((user.get("Valid") or {}).get("enable")),
              "valid_from": format_time((user.get("Valid") or {}).get("beginTime")) if (user.get("Valid") or {}).get("enable") else "",
              "valid_until": format_time((user.get("Valid") or {}).get("endTime")) if (user.get("Valid") or {}).get("enable") else ""}
@@ -746,6 +788,16 @@ class UserManager:
     def _label(user: dict[str, Any]) -> str:
         return f"{user.get('employeeNo')} - {user.get('name', '')}"
 
+    @staticmethod
+    def _user_door_no(user: dict[str, Any]) -> int:
+        right_plan = user.get("RightPlan") or []
+        if right_plan and isinstance(right_plan[0], dict) and right_plan[0].get("doorNo"):
+            try:
+                return int(right_plan[0]["doorNo"])
+            except (TypeError, ValueError):
+                pass
+        return 1
+
     def _load(self, option: str) -> str:
         self._clear_form()
         if option == NEW_USER:
@@ -758,6 +810,7 @@ class UserManager:
         valid = user.get("Valid") or {}
         limited = bool(valid.get("enable"))
         self._set_always_valid(not limited)
+        self._set_user_lock(str(self._user_door_no(user)))
         self._set_field("employee_no", employee_no)
         self._set_field("name", str(user.get("name", "")))
         self._set_field("valid_from", format_time(valid.get("beginTime")) if limited else "")
@@ -787,6 +840,11 @@ class UserManager:
                 raise UserManagementError("Start and end time are required unless Always valid is enabled")
             if begin >= end:
                 raise UserManagementError("Valid from must be earlier than Valid until")
+        selected_door = next((int(door_id) for door_id, enabled in self._user_locks.items() if enabled), None)
+        if selected_door is None:
+            raise UserManagementError("Select Lock 1 or Lock 2")
+        lock_label = USER_LOCK_LABELS[str(selected_door)]
+
         card_nos = list(dict.fromkeys(card.strip() for card in form["card_no"].split(",") if card.strip()))
 
         existing_user = self._users.get(employee_no)
@@ -798,13 +856,17 @@ class UserManager:
         changes: list[str] = []
         if existing_user is None:
             badges_text = ", ".join(card_nos) if card_nos else "none"
-            action_summary = f"Created user {employee_no} '{name}' ({validity_text}, badges: {badges_text})"
-            logger.info("Creating user {} '{}' on {} ({}, badges: {})",
-                        employee_no, name, self._doorbell._config.name, validity_text, badges_text)
+            action_summary = f"Created user {employee_no} '{name}' ({lock_label}, {validity_text}, badges: {badges_text})"
+            logger.info("Creating user {} '{}' on {} ({}, {}, badges: {})",
+                        employee_no, name, self._doorbell._config.name, lock_label, validity_text, badges_text)
         else:
             old_name = str(existing_user.get("name", ""))
             if name != old_name:
                 changes.append(f"name '{old_name}' -> '{name}'")
+            old_door = self._user_door_no(existing_user)
+            if selected_door != old_door:
+                old_lock = USER_LOCK_LABELS.get(str(old_door), f"Lock {old_door}")
+                changes.append(f"lock {old_lock} -> {lock_label}")
             old_valid = existing_user.get("Valid") or {}
             old_always = not bool(old_valid.get("enable"))
             old_validity = "always valid" if old_always else (
@@ -819,15 +881,20 @@ class UserManager:
             action_summary = f"Updated user {employee_no} '{name}': {summary}"
             logger.info("Updating user {} '{}' on {}: {}", employee_no, name, self._doorbell._config.name, summary)
 
-        # Start from the user of the device to keep what the form doesn't edit (doors, schedule...)
-        user = {key: value for key, value in (existing_user or {
-            "userType": "normal", "doorRight": "1", "RightPlan": [{"doorNo": 1, "planTemplateNo": "1"}]}).items()
-            if key not in READ_ONLY_USER_FIELDS}
+        # Start from the user of the device to keep what the form doesn't edit (room, call numbers...)
+        user = {key: value for key, value in (existing_user or {"userType": "normal"}).items()
+                if key not in READ_ONLY_USER_FIELDS}
         # Search returns 0 for unset room/floor numbers, which SetUp rejects as roomNoInvalid
         for field in ("roomNumber", "floorNumber"):
             if not user.get(field):
                 user.pop(field, None)
+        existing_plan = (existing_user or {}).get("RightPlan") or []
+        plan_template = (existing_plan[0].get("planTemplateNo")
+                         if existing_plan and isinstance(existing_plan[0], dict) and existing_plan[0].get("planTemplateNo")
+                         else "1")
         user.update({"employeeNo": employee_no, "name": name,
+                     "doorRight": str(selected_door),
+                     "RightPlan": [{"doorNo": selected_door, "planTemplateNo": plan_template}],
                      "Valid": {"enable": not self._always_valid, "beginTime": begin,
                                "endTime": end, "timeType": "local"}})
         self._isapi("PUT", URL_USER_SETUP, {"UserInfo": user})
@@ -847,6 +914,7 @@ class UserManager:
                 "action": "user_created" if existing_user is None else "user_updated",
                 "employee_no": employee_no,
                 "name": name,
+                "lock": lock_label,
                 "validity": validity_text,
                 "badges": card_nos,
                 "summary": action_summary,

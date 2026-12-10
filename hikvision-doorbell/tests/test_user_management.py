@@ -179,7 +179,8 @@ def test_user_without_dates_has_no_time_limit(manager: UserManager, device: Fake
 def test_save_keeps_the_fields_of_the_user_that_are_not_in_the_form(manager: UserManager, device: FakeDevice):
     device.users["5"] = {"employeeNo": "5", "name": "Alice", "doorRight": "2", "RightPlan": [{"doorNo": 2, "planTemplateNo": "3"}]}
     manager._run(manager._refresh_users)()
-    fill(manager, employee_no="5", name="Alice B")
+    manager._run(lambda: manager._load("5 - Alice"))()
+    fill(manager, name="Alice B")
     manager._run(manager._save)()
 
     assert device.users["5"]["name"] == "Alice B"
@@ -207,7 +208,7 @@ def test_multiple_badges_are_listed_and_updated(manager: UserManager, device: Fa
 
     assert manager._form["card_no"] == "1111, 2222"
     manager._users_sensor.set_attributes.assert_called_with({"users": [
-        {"employee_no": "5", "name": "Alice", "badges": ["1111", "2222"], "always_valid": True,
+        {"employee_no": "5", "name": "Alice", "badges": ["1111", "2222"], "lock": "Lock 1", "always_valid": True,
          "valid_from": "", "valid_until": ""}
     ]})
 
@@ -679,7 +680,8 @@ def test_user_and_password_actions_set_diagnostic_result_attributes(manager: Use
     manager._run(manager._save)()
     attrs = manager._result_sensor.set_attributes.call_args.args[0]
     assert attrs["action"] == "user_created" and attrs["employee_no"] == "1" and attrs["badges"] == ["1111"]
-    assert attrs["summary"] == "Created user 1 'Alice' (always valid, badges: 1111)"
+    assert attrs["lock"] == "Lock 1"
+    assert attrs["summary"] == "Created user 1 'Alice' (Lock 1, always valid, badges: 1111)"
     assert attrs["time"]
 
     fill(manager, name="Alice B", card_no="2222")
@@ -710,3 +712,23 @@ def test_user_and_password_actions_set_diagnostic_result_attributes(manager: Use
         "homeassistant/event/Front-door-Users/Users---Last-action/config", "", retain=True)
     manager._mqtt_settings.client.publish.assert_any_call(
         "homeassistant/event/Front-door-Passwords/Passwords---Last-action/config", "", retain=True)
+
+
+def test_user_locks_are_mutually_exclusive_and_saved_to_right_plan(manager: UserManager, device: FakeDevice):
+    assert manager._user_locks == {"1": True, "2": False}
+
+    manager._set_user_lock_from_payload("2", "ON")
+    assert manager._user_locks == {"1": False, "2": True}
+    manager._user_lock_1.off.assert_called()
+
+    fill(manager, name="Gate User", card_no="5555")
+    manager._run(manager._save)()
+    assert device.users["1"]["doorRight"] == "2"
+    assert device.users["1"]["RightPlan"] == [{"doorNo": 2, "planTemplateNo": "1"}]
+
+    manager._set_user_lock_from_payload("1", "ON")
+    manager._run(manager._save)()
+    assert device.users["1"]["doorRight"] == "1"
+    assert device.users["1"]["RightPlan"] == [{"doorNo": 1, "planTemplateNo": "1"}]
+    attrs = manager._result_sensor.set_attributes.call_args.args[0]
+    assert "lock Lock 2 -> Lock 1" in attrs["summary"]
