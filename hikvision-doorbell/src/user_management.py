@@ -30,18 +30,8 @@ URL_CARD_SEARCH = "/ISAPI/AccessControl/CardInfo/Search?format=json"
 URL_CARD_RECORD = "/ISAPI/AccessControl/CardInfo/Record?format=json"
 URL_CARD_DELETE = "/ISAPI/AccessControl/CardInfo/Delete?format=json"
 LOCK_LABELS = {"1": "Lock 1", "0": "Lock 2"}
-PASSWORD_TYPE_IDS = {
-    "engineering": 5,
-    "setupAlarm": 6,
-    "householderUnlock": 7,
-    **{f"public{number}": number + 8 for number in range(1, 17)},
-}
-PASSWORD_TYPE_LABELS = {
-    "engineering": "Engineering",
-    "setupAlarm": "Setup alarm",
-    "householderUnlock": "Householder unlock",
-    **{f"public{number}": f"Public {number}" for number in range(1, 17)},
-}
+PASSWORD_TYPE_IDS = {f"public{number}": number + 5 for number in range(1, 17)}
+PASSWORD_TYPE_LABELS = {f"public{number}": f"Public {number}" for number in range(1, 17)}
 SELECT_PASSWORD_SLOT = "Select password slot"
 
 NEW_USER = "New user"
@@ -239,6 +229,7 @@ class UserManager:
         self._password_type = ""
         self._password_options: dict[str, str] = {}
         self._password_slots: dict[str, dict[str, Any]] = {}
+        self._password_configured: dict[str, bool] = {}
         self._password_form = {"new_password": "", "remarks": ""}
         self._password_locks = {"1": False, "0": False}
         password_select_info = SelectInfo(name="Passwords - Select door password", unique_id=f"{prefix}_password_slot",
@@ -269,6 +260,8 @@ class UserManager:
                      self._run(self._refresh_password_status, self._password_result_sensor), self._password_device)
         self._button(f"{prefix}_save_door_password", "Passwords - Save door password", "mdi:content-save",
                      self._run(self._save_password_slot, self._password_result_sensor), self._password_device)
+        self._button(f"{prefix}_delete_door_password", "Passwords - Delete door password", "mdi:delete",
+                     self._run(self._delete_password_slot, self._password_result_sensor), self._password_device)
         self._password_result_sensor.set_state("Ready")
 
     @staticmethod
@@ -298,7 +291,9 @@ class UserManager:
             logger.info("Door password management is not supported on {}", doorbell._config.name)
             return False
         supported = any(
-            element.tag.split("}")[-1].endswith("Configured") and bool(element.text)
+            element.tag.split("}")[-1].endswith("Configured")
+            and element.tag.split("}")[-1][:-len("Configured")] in PASSWORD_TYPE_IDS
+            and bool(element.text)
             for element in root
         )
         if not supported:
@@ -347,11 +342,13 @@ class UserManager:
             logger.warning("Unable to remove obsolete user-management entities: MQTT client is unavailable")
             return
         obsolete = (
-            (device.name, "Users - Set user password"),
-            (self._user_device.name, "Users - Employee number"),
+            ("text", device.name, "Users - Set user password"),
+            ("text", self._user_device.name, "Users - Employee number"),
+            ("event", self._user_device.name, "Users - Last action"),
+            ("event", self._password_device.name, "Passwords - Last action"),
         )
-        for device_name, entity_name in obsolete:
-            entity_topic = f"text/{clean_string(device_name)}/{clean_string(entity_name)}"
+        for component, device_name, entity_name in obsolete:
+            entity_topic = f"{component}/{clean_string(device_name)}/{clean_string(entity_name)}"
             config_topic = f"{self._mqtt_settings.discovery_prefix}/{entity_topic}/config"
             result = client.publish(config_topic, "", retain=True)
             if result.rc != MQTT_ERR_SUCCESS:
@@ -413,10 +410,17 @@ class UserManager:
     def _set_password_lock_from_payload(self, lock_id: str, payload: str) -> str:
         if payload not in ("ON", "OFF"):
             raise UserManagementError(f"Invalid lock value '{payload}'")
-        self._password_locks[lock_id] = payload == "ON"
+        enabled = payload == "ON"
+        if enabled:
+            # A door password can only be assigned to Lock 1 OR Lock 2, never both
+            for other_id in self._password_locks:
+                if other_id != lock_id and self._password_locks[other_id]:
+                    self._password_locks[other_id] = False
+                    getattr(self, f"_password_lock_{other_id}").off()
+        self._password_locks[lock_id] = enabled
         switch = getattr(self, f"_password_lock_{lock_id}")
-        (switch.on if payload == "ON" else switch.off)()
-        return f"{LOCK_LABELS[lock_id]} {'enabled' if payload == 'ON' else 'disabled'}"
+        (switch.on if enabled else switch.off)()
+        return f"{LOCK_LABELS[lock_id]} {'enabled' if enabled else 'disabled'}"
 
     def _set_always_valid_from_payload(self, payload: str) -> str:
         if payload not in ("ON", "OFF"):
@@ -546,7 +550,9 @@ class UserManager:
         for element in root:
             tag = element.tag.split("}")[-1]
             if tag.endswith("Configured") and element.text:
-                configured[tag[:-len("Configured")]] = element.text.strip().lower() == "true"
+                name = tag[:-len("Configured")]
+                if name in PASSWORD_TYPE_IDS:
+                    configured[name] = element.text.strip().lower() == "true"
         if not configured:
             raise UserManagementError("The device returned no door password status")
         slots = {}
@@ -569,6 +575,7 @@ class UserManager:
                 "remarks": info.findtext("{*}passwordAlias") or info.findtext("{*}remarks") or "",
             }
         self._password_slots = slots
+        self._password_configured = configured
         self._password_options = {
             PASSWORD_TYPE_LABELS[name]: name
             for name in PASSWORD_TYPE_IDS
@@ -582,14 +589,18 @@ class UserManager:
             self._password_type = ""
             self._clear_password_form()
         self._password_select.select_option(selected)
-        self._passwords_sensor.set_state(sum(configured.values()))
+        configured_labels = [PASSWORD_TYPE_LABELS[name] for name, value in configured.items() if value]
+        logger.info("Refreshed door passwords on {}: {} configured ({})",
+                    self._doorbell._config.name, len(configured_labels),
+                    ", ".join(configured_labels) if configured_labels else "none")
+        self._passwords_sensor.set_state(len(configured_labels))
         self._passwords_sensor.set_attributes({"configured": [name for name, value in configured.items() if value],
                                                "not_configured": [name for name, value in configured.items() if not value],
                                                "slots": [
                                                    {"password_type": name, "configured": value,
                                                     **slots.get(name, {"locks": [], "remarks": ""})}
                                                    for name, value in configured.items()]})
-        return f"{sum(configured.values())} door password slots configured"
+        return f"{len(configured_labels)} door password slots configured"
 
     def _load_password_slot(self, option: str) -> str:
         self._clear_password_form()
@@ -602,24 +613,41 @@ class UserManager:
             raise UserManagementError(f"Unknown door password slot '{option}', refresh password status")
         self._password_type = password_type
         slot = self._password_slots.get(password_type, {})
-        self._set_password_field("remarks", str(slot.get("remarks", "")))
+        remarks = str(slot.get("remarks", ""))
+        self._set_password_field("remarks", remarks)
         locks = slot.get("locks", [])
         self._set_password_lock_from_payload("1", "ON" if "Lock 1" in locks else "OFF")
         self._set_password_lock_from_payload("0", "ON" if "Lock 2" in locks else "OFF")
         self._password_select.select_option(option)
+        status = "configured" if self._password_configured.get(password_type) else "not configured"
+        logger.info("Loaded door password '{}' on {} ({}, locks: {}, remarks: '{}')",
+                    option, self._doorbell._config.name, status, ", ".join(locks) if locks else "none", remarks)
         return f"Loaded {option}"
 
+    def _next_password_type(self) -> str:
+        """Return the first unconfigured public door password slot"""
+        if not self._password_configured:
+            return "public1"
+        for name in PASSWORD_TYPE_IDS:
+            if name in self._password_configured and not self._password_configured[name]:
+                return name
+        raise UserManagementError("All door password slots are already configured, select a slot to update")
+
     def _save_password_slot(self) -> str:
-        password_type = self._password_type
-        if password_type not in PASSWORD_TYPE_IDS:
-            raise UserManagementError("Select a door password slot first")
         password = self._password_form["new_password"]
         if not password:
-            raise UserManagementError("Enter a new 4-6 character door password")
+            raise UserManagementError("Enter a new 4-6 digit door password")
         remarks = self._password_form["remarks"]
         lock_ids = [int(lock_id) for lock_id, enabled in self._password_locks.items() if enabled]
         if not lock_ids:
             raise UserManagementError("Select at least one lock")
+
+        password_type = self._password_type
+        if password_type not in PASSWORD_TYPE_IDS:
+            password_type = self._next_password_type()
+            self._password_type = password_type
+            logger.info("Auto-assigned next door password slot '{}' on {}",
+                        PASSWORD_TYPE_LABELS[password_type], self._doorbell._config.name)
 
         capabilities = self._isapi("GET", URL_PASSWORD_CAPABILITIES).get("PrivilegePasswordCfg", {})
         password_types = (capabilities.get("passwordType") or {}).get("@opt")
@@ -636,16 +664,32 @@ class UserManager:
             raise UserManagementError("The device returned incomplete door password capabilities") from err
         if PASSWORD_TYPE_IDS[password_type] not in password_types:
             raise UserManagementError(f"The device does not support {PASSWORD_TYPE_LABELS[password_type]}")
-        if not password_min <= len(password) <= password_max:
-            raise UserManagementError(f"Door password must be {password_min}-{password_max} characters")
+        if not password.isdigit() or not password_min <= len(password) <= password_max:
+            raise UserManagementError(f"Door password must be {password_min}-{password_max} digits")
         if not lock_min <= len(lock_ids) <= lock_max:
             raise UserManagementError(f"Select {lock_min}-{lock_max} locks")
         if not alias_min <= len(remarks) <= alias_max:
             raise UserManagementError(f"Remarks must be {alias_min}-{alias_max} characters")
 
-        lock_names = ", ".join(LOCK_LABELS.get(str(lock_id), f"Lock {lock_id}") for lock_id in lock_ids)
-        logger.info("Saving door password '{}' on {} (locks: {}, remarks: '{}')",
-                    PASSWORD_TYPE_LABELS[password_type], self._doorbell._config.name, lock_names, remarks)
+        label = PASSWORD_TYPE_LABELS[password_type]
+        new_locks = [LOCK_LABELS.get(str(lock_id), f"Lock {lock_id}") for lock_id in lock_ids]
+        is_new_slot = not self._password_configured.get(password_type)
+        changes: list[str] = []
+        if is_new_slot:
+            action_summary = f"Created door password '{label}' (locks: {', '.join(new_locks)}, remarks: '{remarks}')"
+            logger.info("Creating door password '{}' on {} (locks: {}, remarks: '{}')",
+                        label, self._doorbell._config.name, ", ".join(new_locks), remarks)
+        else:
+            existing_slot = self._password_slots.get(password_type, {})
+            changes = ["password updated"]
+            old_locks = existing_slot.get("locks", [])
+            if new_locks != old_locks:
+                changes.append(f"locks [{', '.join(old_locks) or 'none'}] -> [{', '.join(new_locks)}]")
+            old_remarks = str(existing_slot.get("remarks", ""))
+            if remarks != old_remarks:
+                changes.append(f"remarks '{old_remarks}' -> '{remarks}'")
+            action_summary = f"Updated door password '{label}': {', '.join(changes)}"
+            logger.info("Updating door password '{}' on {}: {}", label, self._doorbell._config.name, ", ".join(changes))
         self._isapi("PUT", URL_PASSWORD_CONFIG, {
             "PrivilegePasswordCfg": {
                 "passwordType": PASSWORD_TYPE_IDS[password_type],
@@ -656,7 +700,47 @@ class UserManager:
         })
         self._set_password_field("new_password", "")
         self._refresh_password_status()
-        return f"Saved {PASSWORD_TYPE_LABELS[password_type]} door password"
+        if self._password_result_sensor is not None:
+            attrs: dict[str, Any] = {
+                "action": "password_created" if is_new_slot else "password_updated",
+                "slot": label,
+                "locks": new_locks,
+                "remarks": remarks,
+                "summary": action_summary,
+                "time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            }
+            if changes:
+                attrs["changes"] = changes
+            self._password_result_sensor.set_attributes(attrs)
+        return f"Saved {label} door password"
+
+    def _delete_password_slot(self) -> str:
+        password_type = self._password_type
+        if password_type not in PASSWORD_TYPE_IDS:
+            raise UserManagementError("Select a door password slot to delete")
+        label = PASSWORD_TYPE_LABELS[password_type]
+        if not self._password_configured.get(password_type):
+            raise UserManagementError(f"{label} is not configured")
+        logger.info("Deleting door password '{}' on {}", label, self._doorbell._config.name)
+        self._isapi("PUT", URL_PASSWORD_CONFIG, {
+            "PrivilegePasswordCfg": {
+                "passwordType": PASSWORD_TYPE_IDS[password_type],
+                "newPassword": "",
+                "lockIDList": [0, 0],
+                "passwordAlias": "",
+            },
+        })
+        self._password_type = ""
+        self._clear_password_form()
+        self._refresh_password_status()
+        if self._password_result_sensor is not None:
+            self._password_result_sensor.set_attributes({
+                "action": "password_deleted",
+                "slot": label,
+                "summary": f"Deleted door password '{label}'",
+                "time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            })
+        return f"Deleted {label} door password"
 
     @staticmethod
     def _label(user: dict[str, Any]) -> str:
@@ -711,12 +795,13 @@ class UserManager:
         cards_to_add = [card for card in card_nos if card not in existing_cards]
         validity_text = "always valid" if self._always_valid else f"valid {format_time(begin)} to {format_time(end)}"
 
+        changes: list[str] = []
         if existing_user is None:
             badges_text = ", ".join(card_nos) if card_nos else "none"
+            action_summary = f"Created user {employee_no} '{name}' ({validity_text}, badges: {badges_text})"
             logger.info("Creating user {} '{}' on {} ({}, badges: {})",
                         employee_no, name, self._doorbell._config.name, validity_text, badges_text)
         else:
-            changes = []
             old_name = str(existing_user.get("name", ""))
             if name != old_name:
                 changes.append(f"name '{old_name}' -> '{name}'")
@@ -731,6 +816,7 @@ class UserManager:
             if cards_to_delete:
                 changes.append(f"removing badges [{', '.join(cards_to_delete)}]")
             summary = ", ".join(changes) if changes else "no changes"
+            action_summary = f"Updated user {employee_no} '{name}': {summary}"
             logger.info("Updating user {} '{}' on {}: {}", employee_no, name, self._doorbell._config.name, summary)
 
         # Start from the user of the device to keep what the form doesn't edit (doors, schedule...)
@@ -756,6 +842,19 @@ class UserManager:
 
         self._refresh_users()
         self._load(self._label({"employeeNo": employee_no, "name": name}))
+        if self._result_sensor is not None:
+            attrs: dict[str, Any] = {
+                "action": "user_created" if existing_user is None else "user_updated",
+                "employee_no": employee_no,
+                "name": name,
+                "validity": validity_text,
+                "badges": card_nos,
+                "summary": action_summary,
+                "time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            }
+            if changes:
+                attrs["changes"] = changes
+            self._result_sensor.set_attributes(attrs)
         return f"Saved {employee_no} - {name}"
 
     def _delete(self) -> str:
@@ -774,4 +873,13 @@ class UserManager:
         self._isapi("PUT", URL_USER_DELETE, {"UserInfoDelCond": {"EmployeeNoList": [{"employeeNo": employee_no}]}})
         self._clear_form()
         self._refresh_users()
+        if self._result_sensor is not None:
+            self._result_sensor.set_attributes({
+                "action": "user_deleted",
+                "employee_no": employee_no,
+                "name": user_name,
+                "badges": existing_cards,
+                "summary": f"Deleted user {employee_no} '{user_name}' (badges: {badges_text})",
+                "time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            })
         return f"Deleted {employee_no} - {user_name}" if user_name else f"Deleted {employee_no}"

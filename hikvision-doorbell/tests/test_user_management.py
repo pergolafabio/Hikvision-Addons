@@ -42,7 +42,7 @@ class FakeDevice:
             return PASSWORD_STATUS
         if "PrivilegePasswordCfg/capabilities" in url:
             return json.dumps({"PrivilegePasswordCfg": {
-                "passwordType": {"@opt": [5, 6, 7, *range(9, 22)]},
+                "passwordType": {"@opt": [*range(1, 22)]},
                 "newPassword": {"@min": 4, "@max": 6},
                 "lockIDList": {"@size": 1, "@min": 1, "@max": 2},
                 "passwordAlias": {"@min": 0, "@max": 64},
@@ -342,19 +342,18 @@ def test_time_conversions():
 def test_refresh_shows_which_door_passwords_are_configured(manager: UserManager):
     manager._run(manager._refresh_password_status)()
 
-    manager._passwords_sensor.set_state.assert_called_with(2)
+    manager._passwords_sensor.set_state.assert_called_with(1)
     attributes = manager._passwords_sensor.set_attributes.call_args.args[0]
     assert attributes == {
-        "configured": ["engineering", "public1"],
-        "not_configured": ["setupAlarm", "public2"],
+        "configured": ["public1"],
+        "not_configured": ["public2"],
         "slots": [
-            {"password_type": "engineering", "configured": True, "locks": [], "remarks": ""},
-            {"password_type": "setupAlarm", "configured": False, "locks": [], "remarks": ""},
             {"password_type": "public1", "configured": True, "locks": ["Lock 1", "Lock 2"], "remarks": "Front entrance"},
             {"password_type": "public2", "configured": False, "locks": [], "remarks": ""},
         ],
     }
-    assert result(manager) == "2 door password slots configured"
+    assert result(manager) == "1 door password slots configured"
+    assert manager._password_select._entity.options == ["Select password slot", "Public 1", "Public 2"]
 
 
 def test_refreshing_users_does_not_refresh_door_password_status(manager: UserManager, device: FakeDevice):
@@ -370,14 +369,13 @@ def test_saving_a_door_password_sends_the_selected_slot_locks_and_remarks(manage
     manager._set_password_field("new_password", "2468")
     manager._set_password_field("remarks", "Front entrance")
     manager._set_password_lock_from_payload("1", "ON")
-    manager._set_password_lock_from_payload("0", "ON")
 
     manager._run(manager._save_password_slot)()
 
     assert device.password_updates == [{
-        "passwordType": 9,
+        "passwordType": 6,
         "newPassword": "2468",
-        "lockIDList": [1, 0],
+        "lockIDList": [1],
         "passwordAlias": "Front entrance",
     }]
     assert manager._password_form["new_password"] == ""
@@ -393,7 +391,7 @@ def test_door_password_save_validates_the_device_password_length(manager: UserMa
     manager._run(manager._save_password_slot)()
 
     assert device.password_updates == []
-    assert result(manager) == "Error: Door password must be 4-6 characters"
+    assert result(manager) == "Error: Door password must be 4-6 digits"
 
 
 def test_unsupported_door_passwords_are_reported_separately(manager: UserManager, device: FakeDevice):
@@ -475,7 +473,7 @@ def test_save_rejects_valid_from_after_valid_until(manager: UserManager, device:
 
 def test_password_actions_report_to_password_result_sensor(manager: UserManager):
     manager._run(manager._refresh_password_status, manager._password_result_sensor)()
-    assert manager._password_result_sensor.set_state.call_args.args[0] == "2 door password slots configured"
+    assert manager._password_result_sensor.set_state.call_args.args[0] == "1 door password slots configured"
     assert manager._result_sensor.set_state.call_args.args[0] == "Ready"
 
 
@@ -532,7 +530,10 @@ def test_callbacks_log_info_without_exposing_passwords(manager: UserManager, moc
 
 
 def test_public_password_slots_include_public16():
-    assert "public16" in PASSWORD_TYPE_IDS and PASSWORD_TYPE_IDS["public16"] == 24
+    assert PASSWORD_TYPE_IDS["public1"] == 6
+    assert PASSWORD_TYPE_IDS["public6"] == 11
+    assert PASSWORD_TYPE_IDS["public9"] == 14
+    assert PASSWORD_TYPE_IDS["public16"] == 21
 
 
 def test_employee_number_entity_is_not_created_and_removed_from_discovery(manager: UserManager):
@@ -574,3 +575,138 @@ def test_save_and_delete_log_human_readable_details(manager: UserManager, device
     manager._run(manager._delete)()
     assert any("Deleting user 1 'Alice B' (badges: 2222)" in m for m in messages)
     assert result(manager) == "Deleted 1 - Alice B"
+
+
+def test_password_slot_logs_create_and_update_without_password(manager: UserManager, device: FakeDevice, mocker: MockerFixture):
+    import user_management
+    messages = []
+    mocker.patch.object(user_management.logger, "info",
+                        side_effect=lambda fmt, *args: messages.append(fmt.format(*args)))
+
+    manager._run(manager._refresh_password_status, manager._password_result_sensor)()
+    assert any("Refreshed door passwords on Front door: 1 configured (Public 1)" in m for m in messages)
+
+    messages.clear()
+    manager._run(lambda: manager._load_password_slot("Public 2"), manager._password_result_sensor)()
+    manager._set_password_field("new_password", "9876")
+    manager._set_password_field("remarks", "Garage")
+    manager._set_password_lock_from_payload("1", "ON")
+    manager._run(manager._save_password_slot, manager._password_result_sensor)()
+    assert any("Creating door password 'Public 2' on Front door (locks: Lock 1, remarks: 'Garage')" in m for m in messages)
+    assert all("9876" not in m for m in messages)
+
+    messages.clear()
+    manager._run(lambda: manager._load_password_slot("Public 1"), manager._password_result_sensor)()
+    manager._set_password_field("new_password", "5432")
+    manager._set_password_field("remarks", "Side door")
+    manager._set_password_lock_from_payload("1", "ON")
+    manager._run(manager._save_password_slot, manager._password_result_sensor)()
+    assert any("Updating door password 'Public 1' on Front door: password updated" in m
+               and "locks [Lock 1, Lock 2] -> [Lock 1]" in m
+               and "remarks 'Front entrance' -> 'Side door'" in m for m in messages)
+    assert all("5432" not in m for m in messages)
+
+
+def test_door_password_rejects_non_digits(manager: UserManager, device: FakeDevice):
+    manager._run(manager._refresh_password_status, manager._password_result_sensor)()
+    manager._set_password_field("new_password", "12ab")
+    manager._set_password_lock_from_payload("1", "ON")
+    manager._run(manager._save_password_slot, manager._password_result_sensor)()
+    assert device.password_updates == []
+    assert manager._password_result_sensor.set_state.call_args.args[0] == "Error: Door password must be 4-6 digits"
+
+
+def test_door_password_auto_assigns_next_free_slot_when_none_selected(manager: UserManager, device: FakeDevice):
+    manager._run(manager._refresh_password_status, manager._password_result_sensor)()
+    manager._set_password_field("new_password", "2468")
+    manager._set_password_field("remarks", "Guest")
+    manager._set_password_lock_from_payload("1", "ON")
+    manager._run(manager._save_password_slot, manager._password_result_sensor)()
+
+    # public1 was already configured, so public2 (passwordType 7) is chosen automatically
+    assert device.password_updates == [{
+        "passwordType": 7,
+        "newPassword": "2468",
+        "lockIDList": [1],
+        "passwordAlias": "Guest",
+    }]
+    assert manager._password_result_sensor.set_state.call_args.args[0] == "Saved Public 2 door password"
+
+
+def test_delete_door_password_sends_empty_password_and_zero_locks(manager: UserManager, device: FakeDevice, mocker: MockerFixture):
+    import user_management
+    messages = []
+    mocker.patch.object(user_management.logger, "info",
+                        side_effect=lambda fmt, *args: messages.append(fmt.format(*args)))
+
+    manager._run(manager._refresh_password_status, manager._password_result_sensor)()
+    manager._run(lambda: manager._load_password_slot("Public 1"), manager._password_result_sensor)()
+    manager._run(manager._delete_password_slot, manager._password_result_sensor)()
+
+    assert device.password_updates == [{
+        "passwordType": 6,
+        "newPassword": "",
+        "lockIDList": [0, 0],
+        "passwordAlias": "",
+    }]
+    assert manager._password_type == ""
+    assert manager._password_result_sensor.set_state.call_args.args[0] == "Deleted Public 1 door password"
+    assert any("Deleting door password 'Public 1' on Front door" in m for m in messages)
+
+
+def test_delete_door_password_requires_configured_slot(manager: UserManager, device: FakeDevice):
+    manager._run(manager._refresh_password_status, manager._password_result_sensor)()
+    manager._run(manager._delete_password_slot, manager._password_result_sensor)()
+    assert manager._password_result_sensor.set_state.call_args.args[0] == "Error: Select a door password slot to delete"
+
+    manager._run(lambda: manager._load_password_slot("Public 2"), manager._password_result_sensor)()
+    manager._run(manager._delete_password_slot, manager._password_result_sensor)()
+    assert manager._password_result_sensor.set_state.call_args.args[0] == "Error: Public 2 is not configured"
+    assert device.password_updates == []
+
+
+def test_password_locks_are_mutually_exclusive(manager: UserManager):
+    manager._set_password_lock_from_payload("1", "ON")
+    assert manager._password_locks == {"1": True, "0": False}
+
+    manager._set_password_lock_from_payload("0", "ON")
+    assert manager._password_locks == {"1": False, "0": True}
+    manager._password_lock_1.off.assert_called()
+
+
+def test_user_and_password_actions_set_diagnostic_result_attributes(manager: UserManager, device: FakeDevice):
+    fill(manager, name="Alice", card_no="1111")
+    manager._run(manager._save)()
+    attrs = manager._result_sensor.set_attributes.call_args.args[0]
+    assert attrs["action"] == "user_created" and attrs["employee_no"] == "1" and attrs["badges"] == ["1111"]
+    assert attrs["summary"] == "Created user 1 'Alice' (always valid, badges: 1111)"
+    assert attrs["time"]
+
+    fill(manager, name="Alice B", card_no="2222")
+    manager._run(manager._save)()
+    attrs = manager._result_sensor.set_attributes.call_args.args[0]
+    assert attrs["action"] == "user_updated"
+    assert "name 'Alice' -> 'Alice B'" in attrs["summary"]
+
+    manager._run(manager._delete)()
+    attrs = manager._result_sensor.set_attributes.call_args.args[0]
+    assert attrs["action"] == "user_deleted" and attrs["employee_no"] == "1" and attrs["name"] == "Alice B"
+
+    manager._run(manager._refresh_password_status, manager._password_result_sensor)()
+    manager._set_password_field("new_password", "2468")
+    manager._set_password_field("remarks", "Guest")
+    manager._set_password_lock_from_payload("1", "ON")
+    manager._run(manager._save_password_slot, manager._password_result_sensor)()
+    attrs = manager._password_result_sensor.set_attributes.call_args.args[0]
+    assert attrs["action"] == "password_created" and attrs["slot"] == "Public 2"
+    assert "2468" not in str(attrs)
+
+    manager._run(lambda: manager._load_password_slot("Public 1"), manager._password_result_sensor)()
+    manager._run(manager._delete_password_slot, manager._password_result_sensor)()
+    attrs = manager._password_result_sensor.set_attributes.call_args.args[0]
+    assert attrs["action"] == "password_deleted" and attrs["summary"] == "Deleted door password 'Public 1'"
+
+    manager._mqtt_settings.client.publish.assert_any_call(
+        "homeassistant/event/Front-door-Users/Users---Last-action/config", "", retain=True)
+    manager._mqtt_settings.client.publish.assert_any_call(
+        "homeassistant/event/Front-door-Passwords/Passwords---Last-action/config", "", retain=True)
