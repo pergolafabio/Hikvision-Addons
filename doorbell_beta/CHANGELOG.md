@@ -1,5 +1,17 @@
 # Changelog
 
+## 3.0.0-beta.175 - 2026-12-10
+
+### Added
+
+- User and door-password management for supported outdoor stations, grouped into separate linked `<doorbell> Users` and `<doorbell> Passwords` child devices (only created when supported by the device):
+  - **Users:** select an existing user or `New user` (auto-assigns the next employee number), edit name, multiple comma-separated badge numbers, `Always valid` switch and native Home Assistant `datetime` pickers (`Valid from` / `Valid until`), save, delete, and refresh. `Users - Count` lists all users and `Users - Last result` records the last action and changes in its diagnostic attributes
+  - **Passwords:** manage public door password slots (`Public 1`–`Public 16`) with automatic next-slot assignment, 4–6 digit validation, Lock 1 / Lock 2 selection, remarks, save, delete, and refresh. `Passwords - Door password status` shows configured slots and `Passwords - Last result` records the last action in its diagnostic attributes. Password values are never published or logged
+
+### Changed
+
+- Updated GitHub Actions workflows (`actions/checkout@v6`, `actions/setup-python@v6`) for Node.js 24 support
+
 ## 3.0.0-beta.174 - 2026-12-08
 
 ### Fix

@@ -126,7 +126,8 @@ _generate_config = Discoverable.generate_config
 def _generate_config_with_shared_availability(entity: Discoverable) -> dict[str, Any]:
     config = _generate_config(entity)
     if "availability_topic" in config:
-        config["availability_topic"] = _availability_topic(entity._entity.device.name)
+        # Entities of a separate device (e.g. the users) set `doorbell_name`, they are available as their doorbell
+        config["availability_topic"] = _availability_topic(getattr(entity, "doorbell_name", entity._entity.device.name))
     return config
 
 # The library only supports a separate availability topic for each entity

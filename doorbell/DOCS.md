@@ -112,6 +112,12 @@ For each of your doorbells, the following entities are available:
   - `Send notice` (Indoor only: sends the current `Notice text` and optional `Notice JPEG` values.)
   - `Call` (Start a call on an indoor panel and you can also speak (not working with HA Addon, audio card is needed))
   - ...
+- User management (supported outdoor stations; separate linked `Users` and `Passwords` child devices under the doorbell device, marked as Configuration entities in Home Assistant)
+  - Select a user to edit or choose `New user`, then use `Save user` or `Delete user`.
+  - `Badge numbers` accepts comma-separated values, so multiple badges for one user can be listed and managed together.
+  - The `Always valid` switch disables the date range. When it is off, both `Valid from` and `Valid until` are required.
+  - User records have no per-user password field in the Hikvision interface. User details and badges are managed on the Users child device; door-password slots are managed separately on the Passwords child device.
+  - `Refresh users` refreshes user and badge data. The Passwords controls show configured door-password slots, lock assignments, and remarks. Select a slot, enter a replacement 4-6 character password, choose Lock 1 and/or Lock 2, and save; leave the remarks empty to clear them. Hikvision does not return existing door-password values, so saving a slot always requires entering a replacement password.
 - Device triggers (depending on device model)
   - `Motion detected`
   - `Tamper alarm`
