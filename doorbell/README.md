@@ -21,17 +21,21 @@ You feedback is very welcome! If you have any doubt, would like to report an iss
 
 
 ## Features
-- Capture doorbell **events**: _doorbell ringing_ /_motion detection_ /_door unlocked_ / _tamper alarm_
+- Capture doorbell **events** (both Home Assistant `event` entities and device triggers): _doorbell ringing_ / _motion detection_ / _door unlocked (with user name)_ / _tamper alarm_ / _access control & ISAPI alarms_
 - **Open doors** connected to the doorbell (_useful for older devices where port 80 is blocked and `ISAPI` is not available_)
 - Remote actions such as **answering**/**rejecting** the call, **hanging** up.
 
-   _This can be exploited in an HA automation. When for example a Zigbee door sensor signals a door opened, the ringing on the indoor stations and on the Hik-Connect devices is stopped. Se the documentation for more details._
-- **Reboot** the door station
+   _This can be exploited in an HA automation. When for example a Zigbee door sensor signals a door opened, the ringing on the indoor stations and on the Hik-Connect devices is stopped. See the documentation for more details._
+- **Manage users & badges** on supported outdoor stations (create, edit, and delete users, assign multiple badges, choose Lock 1 or Lock 2, and set validity date/time ranges)
+- **Manage public door passwords** on supported outdoor stations (`Public 1`–`Public 16`, Lock 1 or Lock 2, and remarks)
+- **Send notices** (text and optional JPEG image) to indoor stations
+- **Latest snapshot** image entity on incoming calls and unlock/authentication events
+- **Reboot** the door station and send custom **ISAPI requests**
 - Remote scenes / alarm / zone support such as **atHome**/**goOut**/**goToBed**/**custom** on indoor stations
-- Take a snapshot on incoming call
-- Control the backlight of your outdoor station
-- Broadcast an audio file to an indoor station
-- Making a call with an indoor panel with audio
+- Control the **backlight** of your outdoor station
+- **Broadcast** an audio file to an indoor station
+- **Make a call** with an indoor panel with audio
+- Optional **online state** sensor to monitor device connectivity
 - ...
 
 ### Example
