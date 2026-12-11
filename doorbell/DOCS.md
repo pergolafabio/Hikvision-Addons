@@ -93,7 +93,11 @@ For each of your doorbells, the following entities are available:
 - Sensors
   - `Call state` (_idle_, _ringing_, _dismissed_,)
   - `Scene sensor` (Alarm/Scene events (Indoor Station Only))
-  - `Latest snapshot` (On incoming ring event, it will take a snapshot)
+  - `Online state` (Optional: monitors whether the doorbell is reachable via SDK events)
+  - `Latest snapshot` (On incoming ring event or unlock/authentication event, updates with the snapshot image)
+- Event entities
+  - `Ring`, `Motion detection`, `Video intercom alarm`, `Video intercom event`, `Access control alarm`, `ISAPI alarm` (fired together with the device triggers; badge/face unlocks also include the user name).
+  - The last event of each entity is remembered across app restarts and replayed 10 seconds after startup with attributes `replayed: true` and `original_time` so automations can ignore startup replays.
 - Switches
   - `Door relays` (one for each available relay, open the door connected to the output relay of the device)
 - Input Select
@@ -112,12 +116,19 @@ For each of your doorbells, the following entities are available:
   - `Send notice` (Indoor only: sends the current `Notice text` and optional `Notice JPEG` values.)
   - `Call` (Start a call on an indoor panel and you can also speak (not working with HA Addon, audio card is needed))
   - ...
-- User management (supported outdoor stations; separate linked `Users` and `Passwords` child devices under the doorbell device, marked as Configuration entities in Home Assistant)
-  - Select a user to edit or choose `New user`, then use `Save user` or `Delete user`.
-  - `Badge numbers` accepts comma-separated values, so multiple badges for one user can be listed and managed together.
-  - The `Always valid` switch disables the date range. When it is off, both `Valid from` and `Valid until` are required.
-  - User records have no per-user password field in the Hikvision interface. User details and badges are managed on the Users child device; door-password slots are managed separately on the Passwords child device.
-  - `Refresh users` refreshes user and badge data. The Passwords controls show configured door-password slots, lock assignments, and remarks. Select a slot, enter a replacement 4-6 character password, choose Lock 1 and/or Lock 2, and save; leave the remarks empty to clear them. Hikvision does not return existing door-password values, so saving a slot always requires entering a replacement password.
+- User & door-password management (supported outdoor stations only; separate linked `<doorbell> Users` and `<doorbell> Passwords` child devices under the doorbell device, created only for features supported by the device):
+  - **Users** (`<doorbell> Users`):
+    - Select an existing user to edit or choose `New user` (automatically assigns the next employee number when saving), then press `Save user` or `Delete user`.
+    - `Badge numbers` accepts comma-separated values so multiple badges for one user can be managed together.
+    - Choose `Lock 1` or `Lock 2` (mutually exclusive) to assign which relay the user's badges unlock.
+    - The `Always valid` switch disables the date range. When it is off, both `Valid from` and `Valid until` (native Home Assistant date/time pickers) are required and `Valid from` must be earlier than `Valid until`.
+    - `Users - Count` and `Users - Last result` (Diagnostic sensors) list all users and record the last action and changes in their attributes.
+  - **Passwords** (`<doorbell> Passwords`):
+    - Manages public keypad door passwords (`Public 1`–`Public 16`). User records have no per-user password field in Hikvision ISAPI.
+    - Select an existing slot to update or delete, or leave `Select password slot` selected to automatically use the next free slot when saving.
+    - Enter a 4–6 digit password, choose `Lock 1` or `Lock 2` (mutually exclusive), add optional remarks (leave empty to clear), and press `Save door password` or `Delete door password`.
+    - Hikvision devices never return stored door passwords, so updating a slot always requires entering a replacement password. Password values are never published to MQTT or written to logs.
+    - `Passwords - Door password status` and `Passwords - Last result` (Diagnostic sensors) show configured slots, locks, remarks, and the last action.
 - Device triggers (depending on device model)
   - `Motion detected`
   - `Tamper alarm`
