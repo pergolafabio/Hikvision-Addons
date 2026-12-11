@@ -65,12 +65,13 @@ class Event(Discoverable[EventInfo]):
     def restore_last_event(self) -> bool:
         """Fire again the last event saved before the restart, so the entity doesn't stay `unknown`.
         Home Assistant ignores retained event messages, so a normal message is published.
-        The `restored` and `original_time` attributes allow the automations to ignore it. Return whether there was one"""
+        The `replayed` and `original_time` attributes allow the automations to ignore it (`restored` is reserved by HA).
+        Return whether there was one"""
         last_event = _load_last_event(self._entity.device.name, self._entity.unique_id)
         if not last_event or last_event.get("event_type") not in self._entity.event_types:
             return False
         payload = {**last_event.get("attributes", {}), "event_type": last_event["event_type"],
-                   "restored": True, "original_time": last_event.get("time")}
+                   "replayed": True, "original_time": last_event.get("time")}
         self._update_state(json.dumps(payload), retain=False)
         return True
 

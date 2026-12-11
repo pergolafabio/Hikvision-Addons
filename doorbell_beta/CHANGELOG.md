@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.0.0-beta.176 - 2026-12-11
+
+### Fix
+
+- Replayed event entities after an add-on restart now set `replayed: true` instead of `restored: true` (keeping `original_time`), because `restored` is a reserved Home Assistant attribute that caused HA to warn *"This entity is no longer being provided by the mqtt integration"* (#409). Update any automation conditions checking `restored` to check `replayed` instead
+
 ## 3.0.0-beta.175 - 2026-12-10
 
 ### Added

@@ -437,7 +437,8 @@ def test_event_entity_restores_the_last_event_after_a_restart(mocker: MockerFixt
     topic, payload = publish.call_args.args
     assert topic == restarted.state_topic
     data = json.loads(payload)
-    assert data["event_type"] == "ring" and data["type"] == "alarm" and data["restored"] is True
+    assert data["event_type"] == "ring" and data["type"] == "alarm" and data["replayed"] is True
+    assert "restored" not in data
     assert data["original_time"]
     assert publish.call_args.kwargs["retain"] is False
 
