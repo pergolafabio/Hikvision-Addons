@@ -1,4 +1,6 @@
+aiohikvision[isapi]==0.2.9
 attrs==22.2.0
+audioop-lts==0.2.2
 autopep8==2.0.1
 certifi==2026.10.23
 charset-normalizer==3.0.1
@@ -22,7 +24,7 @@ pytest==7.2.1
 pytest-mock==3.10.0
 requests==2.34.2
 ruamel.yaml==0.17.21
-ruamel.yaml.clib==0.2.7
+ruamel.yaml.clib==0.2.15
 tomli==2.0.1
 typing_extensions==4.15.0
 urllib3==2.8.0

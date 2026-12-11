@@ -1,4 +1,4 @@
-FROM python:3.10.21-slim-bookworm AS builder
+FROM python:3.13.18-slim-bookworm AS builder
 
 ARG BUILD_ARCH
 WORKDIR /build
@@ -16,7 +16,7 @@ RUN pip install --no-cache-dir --user -r requirements.txt
 
 
 # Build final image
-FROM python:3.10.21-slim-bookworm
+FROM python:3.13.18-slim-bookworm
 
 ARG BUILD_ARCH
 WORKDIR /app
