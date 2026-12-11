@@ -36,12 +36,17 @@ You feedback is very welcome! If you have any doubt, would like to report an iss
 
 ### Example
 
-Here is an example setup showing two doorbells, an indoor and an outdoor unit:
+Here is an example setup showing two doorbells, an indoor and an outdoor unit and users control:
 
 <p align="center">
-   <img src="https://raw.githubusercontent.com/pergolafabio/Hikvision-Addons/main/hikvision-doorbell/assets/docs_sensors.png" width="500px">
+   <img src="https://raw.githubusercontent.com/pergolafabio/Hikvision-Addons/main/hikvision-doorbell/assets/outdoor.png" width="500px">
 </p>
-
+<p align="center">
+   <img src="https://raw.githubusercontent.com/pergolafabio/Hikvision-Addons/main/hikvision-doorbell/assets/indoor.png" width="500px">
+</p>
+<p align="center">
+   <img src="https://raw.githubusercontent.com/pergolafabio/Hikvision-Addons/main/hikvision-doorbell/assets/users.png" width="500px">
+</p>
 Make sure to read the full documentation here! [Readme](DOCS.md)
 
 ## Getting started
