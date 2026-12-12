@@ -43,7 +43,12 @@ jobs:
             exit 0
           fi
 
-          CHANGED=$(git diff --name-only HEAD~1 HEAD)
+          BEFORE="${{ github.event.before }}"
+          if [[ -n "$BEFORE" && "$BEFORE" != "0000000000000000000000000000000000000000" ]]; then
+            CHANGED=$(git diff --name-only "$BEFORE" HEAD)
+          else
+            CHANGED=$(git diff --name-only HEAD~1 HEAD)
+          fi
           CONFIG_FILE=""
           if echo "$CHANGED" | grep -qx "doorbell/config.yaml"; then
             CONFIG_FILE="doorbell/config.yaml"
