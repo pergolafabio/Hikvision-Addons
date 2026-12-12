@@ -1,5 +1,20 @@
 # Changelog
 
+## 3.0.36 - 2026-12-12
+
+### Added
+
+- User and door-password management for supported outdoor stations, grouped into separate linked `<doorbell> Users` and `<doorbell> Passwords` child devices (only created when supported by the device):
+  - **Users:** select an existing user or `New user` (auto-assigns the next employee number), edit name, multiple comma-separated badge numbers, `Always valid` switch and native Home Assistant `datetime` pickers (`Valid from` / `Valid until`), save, delete, and refresh. `Users - Count` lists all users and `Users - Last result` records the last action and changes in its diagnostic attributes
+  - **Passwords:** manage public door password slots (`Public 1`–`Public 16`) with automatic next-slot assignment, 4–6 digit validation, Lock 1 / Lock 2 selection, remarks, save, delete, and refresh. `Passwords - Door password status` shows configured slots and `Passwords - Last result` records the last action in its diagnostic attributes. Password values are never published or logged
+- Event entities: `Ring` (doorbell) and one for each category of events (video intercom alarm, video intercom event, access control alarm, ISAPI alarm, motion detection), fired together with the device triggers
+
+### Fix
+
+- Replayed event entities after an add-on restart now set `replayed: true` instead of `restored: true` (keeping `original_time`), because `restored` is a reserved Home Assistant attribute that caused HA to warn *"This entity is no longer being provided by the mqtt integration"* (#409). Update any automation conditions checking `restored` to check `replayed` instead
+- No MQTT connection when `ssl` is enabled on the plain-text port 1883, it is now ignored with a warning (#406)
+- ISAPI requests with non-ASCII characters (e.g. umlauts) or spaces in the body failed (#407)
+
 ## 3.0.35 - 2026-11-25
 
 ### Change
