@@ -122,3 +122,31 @@ def test_volume_sliders_load_capabilities_and_update_device(mock_doorbell: Doorb
     mqtt_input._volume_callback("volume", "audio_output_volume")(None, mock_doorbell, msg)
     mock_doorbell.set_audio_out_volume.assert_called_once_with(volume=4)
     sliders[0][1].set_value.assert_called_with(4)
+
+
+def test_motion_detection_switch_loads_initial_state_and_toggles(mock_doorbell: Doorbell, mocker: MockerFixture):
+    mock_doorbell._type = DeviceType.OUTDOOR
+    mock_doorbell.get_audio_out_capabilities.return_value = None
+    mock_doorbell.get_motion_detection.return_value = True
+    mock_doorbell._call_isapi.return_value = '{"backlightMode":"auto"}'
+    registry = Registry()
+    registry[0] = mock_doorbell
+
+    mocker.patch("mqtt_input.extract_device_info", return_value=DeviceInfo(name="test", identifiers="id"))
+    mocker.patch("mqtt.get_shared_client", return_value=Client())
+    mocker.patch("mqtt_input.Button")
+    mocker.patch("mqtt_input.Text")
+    mocker.patch("mqtt_input.Image")
+    mocker.patch("mqtt_input.Select")
+    mocker.patch("mqtt_input.UserManager.is_users_supported", return_value=False)
+    mocker.patch("mqtt_input.UserManager.is_passwords_supported", return_value=False)
+    switch_mock = mocker.Mock()
+    mocker.patch("mqtt_input.Switch", return_value=switch_mock)
+
+    mqtt_input = MQTTInput(AppConfig.MQTT(host="localhost"), registry)
+
+    switch_mock.on.assert_called_once()
+    msg = type("Msg", (), {"payload": b"OFF", "topic": "hmd/switch/Test-doorbell/Motion-detection/command"})()
+    mqtt_input._motion_detection_callback(None, mock_doorbell, msg)
+    mock_doorbell.set_motion_detection.assert_called_once_with(False)
+    switch_mock.off.assert_called_once()

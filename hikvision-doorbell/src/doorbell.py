@@ -1192,6 +1192,37 @@ class Doorbell():
         self._call_isapi("PUT", url, requestBody)
         return new_volume, new_talk
 
+    def get_motion_detection(self) -> Optional[bool]:
+        """Return whether motion detection is enabled on channel 1, or None if unsupported."""
+        url = "/ISAPI/System/Video/inputs/channels/1/motionDetection"
+        try:
+            xml_string = self._call_isapi("GET", url)
+            root = ET.fromstring(xml_string)
+        except (SDKError, ET.ParseError) as err:
+            logger.debug("Motion detection settings not available on {}: {}", self._config.name, err)
+            return None
+        enabled_el = root.find("{*}enabled")
+        if enabled_el is None or not enabled_el.text:
+            return None
+        return enabled_el.text.strip().lower() == "true"
+
+    def set_motion_detection(self, enabled: bool) -> bool:
+        """Enable or disable motion detection on channel 1 while preserving sensitivity and regions."""
+        url = "/ISAPI/System/Video/inputs/channels/1/motionDetection"
+        xml_string = self._call_isapi("GET", url)
+        value = "true" if enabled else "false"
+        updated_xml, count = re.subn(
+            r"(<enabled\b[^>]*>)(?:true|false)(</enabled>)",
+            rf"\g<1>{value}\g<2>",
+            xml_string,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+        if count == 0:
+            raise ValueError("Unable to find <enabled> tag in motionDetection XML")
+        self._call_isapi("PUT", url, updated_xml)
+        return enabled
+
     def mute_audio_output(self):
         try:
             current_settings = self.get_audio_out_settings()

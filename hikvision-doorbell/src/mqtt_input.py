@@ -9,7 +9,7 @@ from config import AppConfig
 from pathlib import Path
 from doorbell import DeviceType, Doorbell, Registry, sanitize_doorbell_name
 from ha_mqtt_discoverable import Settings, Discoverable
-from ha_mqtt_discoverable.sensors import Button, ButtonInfo, Text, TextInfo, SensorInfo, Sensor, ImageInfo, Image, SelectInfo, Select, SwitchInfo, Number, NumberInfo
+from ha_mqtt_discoverable.sensors import Button, ButtonInfo, Text, TextInfo, SensorInfo, Sensor, ImageInfo, Image, SelectInfo, Select, Switch, SwitchInfo, Number, NumberInfo
 from ha_mqtt_discoverable.utils import clean_string
 from loguru import logger
 from mqtt import extract_device_info, _register_reconnect_handler, get_mqtt_settings
@@ -250,6 +250,25 @@ class MQTTInput():
                 if initial_mode in ("on", "off", "auto"):
                     mode_select.select_option(initial_mode)
                     logger.info("Initial backlight mode for {}: {}", doorbell._config.name, initial_mode)
+
+                ###########
+                # Motion detection enable/disable switch (outdoor stations supporting motionDetection)
+                initial_motion = doorbell.get_motion_detection()
+                if initial_motion is not None:
+                    motion_info = SwitchInfo(
+                        name="Motion detection",
+                        unique_id=f"{sanitized_doorbell_name}_motion_detection",
+                        device=device,
+                        icon="mdi:motion-sensor",
+                        default_entity_id=f"{sanitized_doorbell_name}_motion_detection",
+                    )
+                    settings = Settings(mqtt=mqtt_settings, entity=motion_info, manual_availability=True, user_data=doorbell)
+                    motion_switch = Switch(settings, self._motion_detection_callback)
+                    motion_switch.set_availability(True)
+                    (motion_switch.on if initial_motion else motion_switch.off)()
+                    _register_reconnect_handler(motion_switch)
+                    self._sensors[doorbell]['motion_detection'] = motion_switch
+                    logger.info("Initial motion detection for {}: {}", doorbell._config.name, "ON" if initial_motion else "OFF")
 
 
             ##################
@@ -864,6 +883,22 @@ class MQTTInput():
                 mode_select.select_option(command)
         except SDKError as err:
             logger.error("Error while updating mode via ISAPI: {}", err)
+
+    def _motion_detection_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
+        doorbell = self._get_doorbell_from_args(doorbell, message)
+        payload = message.payload.decode("utf-8").strip().upper()
+        if payload not in ("ON", "OFF"):
+            logger.warning("Invalid motion detection payload '{}' for {}", payload, doorbell._config.name)
+            return
+        enabled = payload == "ON"
+        logger.info("Setting motion detection to {} for doorbell: {}", payload, doorbell._config.name)
+        try:
+            doorbell.set_motion_detection(enabled)
+            motion_switch = self._sensors.get(doorbell, {}).get('motion_detection')
+            if motion_switch is not None:
+                (cast(Switch, motion_switch).on if enabled else cast(Switch, motion_switch).off)()
+        except (SDKError, ValueError) as err:
+            logger.error("Error updating motion detection for {}: {}", doorbell._config.name, err)
 
 
     def _at_home_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
