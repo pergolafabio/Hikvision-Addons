@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.0.0-beta.179 - 2026-12-13
+
+### Fix
+
+- Added `snapshot: true`, `event_snapshot: true`, and `privacy_mode: false` to default `options` in `config.yaml` so fresh installs show the default toggles accurately in the Home Assistant UI
+
 ## 3.0.0-beta.178 - 2026-12-13
 
 ### Added

@@ -24,6 +24,9 @@ options:
       ip: ""
       username: admin
       password: ""
+      snapshot: true
+      event_snapshot: true
+      privacy_mode: false
       scenes: false
       online_sensor: false
   system:
