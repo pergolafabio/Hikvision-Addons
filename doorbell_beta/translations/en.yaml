@@ -35,7 +35,11 @@ configuration:
       snapshot:
         name: Snapshot
         description: >-
-          (optional) Take a snapshot when a call is received
+          (optional) Take a snapshot when a call is received (enabled by default)
+      event_snapshot:
+        name: Event Snapshot
+        description: >-
+          (optional) Publish the picture attached by the doorbell on unlock and authentication events (video intercom events) to the Latest snapshot image entity (enabled by default)
       scenes:
         name: Scenes
         description: >-

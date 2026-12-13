@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.0.0-beta.177 - 2026-12-13
+
+### Added
+
+- New optional `event_snapshot` doorbell config option (enabled by default) to publish pictures attached to unlock/authentication events (`video_intercom_event`) to the `Latest snapshot` image entity; `snapshot` (ring events) is also enabled by default now
+- Log the response of custom `ISAPI request` text commands at `INFO` level
+
 ## 3.0.0-beta.176 - 2026-12-11
 
 ### Fix

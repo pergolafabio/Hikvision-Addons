@@ -687,7 +687,7 @@ class MQTTHandler(EventHandler):
             return
         
         picture = getattr(alarm_info, 'picture', None)
-        if isinstance(picture, bytes):
+        if isinstance(picture, bytes) and doorbell._config.event_snapshot is True:
             logger.debug("Event picture of {} bytes received for event {} on {}", len(picture), event_type.name.lower(), doorbell._config.name)
             self._publish_event_picture(doorbell, picture)
 

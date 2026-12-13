@@ -20,6 +20,8 @@ For each of your doorbells, repeat the following configuration:
 | username        | admin         | Username to access the doorbell
 | password        |               | Password to access the doorbell
 | output_relays   | 2             | (optional) Set this option if you don't see the correct number of door switches or if you have attached an secure door control module on your indoor
+| snapshot        | true          | (optional) Take a snapshot when an incoming ring/call event is received
+| event_snapshot  | true          | (optional) Publish the picture attached by the doorbell on unlock and authentication events (`video_intercom_event`) to the `Latest snapshot` image entity
 | scenes          | false         | (optional) Extra Scene buttons for indoor panels
 | online_sensor   | false         | (optional) An extra sensor that checks if the device is online by SDK event, disabled by default, can be resource hungry?
 | call_state_poll | 5             | (optional) Make the call state poll every 5 sec, for devices that dont support the ringing event, devices for example running 3.7.x or newer... 

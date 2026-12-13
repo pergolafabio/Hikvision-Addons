@@ -458,3 +458,19 @@ def test_event_entity_keeps_the_other_persistent_values(mocker: MockerFixture, p
     saved = json.loads(persistent_data_file.read_text())["Outdoor unit"]
     assert saved["broadcast_audio_path"] == "/media/a.wav"
     assert saved["last_events"]["id-test_event"]["event_type"] == "ring"
+
+
+def test_video_intercom_event_picture_respects_event_snapshot_option(
+        mocker: MockerFixture, mocked_doorbell: Doorbell, handler: MQTTHandler):
+    publish = mocker.patch.object(handler, "_publish_event_picture")
+    alarm_info = mocker.Mock()
+    alarm_info.byEventType = 2  # AUTHENTICATION_LOG
+    alarm_info.picture = b"\xff\xd8\xff"
+
+    mocked_doorbell._config.event_snapshot = False
+    asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, mocker.Mock(), alarm_info, 0, None))
+    publish.assert_not_called()
+
+    mocked_doorbell._config.event_snapshot = True
+    asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, mocker.Mock(), alarm_info, 0, None))
+    publish.assert_called_once_with(mocked_doorbell, b"\xff\xd8\xff")

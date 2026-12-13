@@ -92,7 +92,8 @@ class AppConfig(GoodConf):
         username: str
         password: str
         output_relays: Optional[int] = None
-        snapshot: Optional[bool] = False
+        snapshot: Optional[bool] = True
+        event_snapshot: Optional[bool] = True
         scenes: Optional[bool] = False
         online_sensor: Optional[bool] = False
         call_state_poll: Optional[int] = None
