@@ -16,7 +16,7 @@ from paho.mqtt.client import MQTTMessage
 from sdk.hcnetsdk import (NET_DVR_JPEGPARA, NET_DVR_DEVICEINFO_V30)
 import xml.etree.ElementTree as ET
 
-from sdk.utils import SDKError
+from sdk.utils import SDKError, redact_card_numbers
 from user_management import UserManager
 
 _current_instance = None
@@ -1066,7 +1066,8 @@ class MQTTInput():
         try:
             # Use the first element if it exists, otherwise an empty string
             response = doorbell._call_isapi(http_method, url, request_body[0] if request_body else "")
-            logger.info("ISAPI response from {} ({} {}): {}", doorbell._config.name, http_method, url, response)
+            logged_response = redact_card_numbers(response) if doorbell._config.privacy_mode is True else response
+            logger.info("ISAPI response from {} ({} {}): {}", doorbell._config.name, http_method, url, logged_response)
             attributes = {
                 "request": text_string,
                 "response": response

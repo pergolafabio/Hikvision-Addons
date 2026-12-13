@@ -40,6 +40,10 @@ configuration:
         name: Event Snapshot
         description: >-
           (optional) Publish the picture attached by the doorbell on unlock and authentication events (video intercom events) to the Latest snapshot image entity (enabled by default)
+      privacy_mode:
+        name: Privacy Mode
+        description: >-
+          (optional) Omit NFC card/badge numbers from MQTT events, entity attributes, and logs while still resolving user names internally. Disabled by default to preserve existing automations. Note: historical card numbers may still remain in Home Assistant's Recorder database and backups.
       scenes:
         name: Scenes
         description: >-

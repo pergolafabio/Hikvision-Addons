@@ -923,7 +923,8 @@ class Doorbell():
         """
 
         # Delegate actual call to helper function
-        output = call_ISAPI(self._sdk, self.user_id, http_method, url, requestBody)
+        output = call_ISAPI(self._sdk, self.user_id, http_method, url, requestBody,
+                            redact_cards=bool(getattr(self._config, "privacy_mode", False)))
         outputBuffer = output.lpOutBuffer
 
         output_char_p = cast(outputBuffer, c_char_p)
@@ -1130,7 +1131,10 @@ class Doorbell():
             response = self._call_isapi("POST", "/ISAPI/AccessControl/CardInfo/Search?format=json", request_body)
             cards = json.loads(response)["CardInfoSearch"].get("CardInfo", [])
         except (SDKError, ValueError, KeyError) as err:
-            logger.debug("Unable to look up card {}: {}", card_no, err)
+            if getattr(self._config, "privacy_mode", False):
+                logger.debug("Unable to look up card: {}", err)
+            else:
+                logger.debug("Unable to look up card {}: {}", card_no, err)
             return None
         return cards[0].get("employeeNo") if cards else None
 

@@ -5,6 +5,7 @@
 ### Added
 
 - New optional `event_snapshot` doorbell config option (enabled by default) to publish pictures attached to unlock/authentication events (`video_intercom_event`) to the `Latest snapshot` image entity; `snapshot` (ring events) is also enabled by default now
+- New optional `privacy_mode` doorbell config option (disabled by default to avoid breaking existing automations) that omits NFC card/badge numbers from MQTT access/unlock events, `Users - Count` / `Users - Last result` attributes, and logs while still resolving user names internally (#413). Note: previously recorded card numbers may remain in Home Assistant's Recorder database and backups
 - Log the response of custom `ISAPI request` text commands at `INFO` level
 
 ## 3.0.0-beta.176 - 2026-12-11

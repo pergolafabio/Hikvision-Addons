@@ -586,12 +586,17 @@ class MQTTHandler(EventHandler):
             match minor_alarm.name:
                 case "MINOR_LEGAL_CARD_PASS":
                     card_no = bytes(alarm_info.struAcsEventInfo.byCardNo).split(b'\0', 1)[0].decode('utf-8', errors='ignore')
-                    logger.debug("Legal card pass on door {} with card number: {}", door_id, card_no)
+                    privacy = doorbell._config.privacy_mode is True
+                    if privacy:
+                        logger.debug("Legal card pass on door {}", door_id)
+                    else:
+                        logger.debug("Legal card pass on door {} with card number: {}", door_id, card_no)
                     attributes = {
                         'event': 'legal_card_pass',
-                        'card_no': card_no,
                         'door': door_id,
                     }
+                    if not privacy:
+                        attributes['card_no'] = card_no
                     trigger = DeviceTriggerMetadata(name=f"{major_alarm.name.lower()} {minor_alarm.name.lower()}", type=f"", subtype=f"{major_alarm.name.lower()} {minor_alarm.name.lower()}", payload=attributes)
                     self.handle_device_trigger(doorbell, trigger, "acs_alarm")
                 case "MINOR_FACE_VERIFY_PASS":
@@ -656,17 +661,20 @@ class MQTTHandler(EventHandler):
             """
             Helper function to update the sensor and device trigger of a given door
             """
-            logger.info("Door {} unlocked by {} , updating sensor and device trigger", door_id+1, control_source)
+            privacy = doorbell._config.privacy_mode is True
+            actor = (user_name or unlock_name) if privacy else control_source
+            logger.info("Door {} unlocked by {} , updating sensor and device trigger", door_id+1, actor)
             entity_id = f'door_{door_id}'
             door_sensor = cast(Switch, self._sensors[doorbell].get(entity_id))
             last_unlocked = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            attributes = {
-                'control_source': control_source,
-                'number': control_source_decoded,
+            attributes: dict[str, Any] = {
                 'unlock_type': unlock_name,
                 'card_user_id': card_user_id,
                 'last_unlocked': last_unlocked,
             }
+            if not privacy:
+                attributes['control_source'] = control_source
+                attributes['number'] = control_source_decoded
             if user_name:
                 attributes['name'] = user_name
             door_sensor.set_attributes(attributes)
@@ -734,7 +742,7 @@ class MQTTHandler(EventHandler):
 
             case VideoInterComEventType.ILLEGAL_CARD_SWIPING_EVENT:
                 control_source = alarm_info.uEventInfo.struUnlockRecord.controlSource()
-                attributes = {
+                attributes = {} if doorbell._config.privacy_mode is True else {
                     'control_source': control_source,
                 }
                 trigger = DeviceTriggerMetadata(name='illegal_card_swiping_event', type='event', subtype='illegal card_swiping event', payload=attributes)

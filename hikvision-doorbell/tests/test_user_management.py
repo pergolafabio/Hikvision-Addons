@@ -732,3 +732,31 @@ def test_user_locks_are_mutually_exclusive_and_saved_to_right_plan(manager: User
     assert device.users["1"]["RightPlan"] == [{"doorNo": 1, "planTemplateNo": "1"}]
     attrs = manager._result_sensor.set_attributes.call_args.args[0]
     assert "lock Lock 2 -> Lock 1" in attrs["summary"]
+
+
+def test_privacy_mode_omits_badges_from_user_attributes_and_logs(manager: UserManager, device: FakeDevice, mocker: MockerFixture):
+    import user_management
+    from sdk.utils import redact_card_numbers
+    manager._doorbell._config.privacy_mode = True
+    messages = []
+    mocker.patch.object(user_management.logger, "info",
+                        side_effect=lambda fmt, *args: messages.append(fmt.format(*args)))
+
+    manager._text_callback("card_no")(None, None, type("Msg", (), {"payload": b"777888999"})())
+    fill(manager, name="Secret User")
+    manager._run(manager._save)()
+
+    users_attr = manager._users_sensor.set_attributes.call_args.args[0]["users"][0]
+    assert "badges" not in users_attr and users_attr["badge_count"] == 1
+    result_attr = manager._result_sensor.set_attributes.call_args.args[0]
+    assert "badges" not in result_attr and result_attr["badge_count"] == 1
+    assert "777888999" not in result_attr["summary"]
+    assert all("777888999" not in m for m in messages)
+
+    manager._run(manager._delete)()
+    del_attr = manager._result_sensor.set_attributes.call_args.args[0]
+    assert "badges" not in del_attr and del_attr["badge_count"] == 1
+    assert "777888999" not in del_attr["summary"]
+    assert all("777888999" not in m for m in messages)
+
+    assert "777888999" not in redact_card_numbers('{"CardInfo":{"cardNo":"777888999","employeeNo":"1"}}')

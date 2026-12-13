@@ -94,6 +94,7 @@ class AppConfig(GoodConf):
         output_relays: Optional[int] = None
         snapshot: Optional[bool] = True
         event_snapshot: Optional[bool] = True
+        privacy_mode: Optional[bool] = False
         scenes: Optional[bool] = False
         online_sensor: Optional[bool] = False
         call_state_poll: Optional[int] = None

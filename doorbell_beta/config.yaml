@@ -41,6 +41,8 @@ schema:
       password: str
       output_relays: "int?"
       snapshot: "bool?"
+      event_snapshot: "bool?"
+      privacy_mode: "bool?"
       scenes: "bool?"
       online_sensor: "bool?"
       call_state_poll: "int?"

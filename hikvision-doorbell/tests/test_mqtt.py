@@ -474,3 +474,49 @@ def test_video_intercom_event_picture_respects_event_snapshot_option(
     mocked_doorbell._config.event_snapshot = True
     asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, mocker.Mock(), alarm_info, 0, None))
     publish.assert_called_once_with(mocked_doorbell, b"\xff\xd8\xff")
+
+
+def test_privacy_mode_omits_card_numbers_in_events_and_resolves_name(
+        mocker: MockerFixture, mocked_doorbell: Doorbell, handler: MQTTHandler):
+    mocked_doorbell._config.privacy_mode = True
+    mocked_doorbell.get_card_employee_no.return_value = "6"
+    mocked_doorbell.get_user_name.return_value = "Fabio"
+    mocker.patch("mqtt.asyncio.sleep", new=mocker.AsyncMock())
+
+    # ACS legal card pass omits card_no
+    acs_alarm = mocker.Mock()
+    acs_alarm.dwMajor = AcsAlarmInfoMajor.MAJOR_EVENT.value
+    acs_alarm.dwMinor = AcsAlarmInfoMajorEvent.MINOR_LEGAL_CARD_PASS.value
+    acs_alarm.struAcsEventInfo.dwDoorNo = 1
+    acs_alarm.struAcsEventInfo.dwEmployeeNo = 6
+    acs_alarm.struAcsEventInfo.byCardNo = b"987654321\x00"
+    handle_trigger = mocker.patch.object(handler, "handle_device_trigger")
+    asyncio.run(handler.acs_alarm(mocked_doorbell, 0, mocker.Mock(), acs_alarm, 0, None))
+    acs_payload = handle_trigger.call_args.args[1]["payload"]
+    assert "card_no" not in acs_payload and acs_payload["event"] == "legal_card_pass"
+
+    # Video intercom unlock omits control_source and number, keeps resolved name
+    door_switch = mocker.Mock()
+    handler._sensors[mocked_doorbell]["door_0"] = door_switch
+    unlock = mocker.Mock()
+    from sdk.hcnetsdk import UnlockType, VideoInterComEventType
+    unlock.byEventType = VideoInterComEventType.UNLOCK_LOG.value
+    unlock.picture = None
+    unlock.uEventInfo.struUnlockRecord.wLockID = 0
+    unlock.uEventInfo.struUnlockRecord.controlSource.return_value = "987654321"
+    unlock.uEventInfo.struUnlockRecord.controlSource_decoded.return_value = "987654321"
+    unlock.uEventInfo.struUnlockRecord.byUnlockType = UnlockType.CARD.value
+    unlock.uEventInfo.struUnlockRecord.dwCardUserID = 6
+    asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, mocker.Mock(), unlock, 0, None))
+    attrs = door_switch.set_attributes.call_args.args[0]
+    assert "control_source" not in attrs and "number" not in attrs
+    assert attrs["name"] == "Fabio"
+
+    # Illegal card swiping omits control_source
+    illegal = mocker.Mock()
+    illegal.byEventType = VideoInterComEventType.ILLEGAL_CARD_SWIPING_EVENT.value
+    illegal.picture = None
+    illegal.uEventInfo.struUnlockRecord.controlSource.return_value = "111222333"
+    handle_trigger.reset_mock()
+    asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, mocker.Mock(), illegal, 0, None))
+    assert handle_trigger.call_args.args[1]["payload"] == {}
