@@ -45,6 +45,7 @@ def handler(mocked_doorbell: Doorbell, mocker: MockerFixture) -> MQTTHandler:
     # Mock the client and the sensors so no MQTT connection is made
     mocker.patch("mqtt.get_shared_client", return_value=Client())
     mocker.patch("mqtt.Sensor")
+    mocker.patch("mqtt.BinarySensor")
     mocker.patch("mqtt.Switch")
     mocker.patch("mqtt.DeviceTrigger")
     mocker.patch("mqtt.Event", side_effect=lambda *args, **kwargs: mocker.Mock())
@@ -61,6 +62,7 @@ def test_online_sensor_is_created_when_enabled(mocked_doorbell: Doorbell, mocker
     mocker.patch('mqtt.extract_device_info', return_value=DeviceInfo(name="Outdoor unit", identifiers="id"))
     mocker.patch("mqtt.get_shared_client", return_value=Client())
     mocker.patch("mqtt.Sensor")
+    mocker.patch("mqtt.BinarySensor")
     mocker.patch("mqtt.Switch")
     mocker.patch("mqtt.DeviceTrigger")
     mocker.patch("mqtt.Event", side_effect=lambda *args, **kwargs: mocker.Mock())
@@ -90,6 +92,7 @@ async def test_init(mocked_doorbell, mocker: MockerFixture):
     # Mock the sensors so no MQTT connection is made
     mocker.patch("mqtt.BinarySensor")
     mocker.patch("mqtt.Sensor")
+    mocker.patch("mqtt.BinarySensor")
     mocker.patch("mqtt.Switch")
 
     handler = MQTTHandler(mqtt_config, registry)
@@ -520,3 +523,21 @@ def test_privacy_mode_omits_card_numbers_in_events_and_resolves_name(
     handle_trigger.reset_mock()
     asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, mocker.Mock(), illegal, 0, None))
     assert handle_trigger.call_args.args[1]["payload"] == {}
+
+
+def test_outdoor_motion_binary_sensor_turns_on_and_clears(
+        mocker: MockerFixture, mocked_doorbell: Doorbell, handler: MQTTHandler):
+    motion_sensor = handler._sensors[mocked_doorbell]["motion"]
+    motion_sensor.off.assert_called_once()
+    motion_sensor.off.reset_mock()
+
+    mocker.patch("mqtt.MOTION_CLEAR_SECONDS", 0)
+    mocker.patch.object(handler, "handle_device_trigger")
+
+    async def run():
+        await handler.motion_detection(mocked_doorbell, 0, mocker.Mock(), mocker.Mock(), 0, None)
+        motion_sensor.on.assert_called_once()
+        await handler._motion_clear_tasks[mocked_doorbell]
+        motion_sensor.off.assert_called_once()
+
+    asyncio.run(run())

@@ -84,6 +84,9 @@ RESTORE_LAST_EVENT_DELAY_SECONDS = 10
 """Home Assistant needs some time to create the entities from the discovery messages, and an event published
 before it subscribes to the topic is lost"""
 
+MOTION_CLEAR_SECONDS = 15
+"""Reset the outdoor motion binary sensor back to OFF this many seconds after the last motion event"""
+
 def _load_persistent_data() -> dict[str, Any]:
     try:
         with open(PERSISTENT_DATA_FILE, encoding="utf-8") as f:
@@ -307,6 +310,7 @@ class MQTTHandler(EventHandler):
         self._call_states: dict[Doorbell, str] = {}
         self._call_state_versions: dict[Doorbell, int] = {}
         self._snapshot_tasks: dict[Doorbell, asyncio.Task] = {}
+        self._motion_clear_tasks: dict[Doorbell, asyncio.Task] = {}
         
         # Save the MQTT config, needed when a doorbell that was offline is set up later
         self._mqtt_config = config
@@ -342,6 +346,21 @@ class MQTTHandler(EventHandler):
             call_sensor.set_availability(True)
             _register_reconnect_handler(call_sensor)
             self._sensors[doorbell]['call'] = call_sensor
+
+            # Motion binary sensor (outdoor stations only)
+            if doorbell._type is not DeviceType.INDOOR:
+                motion_sensor_info = BinarySensorInfo(
+                    name="Motion",
+                    unique_id=f"{device.identifiers}-motion",
+                    device=device,
+                    device_class="motion",
+                    default_entity_id=f"{sanitized_doorbell_name}_motion",
+                )
+                motion_sensor = BinarySensor(Settings(mqtt=mqtt_settings, entity=motion_sensor_info, manual_availability=True))
+                motion_sensor.off()
+                motion_sensor.set_availability(True)
+                _register_reconnect_handler(motion_sensor)
+                self._sensors[doorbell]['motion'] = motion_sensor
 
             # Event entities, one for each category of events, fired together with the device triggers
             for category, (event_name, device_class, event_types) in EVENT_ENTITIES.items():
@@ -552,6 +571,22 @@ class MQTTHandler(EventHandler):
             user_pointer: c_void_p):
         now = datetime.datetime.now()
         attributes = {'motion_detected': now.strftime("%Y-%m-%d %H:%M:%S")}
+        motion_sensor = self._sensors.get(doorbell, {}).get('motion')
+        if motion_sensor is not None:
+            cast(BinarySensor, motion_sensor).set_attributes(attributes)
+            cast(BinarySensor, motion_sensor).on()
+            pending = self._motion_clear_tasks.get(doorbell)
+            if pending is not None and not pending.done():
+                pending.cancel()
+
+            async def clear_motion(sensor=cast(BinarySensor, motion_sensor)):
+                try:
+                    await asyncio.sleep(MOTION_CLEAR_SECONDS)
+                    sensor.off()
+                except asyncio.CancelledError:
+                    pass
+
+            self._motion_clear_tasks[doorbell] = asyncio.create_task(clear_motion())
         metadata = DeviceTriggerMetadata(name="motion_detection", type="Motion detected", subtype="motion_detection", payload=attributes)
         self.handle_device_trigger(doorbell, metadata, "motion_detection")
 

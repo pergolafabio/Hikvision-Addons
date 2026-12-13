@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.0.0-beta.178 - 2026-12-13
+
+### Added
+
+- Added `Motion` binary sensor (`binary_sensor.<doorbell>_motion`, `device_class: motion`) for outdoor stations, turning `ON` when motion is detected and automatically clearing back to `OFF` after 15 seconds of inactivity
+
 ## 3.0.0-beta.177 - 2026-12-13
 
 ### Added
