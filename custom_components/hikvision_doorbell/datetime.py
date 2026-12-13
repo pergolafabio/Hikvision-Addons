@@ -41,7 +41,7 @@ class HikvisionUserDateTime(HikvisionDoorbellEntity, DateTimeEntity):
 
     async def async_set_value(self, value: datetime) -> None:
         if self._hub.user_manager:
-            self._hub.user_manager.set_datetime_field(self._key, value)
+            self._run_sync_action(self._hub.user_manager.set_datetime_field, self._key, value)
 
 
 async def async_setup_entry(

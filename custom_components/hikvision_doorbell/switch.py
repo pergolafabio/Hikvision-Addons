@@ -33,7 +33,7 @@ class HikvisionDoorSwitch(HikvisionDoorbellEntity, SwitchEntity):
         return self._hub.door_attributes.get(self._door_id, {})
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        await self._hub.async_unlock_door(self._door_id)
+        await self._async_run_action(self._hub.async_unlock_door(self._door_id))
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         self._hub.door_states[self._door_id] = False
@@ -52,10 +52,10 @@ class HikvisionComSwitch(HikvisionDoorbellEntity, SwitchEntity):
         return self._hub.com_states.get(self._com_id, False)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        await self._hub.async_set_com(self._com_id, True)
+        await self._async_run_action(self._hub.async_set_com(self._com_id, True))
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self._hub.async_set_com(self._com_id, False)
+        await self._async_run_action(self._hub.async_set_com(self._com_id, False))
 
 
 class HikvisionMotionDetectionSwitch(HikvisionDoorbellEntity, SwitchEntity):
@@ -69,10 +69,10 @@ class HikvisionMotionDetectionSwitch(HikvisionDoorbellEntity, SwitchEntity):
         return self._hub.motion_detection_enabled
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        await self._hub.async_set_motion_detection(True)
+        await self._async_run_action(self._hub.async_set_motion_detection(True))
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self._hub.async_set_motion_detection(False)
+        await self._async_run_action(self._hub.async_set_motion_detection(False))
 
 
 class HikvisionUserAlwaysValidSwitch(HikvisionDoorbellEntity, SwitchEntity):

@@ -14,6 +14,7 @@ from homeassistant.exceptions import (
     HomeAssistantError,
     ServiceValidationError,
 )
+from homeassistant.helpers import device_registry as dr
 
 from .const import (
     CONF_ALARM_STATE_POLL,
@@ -51,8 +52,8 @@ from .const import (
     SERVICE_UNLOCK_DOOR,
 )
 from .doorbell import DoorbellConfig
-from .hub import DoorbellHub, SDKRuntime
-from .sdk.utils import SDKError, SDKLogLevel
+from .hub import DoorbellHub, SDKRuntime, WorkerSDKError
+from .sdk.utils import SDKLogLevel
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -125,7 +126,9 @@ def _register_services(hass: HomeAssistant, runtime: SDKRuntime) -> None:
         hub = _resolve_hub(runtime, call.data.get("doorbell"))
         try:
             await hub.async_send_notice(call.data.get("text"), call.data.get("image_path"))
-        except (SDKError, ValueError, OSError) as err:
+        except HomeAssistantError:
+            raise
+        except Exception as err:
             raise HomeAssistantError(f"Failed to send notice: {err}") from err
 
     async def handle_call_isapi(call: ServiceCall) -> ServiceResponse:
@@ -136,7 +139,9 @@ def _register_services(hass: HomeAssistant, runtime: SDKRuntime) -> None:
         cmd = f"{method} {url} {body}".strip()
         try:
             response = await hub.async_call_isapi_command(cmd)
-        except SDKError as err:
+        except HomeAssistantError:
+            raise
+        except Exception as err:
             raise HomeAssistantError(f"ISAPI request failed: {err}") from err
         return {"response": response}
 
@@ -148,26 +153,39 @@ def _register_services(hass: HomeAssistant, runtime: SDKRuntime) -> None:
         isapi_cmd, sdk_code = _CALL_SIGNAL_MAP[cmd]
         try:
             await hub.async_call_signal(isapi_cmd, sdk_code)
-        except SDKError as err:
+        except HomeAssistantError:
+            raise
+        except Exception as err:
             raise HomeAssistantError(f"Failed to send call signal '{cmd}': {err}") from err
 
     async def handle_broadcast_audio(call: ServiceCall) -> None:
         hub = _resolve_hub(runtime, call.data.get("doorbell"))
         try:
             await hub.async_broadcast_on(call.data.get("audio_path"))
-        except (SDKError, OSError) as err:
+        except HomeAssistantError:
+            raise
+        except Exception as err:
             raise HomeAssistantError(f"Failed to broadcast audio: {err}") from err
 
     async def handle_stop_broadcast(call: ServiceCall) -> None:
         hub = _resolve_hub(runtime, call.data.get("doorbell"))
         try:
             await hub.async_broadcast_off()
-        except SDKError as err:
+        except HomeAssistantError:
+            raise
+        except Exception as err:
             raise HomeAssistantError(f"Failed to stop broadcast: {err}") from err
 
     async def handle_take_snapshot(call: ServiceCall) -> None:
         hub = _resolve_hub(runtime, call.data.get("doorbell"))
-        data = await hub.async_take_snapshot()
+        try:
+            data = await hub.async_take_snapshot()
+        except HomeAssistantError:
+            raise
+        except Exception as err:
+            raise HomeAssistantError(
+                f"Failed to capture snapshot from {hub.config.name}: {err}"
+            ) from err
         if not data:
             raise HomeAssistantError(f"Failed to capture snapshot from {hub.config.name}")
 
@@ -176,7 +194,9 @@ def _register_services(hass: HomeAssistant, runtime: SDKRuntime) -> None:
         door_id = int(call.data.get("door_id", 1)) - 1
         try:
             await hub.async_unlock_door(door_id)
-        except SDKError as err:
+        except HomeAssistantError:
+            raise
+        except Exception as err:
             raise HomeAssistantError(f"Failed to unlock door {door_id + 1}: {err}") from err
 
     hass.services.async_register(
@@ -271,23 +291,35 @@ async def async_setup_entry(hass: HomeAssistant, entry: HikvisionConfigEntry) ->
 
     cfg, sdk_level = _config_from_entry(entry)
     try:
-        sdk = await runtime.async_ensure_initialized(
+        await runtime.async_ensure_initialized(
             sdk_log_level=sdk_level,
             enable_exception_cb=bool(cfg.online_sensor),
         )
     except Exception as err:
-        raise ConfigEntryNotReady(f"Unable to initialize Hikvision SDK: {err}") from err
+        raise ConfigEntryNotReady(f"Unable to initialize Hikvision SDK worker: {err}") from err
 
-    hub = DoorbellHub(hass, entry.entry_id, runtime.allocate_index(), cfg, sdk)
+    hub = DoorbellHub(hass, entry.entry_id, cfg, runtime)
     try:
         await hub.async_setup()
-    except (SDKError, Exception) as err:
+    except (WorkerSDKError, Exception) as err:
         raise ConfigEntryNotReady(
             f"Unable to connect to Hikvision doorbell {cfg.name} ({cfg.ip}): {err}"
         ) from err
 
     runtime.register_hub(entry.entry_id, hub)
     entry.runtime_data = hub
+
+    device_registry = dr.async_get(hass)
+    parent_device = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, hub.serial_number)},
+        name=hub.config.name,
+        manufacturer="Hikvision",
+        model=hub.model,
+        sw_version=hub.sw_version,
+        hw_version=hub.hw_version,
+    )
+    hub.parent_device_id = parent_device.id
 
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     _register_services(hass, runtime)

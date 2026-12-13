@@ -27,7 +27,7 @@ class HikvisionBacklightModeSelect(HikvisionDoorbellEntity, SelectEntity):
         return self._hub.backlight_mode
 
     async def async_select_option(self, option: str) -> None:
-        await self._hub.async_set_backlight_mode(option)
+        await self._async_run_action(self._hub.async_set_backlight_mode(option))
 
 
 class HikvisionUserSelect(HikvisionDoorbellEntity, SelectEntity):
@@ -54,7 +54,9 @@ class HikvisionUserSelect(HikvisionDoorbellEntity, SelectEntity):
 
     async def async_select_option(self, option: str) -> None:
         if self._hub.user_manager:
-            await self.hass.async_add_executor_job(self._hub.user_manager.load_user, option)
+            await self._async_run_action(
+                self._hub.async_run_sdk(self._hub.user_manager.load_user, option, True)
+            )
 
 
 class HikvisionPasswordSlotSelect(HikvisionDoorbellEntity, SelectEntity):
@@ -81,8 +83,10 @@ class HikvisionPasswordSlotSelect(HikvisionDoorbellEntity, SelectEntity):
 
     async def async_select_option(self, option: str) -> None:
         if self._hub.user_manager:
-            await self.hass.async_add_executor_job(
-                self._hub.user_manager.load_password_slot, option
+            await self._async_run_action(
+                self._hub.async_run_sdk(
+                    self._hub.user_manager.load_password_slot, option, True
+                )
             )
 
 

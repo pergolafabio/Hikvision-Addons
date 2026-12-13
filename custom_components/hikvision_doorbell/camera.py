@@ -9,7 +9,6 @@ from urllib.parse import quote
 from homeassistant.components.camera import (
     Camera,
     CameraEntityFeature,
-    RTCIceCandidateInit,
     WebRTCAnswer,
     WebRTCCandidate,
     WebRTCError,
@@ -18,6 +17,11 @@ from homeassistant.components.camera import (
 )
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+
+try:
+    from webrtc_models import RTCIceCandidateInit
+except ImportError:
+    RTCIceCandidateInit = Any  # type: ignore[assignment,misc]
 
 try:
     from homeassistant.components.camera import CameraEntityCapabilities
@@ -47,6 +51,7 @@ class HikvisionDoorbellCamera(HikvisionDoorbellEntity, Camera):
                 two_way_audio=True
             )
         self._webrtc_sessions: dict[str, Any] = {}
+        self._pending_candidates: dict[str, list[RTCIceCandidateInit]] = {}
 
     @property
     def _stream_identifier(self) -> str:
@@ -106,6 +111,7 @@ class HikvisionDoorbellCamera(HikvisionDoorbellEntity, Camera):
         provider = self._get_go2rtc_provider()
         if provider is None:
             # Fallback to Home Assistant's default WebRTC / stream handling (RTSP only)
+            self._pending_candidates.pop(session_id, None)
             await super().async_handle_async_webrtc_offer(offer_sdp, session_id, send_message)
             return
 
@@ -120,29 +126,54 @@ class HikvisionDoorbellCamera(HikvisionDoorbellEntity, Camera):
                 WsError,
             )
         except ImportError:
+            self._pending_candidates.pop(session_id, None)
             await super().async_handle_async_webrtc_offer(offer_sdp, session_id, send_message)
             return
 
+        self._pending_candidates.setdefault(session_id, [])
         stream_id = self._stream_identifier
-        sources = [
-            self._rtsp_url,
-            self._isapi_audio_url,
-            f"ffmpeg:{stream_id}#audio=opus#query=log_level=debug",
+        candidate_source_sets = [
+            [
+                self._rtsp_url,
+                self._isapi_audio_url,
+                f"ffmpeg:{stream_id}#audio=opus#query=log_level=debug",
+            ],
+            [
+                self._rtsp_url,
+                self._isapi_audio_url,
+            ],
+            [
+                self._rtsp_url,
+                f"ffmpeg:{stream_id}#audio=opus#query=log_level=debug",
+            ],
         ]
 
-        try:
-            await provider._rest_client.streams.add(stream_id, sources)
-        except Go2RtcClientError:
+        last_err: Exception | None = None
+        registered = False
+        for sources in candidate_source_sets:
+            try:
+                await provider._rest_client.streams.add(stream_id, sources)
+                registered = True
+                break
+            except (Go2RtcClientError, Exception) as err:
+                last_err = err
+                redacted = str(err).replace(self._hub.config.password, "***")
+                _LOGGER.warning(
+                    "go2rtc streams.add failed for %s (%d sources): %s",
+                    self._hub.config.name,
+                    len(sources),
+                    redacted,
+                )
+
+        if not registered:
+            self._pending_candidates.pop(session_id, None)
+            redacted = str(last_err).replace(self._hub.config.password, "***") if last_err else "unknown error"
             send_message(
                 WebRTCError(
                     "go2rtc_webrtc_offer_failed",
-                    "Unable to register Hikvision RTSP + ISAPI stream in go2rtc",
+                    f"Unable to register Hikvision stream in go2rtc: {redacted}",
                 )
             )
-            return
-        except Exception as err:
-            _LOGGER.error("Failed to configure go2rtc stream for %s: %s", self._hub.config.name, err)
-            send_message(WebRTCError("go2rtc_webrtc_offer_failed", str(err)))
             return
 
         ws_client = Go2RtcWsClient(provider._session, provider._url, source=stream_id)
@@ -164,13 +195,18 @@ class HikvisionDoorbellCamera(HikvisionDoorbellEntity, Camera):
         ws_client.subscribe(on_messages)
         config = self.async_get_webrtc_client_configuration()
         await ws_client.send(Go2RtcOffer(offer_sdp, config.configuration.ice_servers))
+        for pending in self._pending_candidates.pop(session_id, []):
+            await ws_client.send(Go2RtcCandidate(pending.candidate))
 
     async def async_on_webrtc_candidate(
         self, session_id: str, candidate: RTCIceCandidateInit
     ) -> None:
-        """Forward browser ICE candidates to go2rtc WebRTC session."""
+        """Forward (or buffer early) browser ICE candidates to go2rtc WebRTC session."""
         ws_client = self._webrtc_sessions.get(session_id)
         if ws_client is None:
+            if session_id in self._pending_candidates or self._get_go2rtc_provider() is not None:
+                self._pending_candidates.setdefault(session_id, []).append(candidate)
+                return
             await super().async_on_webrtc_candidate(session_id, candidate)
             return
 
@@ -181,6 +217,7 @@ class HikvisionDoorbellCamera(HikvisionDoorbellEntity, Camera):
     @callback
     def close_webrtc_session(self, session_id: str) -> None:
         """Close the go2rtc WebRTC session."""
+        self._pending_candidates.pop(session_id, None)
         ws_client = self._webrtc_sessions.pop(session_id, None)
         if ws_client is not None:
             self.hass.async_create_task(ws_client.close())

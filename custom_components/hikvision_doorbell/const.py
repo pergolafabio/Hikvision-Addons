@@ -211,7 +211,7 @@ DEVICE_TRIGGERS_DEFINITIONS_EVENT: dict[VideoInterComEventType, DeviceTriggerMet
 }
 
 EVENT_ENTITIES: dict[str, tuple[str, Optional[str], list[str]]] = {
-    "ring": ("Ring", "doorbell", ["ringing"]),
+    "ring": ("Ring", "doorbell", ["ring", "ringing"]),
     "video_intercom_alarm": (
         "Video intercom alarm",
         None,

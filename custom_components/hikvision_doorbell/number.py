@@ -40,7 +40,7 @@ class HikvisionVolumeNumber(HikvisionDoorbellEntity, NumberEntity):
         return float(cap["value"]) if cap and "value" in cap else None
 
     async def async_set_native_value(self, value: float) -> None:
-        await self._hub.async_set_volume(self._tag, int(value))
+        await self._async_run_action(self._hub.async_set_volume(self._tag, int(value)))
 
 
 class HikvisionMotionSensitivityNumber(HikvisionDoorbellEntity, NumberEntity):
@@ -63,7 +63,7 @@ class HikvisionMotionSensitivityNumber(HikvisionDoorbellEntity, NumberEntity):
         )
 
     async def async_set_native_value(self, value: float) -> None:
-        await self._hub.async_set_motion_sensitivity(int(value))
+        await self._async_run_action(self._hub.async_set_motion_sensitivity(int(value)))
 
 
 async def async_setup_entry(

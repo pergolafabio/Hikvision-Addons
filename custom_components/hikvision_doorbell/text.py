@@ -34,7 +34,7 @@ class HikvisionIsapiText(HikvisionDoorbellEntity, TextEntity):
         return self._hub.isapi_attributes
 
     async def async_set_value(self, value: str) -> None:
-        await self._hub.async_call_isapi_command(value)
+        await self._async_run_action(self._hub.async_call_isapi_command(value))
 
 
 class HikvisionRestoredDraftText(HikvisionDoorbellEntity, RestoreEntity, TextEntity):

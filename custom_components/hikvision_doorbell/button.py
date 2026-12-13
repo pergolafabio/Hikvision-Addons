@@ -8,6 +8,7 @@ from typing import Any
 from homeassistant.components.button import ButtonDeviceClass, ButtonEntity
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -47,7 +48,7 @@ class HikvisionDoorbellButton(HikvisionDoorbellEntity, ButtonEntity):
         return self._attrs_fn() if self._attrs_fn else None
 
     async def async_press(self) -> None:
-        await self._press_fn()
+        await self._async_run_action(self._press_fn())
 
 
 async def async_setup_entry(
@@ -57,6 +58,11 @@ async def async_setup_entry(
 ) -> None:
     """Set up Hikvision Doorbell buttons."""
     hub: DoorbellHub = entry.runtime_data
+    async def _press_take_snapshot() -> None:
+        data = await hub.async_take_snapshot()
+        if not data:
+            raise HomeAssistantError(f"Failed to capture snapshot from {hub.config.name}")
+
     entities: list[ButtonEntity] = [
         HikvisionDoorbellButton(
             hub,
@@ -64,7 +70,6 @@ async def async_setup_entry(
             "Reboot",
             hub.async_reboot,
             device_class=ButtonDeviceClass.RESTART,
-            entity_category=EntityCategory.CONFIG,
         ),
         HikvisionDoorbellButton(
             hub,
@@ -107,7 +112,7 @@ async def async_setup_entry(
             hub,
             "take_snapshot",
             "Take Snapshot",
-            hub.async_take_snapshot,
+            _press_take_snapshot,
             icon="mdi:camera",
         ),
     ]
@@ -166,7 +171,7 @@ async def async_setup_entry(
                         hub,
                         "users_save",
                         "Users - Save user",
-                        lambda: hass.async_add_executor_job(um.save_user),
+                        lambda: hub.async_run_sdk(um.save_user, True),
                         device_info=hub.users_device_info,
                         icon="mdi:content-save",
                         entity_category=EntityCategory.CONFIG,
@@ -175,7 +180,7 @@ async def async_setup_entry(
                         hub,
                         "users_delete",
                         "Users - Delete user",
-                        lambda: hass.async_add_executor_job(um.delete_user),
+                        lambda: hub.async_run_sdk(um.delete_user, True),
                         device_info=hub.users_device_info,
                         icon="mdi:account-remove",
                         entity_category=EntityCategory.CONFIG,
@@ -184,7 +189,7 @@ async def async_setup_entry(
                         hub,
                         "users_refresh",
                         "Users - Refresh users",
-                        lambda: hass.async_add_executor_job(um.refresh_users),
+                        lambda: hub.async_run_sdk(um.refresh_users, True),
                         device_info=hub.users_device_info,
                         icon="mdi:refresh",
                         entity_category=EntityCategory.CONFIG,
@@ -198,7 +203,7 @@ async def async_setup_entry(
                         hub,
                         "refresh_passwords",
                         "Passwords - Refresh door password status",
-                        lambda: hass.async_add_executor_job(um.refresh_password_status),
+                        lambda: hub.async_run_sdk(um.refresh_password_status, True),
                         device_info=hub.passwords_device_info,
                         icon="mdi:refresh",
                         entity_category=EntityCategory.CONFIG,
@@ -207,7 +212,7 @@ async def async_setup_entry(
                         hub,
                         "save_door_password",
                         "Passwords - Save door password",
-                        lambda: hass.async_add_executor_job(um.save_password_slot),
+                        lambda: hub.async_run_sdk(um.save_password_slot, True),
                         device_info=hub.passwords_device_info,
                         icon="mdi:content-save",
                         entity_category=EntityCategory.CONFIG,
@@ -216,7 +221,7 @@ async def async_setup_entry(
                         hub,
                         "delete_door_password",
                         "Passwords - Delete door password",
-                        lambda: hass.async_add_executor_job(um.delete_password_slot),
+                        lambda: hub.async_run_sdk(um.delete_password_slot, True),
                         device_info=hub.passwords_device_info,
                         icon="mdi:delete",
                         entity_category=EntityCategory.CONFIG,

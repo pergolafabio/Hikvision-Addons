@@ -18,15 +18,32 @@
    </a>
 </p>
 
-This repository can be added to an Home Assistant OS installation.
-It provides the following apps:
+This repository provides both a **Home Assistant App (Add-on, MQTT-based)** and a **native Home Assistant Custom Component (no MQTT, with Two-Way Audio)** for Hikvision IP doorbells and indoor stations.
 
-## [Hikvision Doorbell](doorbell/README.md)
+## [Hikvision Doorbell App (MQTT)](doorbell/README.md)
 
-Connect your Hikvision IP doorbells to receive events (motion detection, incoming call, etc..) and relay back commands (reject call, open doors, take snapshots, etc...).
+MQTT-based Home Assistant App (Add-on) that connects your Hikvision IP doorbells and indoor stations to Home Assistant via MQTT Discovery — ideal for Home Assistant OS or standalone Docker setups.
 
 To quickly get started, click the following button:
 [![Open your Home Assistant instance and show the dashboard of a Supervisor apps.](https://my.home-assistant.io/badges/supervisor_addon.svg)](https://my.home-assistant.io/redirect/supervisor_addon/?addon=aff2db71_hikvision_doorbell&repository_url=https%3A%2F%2Fgithub.com%2Fpergolafabio%2FHikvision-Addons)
+
+## [Hikvision Doorbell Custom Component (Native / Two-Way Audio)](custom_components/hikvision_doorbell/README.md)
+
+Native Home Assistant integration (`custom_components/hikvision_doorbell`) with **no MQTT broker required**, UI config flow setup, isolated SDK worker process, and a **native Home Assistant Camera entity with Two-Way Audio** (RTSP + ISAPI via Home Assistant's built-in `go2rtc`, HA 2026.11+).
+
+> **Note (Two-Way Audio):** Native two-way audio in Home Assistant (2026.11+) is currently a Labs feature and must be enabled under **Settings → System → Labs → Two-way audio** (requires accessing Home Assistant over HTTPS for browser microphone access).
+
+## What It Can Do
+
+Both the MQTT App and the Custom Component expose your Hikvision outdoor and indoor intercom stations in Home Assistant:
+
+- **Real-Time Events & Sensors:** Incoming doorbell ring / call state, missed calls, motion detection, door unlock / access control events (card, face, fingerprint, PIN, indoor unlock), tamper & zone alarms, and device online/offline status.
+- **Door & Call Control:** Unlock doors and indoor COM relays, answer / reject / hang up calls, initiate intercom calls, and reboot stations.
+- **Snapshots & Live Video:** Automatic snapshots on ring and unlock/authentication events, on-demand snapshot capture, plus a **live Camera entity with Two-Way Audio** (Custom Component).
+- **Audio & Device Settings:** Output & talk volume sliders, outdoor motion detection switch & sensitivity slider, outdoor backlight mode (`on` / `off` / `auto`), and indoor station scenes (Home, Away, Sleep, Custom).
+- **Notices & Announcements:** Send text and image notices directly to indoor stations, and broadcast audio messages.
+- **Access Management:** Manage outdoor station users, RFID cards/badges, validity dates, and public door unlock passwords directly from Home Assistant, plus privacy mode to redact sensitive card numbers.
+- **Custom ISAPI Commands:** Execute raw ISAPI `GET` / `PUT` / `POST` / `DELETE` requests directly against your stations.
 
 
 ## [Running as a standalone container](docs/docker.md)
@@ -48,7 +65,7 @@ The code and documentation of this repository are released under the [MIT Licens
 
 The following files are not covered by it: they belong to their own authors and keep their own terms.
 
-- `hikvision-doorbell/lib-amd64/` and `hikvision-doorbell/lib-aarch64/`: Hikvision's Device Network SDK (HCNetSDK), proprietary, redistributed as Hikvision ships it, together with the libraries it bundles (OpenSSL, zlib, OpenAL), each under its own license.
+- `hikvision-doorbell/lib-amd64/`, `hikvision-doorbell/lib-aarch64/`, and `custom_components/hikvision_doorbell/sdk/libs/`: Hikvision's Device Network SDK (HCNetSDK), proprietary, redistributed as Hikvision ships it, together with the libraries it bundles (OpenSSL, zlib, OpenAL), each under its own license.
 - `hikvision-doorbell/docs/Device Network SDK.pdf` and `hikvision-doorbell/docs/Device Network SDK Programming Manual.chm`: Hikvision's documentation.
 - `hikvision-doorbell/examples/hikcli-main/`: hikcli, under the Apache License 2.0 (see its `LICENSE`).
 - `doorbell/icon.png`, `doorbell/logo.png`, `doorbell_beta/icon.png` and `doorbell_beta/logo.png`: the Hik-Connect logo. Hikvision and Hik-Connect are trademarks of Hangzhou Hikvision Digital Technology Co., Ltd.; this project is not affiliated with or endorsed by Hikvision.

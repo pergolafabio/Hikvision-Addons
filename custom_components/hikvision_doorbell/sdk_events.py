@@ -214,15 +214,21 @@ class EventManager:
             picture = event_picture(alarm_info)
             alarm_info = NET_DVR_VIDEO_INTERCOM_EVENT.from_buffer_copy(alarm_info)
             alarm_info.picture = picture
+        elif isinstance(alarm_info, NET_DVR_ALARMINFO_V30):
+            alarm_info = NET_DVR_ALARMINFO_V30.from_buffer_copy(alarm_info)
+        elif isinstance(alarm_info, NET_DVR_VIDEO_INTERCOM_ALARM):
+            alarm_info = NET_DVR_VIDEO_INTERCOM_ALARM.from_buffer_copy(alarm_info)
+        elif isinstance(alarm_info, NET_DVR_ACS_ALARM_INFO):
+            alarm_info = NET_DVR_ACS_ALARM_INFO.from_buffer_copy(alarm_info)
 
-        future = asyncio.run_coroutine_threadsafe(
-            self._invoke_handlers(command, device, alarm_info, buffer_length, user_pointer),
-            self._async_loop,
-        )
-        try:
-            future.result(timeout=10)
-        except Exception as err:
-            _LOGGER.error("Error dispatching SDK callback: %s", err)
+        device_copy = NET_DVR_ALARMER.from_buffer_copy(device)
+        if not self._async_loop.is_closed():
+            asyncio.run_coroutine_threadsafe(
+                self._invoke_handlers(
+                    command, device_copy, alarm_info, buffer_length, user_pointer
+                ),
+                self._async_loop,
+            )
 
     async def _process_exception(self, exception_type: int, user_id: int) -> None:
         target_doorbell: Optional[Doorbell] = None

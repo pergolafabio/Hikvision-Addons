@@ -5,13 +5,12 @@ from __future__ import annotations
 from ctypes import (
     CDLL,
     POINTER,
-    Structure,
+    RTLD_GLOBAL,
     addressof,
     byref,
     c_char,
     c_char_p,
     c_int,
-    c_long,
     c_void_p,
     cdll,
     create_string_buffer,
@@ -25,6 +24,7 @@ import re
 from typing import Optional, TypedDict
 
 from .hcnetsdk import (
+    BOOL,
     DWORD,
     LONG,
     NET_DVR_DEVICEINFO_V30,
@@ -32,24 +32,63 @@ from .hcnetsdk import (
     NET_DVR_XML_CONFIG_INPUT,
     NET_DVR_XML_CONFIG_OUTPUT,
     WORD,
+    fExceptionCallBack,
     fMessageCallBack,
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-# NET_DVR_SetSDKInitCfg enum values
-NET_SDK_INIT_CFG_SDK_PATH = 2
-NET_SDK_INIT_CFG_LIBEAY_PATH = 3
-NET_SDK_INIT_CFG_SSLEAY_PATH = 4
+_PRELOADED_LIBS: list[CDLL] = []
 
 
-class NET_DVR_LOCAL_SDK_PATH(Structure):
-    """Struct for NET_DVR_SetSDKInitCfg(NET_SDK_INIT_CFG_SDK_PATH, ...)."""
+def _preload_sdk_libraries(lib_dir: str) -> None:
+    """Preload bundled OpenSSL, core, and HCNetSDKCom libraries single-threaded.
 
-    _fields_ = [
-        ("sPath", c_char * 256),
-        ("byRes", c_char * 128),
+    On musl (Alpine / Home Assistant OS), lazy dlopen() of HCNetSDKCom/*.so inside
+    NET_DVR_SetupAlarmChan_V50 / NET_DVR_STDXMLConfig runs concurrently with SDK
+    background threads started by NET_DVR_Init() / NET_DVR_Login_V30. Preloading
+    them eagerly while the worker is still single-threaded avoids dynamic-linker
+    and C++ static-init races.
+    """
+    rtld_now = getattr(os, "RTLD_NOW", 2)
+    com_dir = os.path.join(lib_dir, "HCNetSDKCom")
+
+    # Preload bundled OpenSSL + core libs first
+    global_libs = [
+        "libcrypto.so.1.0.0",
+        "libcrypto.so.1.1",
+        "libssl.so.1.1",
+        "libssl.so",
+        "libhpr.so",
+        "libHCCore.so",
     ]
+    for name in global_libs:
+        path = os.path.join(lib_dir, name)
+        if os.path.exists(path):
+            try:
+                _PRELOADED_LIBS.append(CDLL(path, mode=RTLD_GLOBAL | rtld_now))
+                _LOGGER.debug("Preloaded %s", name)
+            except OSError as err:
+                _LOGGER.debug("Skipping preload of %s: %s", name, err)
+
+    # Preload HCNetSDKCom modules before NET_DVR_Init spawns background threads
+    com_libs = [
+        "libHCCoreDevCfg.so",
+        "libHCAlarm.so",
+        "libHCGeneralCfgMgr.so",
+        "libHCPreview.so",
+        "libHCPlayBack.so",
+        "libHCDisplay.so",
+        "libHCVoiceTalk.so",
+        "libHCIndustry.so",
+    ]
+    for name in com_libs:
+        path = os.path.join(com_dir, name)
+        if os.path.exists(path):
+            try:
+                _PRELOADED_LIBS.append(CDLL(path, mode=rtld_now))
+                _LOGGER.debug("Preloaded HCNetSDKCom/%s", name)
+            except OSError as err:
+                _LOGGER.debug("Skipping preload of HCNetSDKCom/%s: %s", name, err)
 
 
 class SDKLogLevel(IntEnum):
@@ -93,14 +132,26 @@ def loadSDK() -> CDLL:
     if not os.path.exists(hcnetsdk_path):
         raise RuntimeError(f"Hikvision SDK library not found at {hcnetsdk_path}")
 
-    _LOGGER.debug("Loading library from %s", hcnetsdk_path)
-    lib = cdll.LoadLibrary(hcnetsdk_path)
+    _LOGGER.info("Preloading bundled Hikvision SDK libraries from %s", lib_dir)
+    _preload_sdk_libraries(lib_dir)
+
+    _LOGGER.info("Loading Hikvision SDK library from %s", hcnetsdk_path)
+    lib = CDLL(hcnetsdk_path, mode=getattr(os, "RTLD_NOW", 2))
     setupFunctionTypes(lib)
+    _LOGGER.info("Hikvision SDK library loaded successfully")
     return lib
 
 
 def setupFunctionTypes(lib: CDLL) -> None:
     """Define argument and return types for ctypes SDK calls."""
+    lib.NET_DVR_Init.argtypes = []
+    lib.NET_DVR_Init.restype = BOOL
+    lib.NET_DVR_Cleanup.argtypes = []
+    lib.NET_DVR_Cleanup.restype = BOOL
+    lib.NET_DVR_GetLastError.argtypes = []
+    lib.NET_DVR_GetLastError.restype = DWORD
+    lib.NET_DVR_GetErrorMsg.argtypes = [POINTER(LONG)]
+    lib.NET_DVR_GetErrorMsg.restype = c_char_p
     lib.NET_DVR_Login_V30.argtypes = [
         c_char_p,
         WORD,
@@ -108,21 +159,35 @@ def setupFunctionTypes(lib: CDLL) -> None:
         c_char_p,
         POINTER(NET_DVR_DEVICEINFO_V30),
     ]
-    lib.NET_DVR_Logout_V30.argtypes = [c_int]
-    lib.NET_DVR_GetErrorMsg.argtypes = [POINTER(c_long)]
+    lib.NET_DVR_Login_V30.restype = LONG
+    lib.NET_DVR_Logout_V30.argtypes = [LONG]
+    lib.NET_DVR_Logout_V30.restype = BOOL
     lib.NET_DVR_SetDVRMessageCallBack_V50.argtypes = [c_int, fMessageCallBack, c_void_p]
+    lib.NET_DVR_SetDVRMessageCallBack_V50.restype = BOOL
+    lib.NET_DVR_SetExceptionCallBack_V30.argtypes = [
+        DWORD,
+        c_void_p,
+        fExceptionCallBack,
+        c_void_p,
+    ]
+    lib.NET_DVR_SetExceptionCallBack_V30.restype = BOOL
     lib.NET_DVR_SetupAlarmChan_V50.argtypes = [
         LONG,
-        NET_DVR_SETUPALARM_PARAM_V50,
+        POINTER(NET_DVR_SETUPALARM_PARAM_V50),
         c_char_p,
         DWORD,
     ]
+    lib.NET_DVR_SetupAlarmChan_V50.restype = LONG
+    lib.NET_DVR_CloseAlarmChan_V30.argtypes = [LONG]
+    lib.NET_DVR_CloseAlarmChan_V30.restype = BOOL
     lib.NET_DVR_RemoteControl.argtypes = [LONG, DWORD, c_void_p, DWORD]
+    lib.NET_DVR_RemoteControl.restype = BOOL
     lib.NET_DVR_STDXMLConfig.argtypes = [
         LONG,
         POINTER(NET_DVR_XML_CONFIG_INPUT),
         POINTER(NET_DVR_XML_CONFIG_OUTPUT),
     ]
+    lib.NET_DVR_STDXMLConfig.restype = BOOL
     lib.NET_DVR_GetDeviceAbility.argtypes = [
         LONG,
         DWORD,
@@ -131,36 +196,63 @@ def setupFunctionTypes(lib: CDLL) -> None:
         c_char_p,
         DWORD,
     ]
-    lib.NET_DVR_GetErrorMsg.restype = c_char_p
+    lib.NET_DVR_GetDeviceAbility.restype = BOOL
+    lib.NET_DVR_GetDVRConfig.argtypes = [
+        LONG,
+        DWORD,
+        LONG,
+        c_void_p,
+        DWORD,
+        POINTER(DWORD),
+    ]
+    lib.NET_DVR_GetDVRConfig.restype = BOOL
+    lib.NET_DVR_SetDVRConfig.argtypes = [LONG, DWORD, LONG, c_void_p, DWORD]
+    lib.NET_DVR_SetDVRConfig.restype = BOOL
+    lib.NET_DVR_GetDeviceStatus.argtypes = [
+        LONG,
+        DWORD,
+        DWORD,
+        c_void_p,
+        DWORD,
+        c_void_p,
+        c_void_p,
+        DWORD,
+    ]
+    lib.NET_DVR_GetDeviceStatus.restype = BOOL
+    lib.NET_DVR_CaptureJPEGPicture_NEW.argtypes = [
+        LONG,
+        LONG,
+        c_void_p,
+        c_char_p,
+        DWORD,
+        POINTER(DWORD),
+    ]
+    lib.NET_DVR_CaptureJPEGPicture_NEW.restype = BOOL
+    lib.NET_DVR_StartRemoteConfig.argtypes = [
+        LONG,
+        DWORD,
+        c_void_p,
+        DWORD,
+        c_void_p,
+        c_void_p,
+    ]
+    lib.NET_DVR_StartRemoteConfig.restype = LONG
+    lib.NET_DVR_SendRemoteConfig.argtypes = [LONG, DWORD, c_void_p, DWORD]
+    lib.NET_DVR_SendRemoteConfig.restype = BOOL
+    lib.NET_DVR_StopRemoteConfig.argtypes = [LONG]
+    lib.NET_DVR_StopRemoteConfig.restype = BOOL
+    lib.NET_DVR_SetLogToFile.argtypes = [DWORD, c_char_p, BOOL]
+    lib.NET_DVR_SetLogToFile.restype = BOOL
+    lib.NET_DVR_SetValidIP.argtypes = [DWORD, BOOL]
+    lib.NET_DVR_SetValidIP.restype = BOOL
 
 
 def setupSDK(sdk: CDLL, config: Optional[SDKConfig] = None) -> None:
     """Initialize the SDK. Must be called before any method of it is invoked."""
-    _LOGGER.debug("Initializing Hikvision SDK")
-
-    # Point HCNetSDK to our bundled lib directory (HCNetSDKCom, libcrypto, libssl)
-    try:
-        lib_dir = get_sdk_lib_dir()
-        sdk_path_cfg = NET_DVR_LOCAL_SDK_PATH()
-        sdk_path_cfg.sPath = lib_dir.encode("utf-8")
-        sdk.NET_DVR_SetSDKInitCfg(NET_SDK_INIT_CFG_SDK_PATH, byref(sdk_path_cfg))
-
-        libcrypto_path = os.path.join(lib_dir, "libcrypto.so")
-        libssl_path = os.path.join(lib_dir, "libssl.so")
-        if os.path.exists(libcrypto_path):
-            sdk.NET_DVR_SetSDKInitCfg(
-                NET_SDK_INIT_CFG_LIBEAY_PATH,
-                create_string_buffer(libcrypto_path.encode("utf-8")),
-            )
-        if os.path.exists(libssl_path):
-            sdk.NET_DVR_SetSDKInitCfg(
-                NET_SDK_INIT_CFG_SSLEAY_PATH,
-                create_string_buffer(libssl_path.encode("utf-8")),
-            )
-    except Exception as err:
-        _LOGGER.debug("NET_DVR_SetSDKInitCfg skipped/failed: %s", err)
+    _LOGGER.info("Calling NET_DVR_Init()")
 
     sdk_init_result = sdk.NET_DVR_Init()
+    _LOGGER.info("NET_DVR_Init() returned %s", sdk_init_result)
     if not sdk_init_result:
         raise RuntimeError(f"Unable to initialize SDK, init returned {sdk_init_result}")
 
@@ -168,17 +260,19 @@ def setupSDK(sdk: CDLL, config: Optional[SDKConfig] = None) -> None:
         log_dir = config["log_dir"]
         if config["log_level"] != SDKLogLevel.NONE:
             os.makedirs(log_dir, exist_ok=True)
+        _LOGGER.debug("Calling NET_DVR_SetLogToFile(level=%s, dir=%s)", config["log_level"].name, log_dir)
         result = sdk.NET_DVR_SetLogToFile(
             config["log_level"].value, bytes(log_dir, "utf-8"), False
         )
         if not result:
             _LOGGER.warning("Cannot configure SDK logs, returned %s", result)
 
+    _LOGGER.debug("Calling NET_DVR_SetValidIP(0, True)")
     valid_ip_result = sdk.NET_DVR_SetValidIP(0, True)
     if not valid_ip_result:
         _LOGGER.warning("SDK setValidIP returned %s", valid_ip_result)
 
-    _LOGGER.debug("Hikvision SDK initialized")
+    _LOGGER.info("Hikvision SDK initialized successfully")
 
 
 def shutdownSDK(sdk: CDLL) -> None:
@@ -214,14 +308,14 @@ def call_ISAPI(
     _LOGGER.debug("Call ISAPI request: %s %s %s", http_method, url, logged_body)
 
     inputStruct = NET_DVR_XML_CONFIG_INPUT()
-    urlSize = (c_char * 256)()
 
-    requestUrlBuffer = create_string_buffer(inUrl.encode("utf-8"))
+    requestUrlBytes = inUrl.encode("utf-8")
+    requestUrlBuffer = create_string_buffer(requestUrlBytes, max(256, len(requestUrlBytes) + 1))
     inputStruct.lpRequestUrl = addressof(requestUrlBuffer)
-    inputStruct.dwRequestUrlLen = len(urlSize)
+    inputStruct.dwRequestUrlLen = len(requestUrlBytes)
 
     requestBodyBytes = requestBody.encode("utf-8")
-    inputBuffer = create_string_buffer(requestBodyBytes)
+    inputBuffer = create_string_buffer(requestBodyBytes, max(1, len(requestBodyBytes) + 1))
     inputStruct.lpInBuffer = addressof(inputBuffer)
     inputStruct.dwInBufferSize = len(requestBodyBytes)
     inputStruct.dwSize = sizeof(inputStruct)
@@ -239,7 +333,7 @@ def call_ISAPI(
     outputStruct.dwSize = sizeof(outputStruct)
     outputStruct._buffers = (outputBuffer, responseStatusBuffer, requestUrlBuffer, inputBuffer)
 
-    result = sdk.NET_DVR_STDXMLConfig(user_id, inputStruct, outputStruct)
+    result = sdk.NET_DVR_STDXMLConfig(user_id, byref(inputStruct), byref(outputStruct))
 
     if not result:
         _LOGGER.debug(
@@ -262,7 +356,9 @@ class SDKError(RuntimeError):
     def __init__(self, sdk: CDLL, user_message: str, *args: object) -> None:
         super().__init__(*args)
         error_code = sdk.NET_DVR_GetLastError()
-        error_message: str = sdk.NET_DVR_GetErrorMsg(c_long(error_code)).decode(
-            "utf-8", errors="replace"
+        err_val = LONG(error_code)
+        raw_msg = sdk.NET_DVR_GetErrorMsg(byref(err_val))
+        error_message: str = (
+            raw_msg.decode("utf-8", errors="replace") if raw_msg else "Unknown SDK error"
         )
         self.args = (user_message, error_code, error_message, *self.args)

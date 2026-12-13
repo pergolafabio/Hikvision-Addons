@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 import logging
 from typing import Any
 
@@ -37,9 +38,9 @@ from .const import (
     DEFAULT_SNAPSHOT,
     DOMAIN,
 )
-from .doorbell import Doorbell, DoorbellConfig
-from .hub import SDKRuntime
-from .sdk.utils import SDKError, SDKLogLevel
+from .doorbell import DoorbellConfig
+from .hub import SDKRuntime, WorkerSDKError
+from .sdk.utils import SDKLogLevel
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -110,11 +111,17 @@ class HikvisionDoorbellConfigFlow(ConfigFlow, domain=DOMAIN):
     VERSION = 1
 
     async def _async_validate_connection(self, user_input: dict[str, Any]) -> str:
-        """Validate credentials against the device via HCNetSDK and return its serial number."""
+        """Validate credentials via the isolated SDK worker and return serial number."""
+        _LOGGER.debug(
+            "Validating connection to %s (%s:%s)",
+            user_input[CONF_NAME],
+            user_input[CONF_HOST],
+            user_input[CONF_PORT],
+        )
         runtime: SDKRuntime = self.hass.data.setdefault(DOMAIN, {}).setdefault(
             "runtime", SDKRuntime(self.hass)
         )
-        sdk = await runtime.async_ensure_initialized()
+        await runtime.async_ensure_initialized()
         cfg = DoorbellConfig(
             name=user_input[CONF_NAME],
             ip=user_input[CONF_HOST],
@@ -122,15 +129,8 @@ class HikvisionDoorbellConfigFlow(ConfigFlow, domain=DOMAIN):
             username=user_input[CONF_USERNAME],
             password=user_input[CONF_PASSWORD],
         )
-
-        def _test_login() -> str:
-            probe = Doorbell(-1, cfg, sdk)
-            probe.authenticate()
-            serial = probe._device_info.serialNumber() or cfg.ip
-            probe.logout()
-            return serial
-
-        return await self.hass.async_add_executor_job(_test_login)
+        res = await runtime.async_call("probe", {"config": asdict(cfg)})
+        return str(res["serial_number"])
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -163,10 +163,10 @@ class HikvisionDoorbellConfigFlow(ConfigFlow, domain=DOMAIN):
                         CONF_SDK_LOG_LEVEL: DEFAULT_SDK_LOG_LEVEL,
                     },
                 )
-            except SDKError as err:
+            except WorkerSDKError as err:
                 _LOGGER.error("SDK authentication failed: %s", err)
                 errors["base"] = "cannot_connect"
-            except RuntimeError as err:
+            except (RuntimeError, OSError) as err:
                 _LOGGER.error("SDK initialization failed: %s", err)
                 errors["base"] = "sdk_error"
             except Exception as err:
@@ -202,10 +202,10 @@ class HikvisionDoorbellConfigFlow(ConfigFlow, domain=DOMAIN):
                         CONF_PASSWORD: user_input[CONF_PASSWORD],
                     },
                 )
-            except SDKError as err:
+            except WorkerSDKError as err:
                 _LOGGER.error("SDK reconfiguration failed: %s", err)
                 errors["base"] = "cannot_connect"
-            except RuntimeError as err:
+            except (RuntimeError, OSError) as err:
                 _LOGGER.error("SDK initialization failed: %s", err)
                 errors["base"] = "sdk_error"
             except Exception as err:

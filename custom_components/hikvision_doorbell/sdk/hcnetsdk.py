@@ -2,10 +2,10 @@ from ctypes import CFUNCTYPE, Structure, POINTER, c_char_p, c_int, c_ushort, c_u
 from enum import Enum, IntEnum
 import re
 
-BOOL = c_bool
+BOOL = c_int
 WORD = c_ushort
 DWORD = c_ulong if sizeof(c_ulong) == 4 else c_uint
-LONG = c_long
+LONG = c_long if sizeof(c_long) == 4 else c_int
 BYTE = c_byte
 SHORT = c_short
 char = c_char
@@ -312,7 +312,10 @@ class NET_DVR_ALARMER(Structure):
         ("sDeviceIP", char * 128),
         ("sSocketIP", char * 128),
         ("byIpProtocol", BYTE),
-        ("byRes2", BYTE * 6)
+        ("byRes1", BYTE * 2),
+        ("bJSONBroken", BYTE),
+        ("wSocketPort", WORD),
+        ("byRes2", BYTE * 6),
     ]
 
     def serialNumber(self):
@@ -598,7 +601,7 @@ class NET_DVR_XML_CONFIG_OUTPUT(Structure):
         ("dwReturnedXMLSize", DWORD),
         ("lpStatusBuffer", c_void_p),
         ("dwStatusSize", DWORD),
-        ("byRes", BYTE * 31),
+        ("byRes", BYTE * 32),
     ]
 class NET_DVR_CALL_STATUS(Structure):
     _fields_ = [
@@ -883,4 +886,5 @@ class MessageCallbackAlarmInfoUnion(Union):
 
 fMessageCallBack = CFUNCTYPE(BOOL, LONG, POINTER(
     NET_DVR_ALARMER), POINTER(MessageCallbackAlarmInfoUnion), DWORD, c_void_p)
+fExceptionCallBack = CFUNCTYPE(None, DWORD, LONG, LONG, c_void_p)
 

@@ -2,12 +2,28 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+from typing import Any, TypeVar
+
 from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import Entity
 
-from .hub import DoorbellHub, signal_hub_update
+from .hub import DoorbellHub, WorkerSDKError, signal_hub_update
+from .sdk.utils import SDKError
+
+_T = TypeVar("_T")
+
+
+def format_sdk_error(err: Exception) -> str:
+    """Format SDK or runtime exceptions into a concise user-facing message."""
+    if isinstance(err, (WorkerSDKError, SDKError)) and len(err.args) >= 3:
+        return f"{err.args[0]} (error {err.args[1]}: {err.args[2]})"
+    if isinstance(err, (WorkerSDKError, SDKError)) and len(err.args) == 2:
+        return f"{err.args[0]} (error {err.args[1]})"
+    return str(err) or type(err).__name__
 
 
 class HikvisionDoorbellEntity(Entity):
@@ -54,3 +70,25 @@ class HikvisionDoorbellEntity(Entity):
     @callback
     def _handle_hub_update(self) -> None:
         self.async_write_ha_state()
+
+    async def _async_run_action(self, coro: Awaitable[_T]) -> _T:
+        """Run an async entity action and surface any failure to the HA UI."""
+        try:
+            return await coro
+        except HomeAssistantError:
+            raise
+        except Exception as err:
+            raise HomeAssistantError(
+                f"{self._attr_name} failed on {self._hub.config.name}: {format_sdk_error(err)}"
+            ) from err
+
+    def _run_sync_action(self, fn: Callable[..., _T], *args: Any) -> _T:
+        """Run a sync entity action and surface any failure to the HA UI."""
+        try:
+            return fn(*args)
+        except HomeAssistantError:
+            raise
+        except Exception as err:
+            raise HomeAssistantError(
+                f"{self._attr_name} failed on {self._hub.config.name}: {format_sdk_error(err)}"
+            ) from err

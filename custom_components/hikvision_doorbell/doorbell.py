@@ -5,8 +5,6 @@ import unicodedata
 import json
 import os
 import stat
-import requests
-from requests.auth import HTTPDigestAuth
 from datetime import datetime
 import time
 from typing import Any, Callable, Optional
@@ -131,6 +129,8 @@ class Doorbell():
         self._config = config
         self._id = id
         self._previouse_audio_out_volume = "5"
+        self.user_id = -1
+        self._alarm_handle = -1
 
         '''
         # Add these for SIP chime functionality
@@ -148,7 +148,7 @@ class Doorbell():
             self._config.port,
             bytes(self._config.username, 'utf8'),
             bytes(self._config.password, 'utf8'),
-            self._device_info
+            byref(self._device_info),
         )
         if self.user_id < 0:
             raise SDKError(self._sdk, f"Error while logging into {self._config.name}")
@@ -177,14 +177,23 @@ class Doorbell():
 
         logger.debug("Arming the device via SDK")
         alarm_handle = self._sdk.NET_DVR_SetupAlarmChan_V50(
-            self.user_id, alarm_param, None, 0)
+            self.user_id, byref(alarm_param), None, 0)
         if alarm_handle < 0:
             raise SDKError(self._sdk, f"Error while listening to events in {self._config.name}")
+        self._alarm_handle = alarm_handle
+        logger.info("Armed device {} (alarm handle: {})", self._config.name, alarm_handle)
 
     def logout(self):
-        logout_result = self._sdk.NET_DVR_Logout_V30(self.user_id)
-        if not logout_result:
-            logger.debug("SDK logout result {}", logout_result)
+        if getattr(self, "_alarm_handle", -1) >= 0:
+            handle = self._alarm_handle
+            self._alarm_handle = -1
+            self._sdk.NET_DVR_CloseAlarmChan_V30(handle)
+        if getattr(self, "user_id", -1) >= 0:
+            uid = self.user_id
+            self.user_id = -1
+            logout_result = self._sdk.NET_DVR_Logout_V30(uid)
+            if not logout_result:
+                logger.debug("SDK logout result {}", logout_result)
 
     def unlock_com(self, com_id: int):
 
@@ -259,7 +268,7 @@ class Doorbell():
             # 1. Initialize the structure
             config_struct = NET_DVR_VIDEO_INTERCOM_RELATEDEV_CFG()
             config_struct.dwSize = sizeof(NET_DVR_VIDEO_INTERCOM_RELATEDEV_CFG)
-            lp_returned = c_ulong(0)
+            lp_returned = DWORD(0)
             
             # Command 16006: Related Device Config
             # Channel 0xFFFFFFFF: Required for this command
@@ -351,53 +360,7 @@ class Doorbell():
     '''
 
     def take_snapshot(self):
-
-        # --- ISAPI HTTP BLOCK START ---
-
         filename = None
-        # 1. Determine the correct IP to target
-        target_ip = self._config.ip
-        if self._type == DeviceType.INDOOR:
-            logger.debug("Indoor station: resolving outdoor IP for direct ISAPI...")
-            target_ip = self.get_outdoor_ip()
-            logger.debug("Resolved outdoor IP for direct ISAPI: {}", target_ip)
-        
-        if target_ip:
-            # 2. Try both Main (1) and Sub (101) channels
-            for channel in [1, 101]:
-                try:
-                    url = f"http://{target_ip}/ISAPI/Streaming/channels/{channel}/picture?snapShotImageType=JPEG&videoResolutionWidth=1280&videoResolutionHeight=720&imageQuality=best"
-                    ## ISAPI/Streaming/channels/1/picture?snapShotImageType=JPEG&videoResolutionWidth=1280&videoResolutionHeight=7206&imageQuality=best
-                    # snapShotImageType picture format, only support JPEG now
-                    # videoResolutionWidth videoResolutionHeight picture resolution, if not use this parameter, by default it’s 704*576. Supported resolution 1280*720 704*576 704*480 352*288 352*240 176*144 176*120
-                    # imageQuality support best better normal general
-                    logger.debug("Attempting direct ISAPI: {}", url)
-                    
-                    response = requests.get(
-                        url, 
-                        auth=HTTPDigestAuth(self._config.username, self._config.password),
-                        timeout=5
-                    )
-
-                    if response.status_code == 200 and len(response.content) > 100:
-                        if response.content.startswith(b'\xff\xd8'):
-                            filename = self._save_snapshot_result(response.content)
-                            logger.info("Snapshot captured via HTTP ISAPI on channel {}", channel)
-                            break
-                    else:
-                        # This catches 404, 401, etc., which are NOT exceptions
-                        logger.error("ISAPI channel {} returned status: {} (Length: {})", 
-                                     channel, response.status_code, len(response.content))
-
-                except Exception as e:
-                    logger.debug("HTTP ISAPI failed for channel {}: {}", channel, e)
-
-        # If HTTP succeeded, we can skip the rest of the logic
-        if filename:
-            self._notify_snapshot_update(filename)
-            return filename
-        # --- ISAPI HTTP BLOCK END ---
-
         target_user_id = self.user_id
         temp_user_id = -1
 
@@ -418,7 +381,7 @@ class Doorbell():
                     self._config.port,
                     bytes(self._config.username, 'utf8'),
                     bytes(self._config.password, 'utf8'),
-                    device_info
+                    byref(device_info),
                 )
 
                 if temp_user_id < 0:
@@ -451,7 +414,7 @@ class Doorbell():
                         jpeg_para.wPicSize = pic_size
                         jpeg_para.wPicQuality = quality
                         buffer = create_string_buffer(buffer_size)
-                        size = c_ulong(0)
+                        size = DWORD(0)
                         
                         result = self._sdk.NET_DVR_CaptureJPEGPicture_NEW(
                             target_user_id, 
@@ -470,10 +433,6 @@ class Doorbell():
                     except Exception as e:
                         logger.debug("Capture attempt failed on channel {}: {}", channel, e)
                     if filename: break
-
-            if filename:
-                # Notify MQTT input to update image (if MQTT is set up)
-                self._notify_snapshot_update(filename)
 
             return filename
             
@@ -515,7 +474,7 @@ class Doorbell():
         #gw.wUnitNumber = 1
         gw.byRes = (c_byte * 115)()
 
-        result = self._sdk.NET_DVR_SetDVRConfig(self.user_id, 16036, 1, byref(gw),255)
+        result = self._sdk.NET_DVR_SetDVRConfig(self.user_id, 16036, 1, byref(gw), sizeof(gw))
         if not result:
             raise SDKError(self._sdk, "Error while calling NET_DVR_VIDEO_CALL_PARAM")
         logger.info("Callsignal {} sended with SDK", cmd_type)
@@ -884,8 +843,8 @@ class Doorbell():
         self._send_sip_packet(cancel_packet)
     '''
         
-    def send_notice(self, text: str, image: str = ""):
-        """Send custom text and one optional JPEG from a local path or HTTP(S) URL."""
+    def send_notice(self, text: str, image: str = "", image_bytes: Optional[bytes] = None):
+        """Send custom text and one optional JPEG from local path or pre-fetched bytes."""
         if self._type is not DeviceType.INDOOR:
             raise ValueError("Notices require an indoor station")
         if type(self.user_id) is not int or not 0 <= self.user_id <= 2147483647:
@@ -920,19 +879,9 @@ class Doorbell():
             memmove(byref(notice, getattr(NET_DVR_NOTICE_DATA, field).offset), value, len(value))
         notice.byLevel = 4  # Normal notice, rather than an alarm notice (3).
         image_buffer = None
-        if image:
-            if image.lower().startswith(("https://", "http://")):
-                try:
-                    with requests.get(image, stream=True, timeout=(5, 10)) as response:
-                        response.raise_for_status()
-                        data = bytearray()
-                        for chunk in response.iter_content(chunk_size=8192):
-                            if len(data) + len(chunk) > MAX_NOTICE_IMAGE_BYTES:
-                                raise ValueError("Notice JPEG exceeds 512 KiB")
-                            data.extend(chunk)
-                        data = bytes(data)
-                except requests.RequestException:
-                    raise ValueError("Unable to fetch notice JPEG over HTTP(S)") from None
+        if image_bytes is not None or image:
+            if image_bytes is not None:
+                data = image_bytes
             else:
                 flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
                 with os.fdopen(os.open(image, flags), "rb") as stream:
@@ -1374,8 +1323,8 @@ class Doorbell():
         call_status.dwSize = sizeof(call_status)
         call_status.byRes = (c_byte * 127)()
 
-        ip_status_list = (BYTE * 1)()
-        result = self._sdk.NET_DVR_GetDeviceStatus(self.user_id, 16034, 1, None, 0, ip_status_list, byref(call_status), call_status.dwSize)
+        ip_status_list = (DWORD * 1)()
+        result = self._sdk.NET_DVR_GetDeviceStatus(self.user_id, 16034, 1, None, 0, byref(ip_status_list), byref(call_status), call_status.dwSize)
 
         if not result:
             raise SDKError(self._sdk, "Error while calling GetDeviceStatus")

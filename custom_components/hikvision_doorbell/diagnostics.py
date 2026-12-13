@@ -26,7 +26,7 @@ async def async_get_config_entry_diagnostics(
         },
         "device": {
             "name": hub.config.name,
-            "type": hub.doorbell._type.name,
+            "type": hub.device_type,
             "is_indoor": hub.is_indoor,
             "model": hub.model,
             "sw_version": hub.sw_version,

@@ -157,7 +157,7 @@ class UserManager:
         try:
             response = doorbell._call_isapi("GET", URL_CAPABILITIES)
             data = json.loads(response) if response and response.strip() else {}
-        except (SDKError, ValueError) as err:
+        except (SDKError, RuntimeError, ValueError) as err:
             _LOGGER.info("User management is not available on %s: %s", doorbell._config.name, err)
             return False
         supported = bool(data) and data.get("statusCode", 1) == 1
@@ -171,7 +171,7 @@ class UserManager:
         try:
             response = doorbell._call_isapi("GET", URL_PASSWORD_STATUS)
             root = ET.fromstring(response) if response and response.strip() else None
-        except (SDKError, ET.ParseError) as err:
+        except (SDKError, RuntimeError, ET.ParseError) as err:
             _LOGGER.info(
                 "Door password management is not available on %s: %s",
                 doorbell._config.name,
@@ -326,34 +326,42 @@ class UserManager:
     # Synchronized execution wrapper
     # ------------------------------------------------------------------
 
-    def _run_user_action(self, action: Callable[[], str]) -> None:
+    def _run_user_action(self, action: Callable[[], str], raise_on_error: bool = False) -> None:
         if not self._lock.acquire(blocking=False):
             self.users_last_result = "Error: Busy"
             self._notify()
+            if raise_on_error:
+                raise UserManagementError("Another user management operation is already in progress")
             return
         try:
             msg = action()
             _LOGGER.info("User management on %s: %s", self._doorbell._config.name, msg)
             self.users_last_result = msg
-        except (UserManagementError, SDKError, ValueError) as err:
+        except (UserManagementError, SDKError, RuntimeError, ValueError) as err:
             _LOGGER.error("User management error on %s: %s", self._doorbell._config.name, err)
             self.users_last_result = f"Error: {err}"
+            if raise_on_error:
+                raise
         finally:
             self._lock.release()
             self._notify()
 
-    def _run_password_action(self, action: Callable[[], str]) -> None:
+    def _run_password_action(self, action: Callable[[], str], raise_on_error: bool = False) -> None:
         if not self._lock.acquire(blocking=False):
             self.passwords_last_result = "Error: Busy"
             self._notify()
+            if raise_on_error:
+                raise UserManagementError("Another password management operation is already in progress")
             return
         try:
             msg = action()
             _LOGGER.info("Password management on %s: %s", self._doorbell._config.name, msg)
             self.passwords_last_result = msg
-        except (UserManagementError, SDKError, ValueError) as err:
+        except (UserManagementError, SDKError, RuntimeError, ValueError) as err:
             _LOGGER.error("Password management error on %s: %s", self._doorbell._config.name, err)
             self.passwords_last_result = f"Error: {err}"
+            if raise_on_error:
+                raise
         finally:
             self._lock.release()
             self._notify()
@@ -362,29 +370,31 @@ class UserManager:
     # Public blocking actions (invoke via hass.async_add_executor_job)
     # ------------------------------------------------------------------
 
-    def refresh_users(self) -> None:
-        self._run_user_action(self._refresh_users)
+    def refresh_users(self, raise_on_error: bool = False) -> None:
+        self._run_user_action(self._refresh_users, raise_on_error=raise_on_error)
 
-    def load_user(self, option: str) -> None:
-        self._run_user_action(lambda: self._load(option))
+    def load_user(self, option: str, raise_on_error: bool = False) -> None:
+        self._run_user_action(lambda: self._load(option), raise_on_error=raise_on_error)
 
-    def save_user(self) -> None:
-        self._run_user_action(self._save)
+    def save_user(self, raise_on_error: bool = False) -> None:
+        self._run_user_action(self._save, raise_on_error=raise_on_error)
 
-    def delete_user(self) -> None:
-        self._run_user_action(self._delete)
+    def delete_user(self, raise_on_error: bool = False) -> None:
+        self._run_user_action(self._delete, raise_on_error=raise_on_error)
 
-    def refresh_password_status(self) -> None:
-        self._run_password_action(self._refresh_password_status)
+    def refresh_password_status(self, raise_on_error: bool = False) -> None:
+        self._run_password_action(self._refresh_password_status, raise_on_error=raise_on_error)
 
-    def load_password_slot(self, option: str) -> None:
-        self._run_password_action(lambda: self._load_password_slot(option))
+    def load_password_slot(self, option: str, raise_on_error: bool = False) -> None:
+        self._run_password_action(
+            lambda: self._load_password_slot(option), raise_on_error=raise_on_error
+        )
 
-    def save_password_slot(self) -> None:
-        self._run_password_action(self._save_password_slot)
+    def save_password_slot(self, raise_on_error: bool = False) -> None:
+        self._run_password_action(self._save_password_slot, raise_on_error=raise_on_error)
 
-    def delete_password_slot(self) -> None:
-        self._run_password_action(self._delete_password_slot)
+    def delete_password_slot(self, raise_on_error: bool = False) -> None:
+        self._run_password_action(self._delete_password_slot, raise_on_error=raise_on_error)
 
     # ------------------------------------------------------------------
     # Core User actions
@@ -671,7 +681,7 @@ class UserManager:
     def _refresh_password_status(self) -> str:
         try:
             root = ET.fromstring(self._doorbell._call_isapi("GET", URL_PASSWORD_STATUS))
-        except (SDKError, ET.ParseError) as err:
+        except (SDKError, RuntimeError, ET.ParseError) as err:
             _LOGGER.warning(
                 "Unable to read door password status of %s: %s",
                 self._doorbell._config.name,

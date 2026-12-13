@@ -19,9 +19,18 @@ Native Home Assistant custom integration for Hikvision Video Intercom doorbells 
 - **Privacy Mode**: optionally omits badge/card numbers from states, attributes, and logs
 - **Native HA Services**: `hikvision_doorbell.send_notice`, `call_isapi`, `call_signal`, `broadcast_audio`, `stop_broadcast`, `take_snapshot`, `unlock_door`
 
+## Two-Way Audio Requirement
+
+Native two-way audio in Home Assistant (2026.11+) is a Labs feature and must be enabled first:
+
+1. Go to **Settings → System → Labs** and enable **Two-way audio**.
+2. Access Home Assistant over **HTTPS** (required by browsers to grant microphone permission).
+
 ## Alpine / Home Assistant OS Support
 
-The bundled `libssl.so` binaries for both `amd64` and `aarch64` are pre-patched with `patchelf --set-rpath '$ORIGIN'` so the Hikvision HCNetSDK can load its bundled `libcrypto.so` directly inside Home Assistant OS without requiring manual patching or `LD_LIBRARY_PATH`.
+The integration runs Hikvision's HCNetSDK inside an **isolated child worker subprocess** with:
+- `LD_LIBRARY_PATH` pointed at the bundled `sdk/libs/lib-<arch>/` and `HCNetSDKCom/` libraries (`amd64` and `aarch64`), keeping Hikvision's OpenSSL completely isolated from Home Assistant Core.
+- `LD_PRELOAD=/usr/local/lib/libjemalloc.so.2` (built into Home Assistant Core) to replace musl's `mallocng` allocator inside the worker, preventing glibc-vs-musl heap crashes inside Hikvision's closed-source SDK.
 
 ## Installation
 
