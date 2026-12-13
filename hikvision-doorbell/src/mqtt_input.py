@@ -1066,6 +1066,7 @@ class MQTTInput():
         try:
             # Use the first element if it exists, otherwise an empty string
             response = doorbell._call_isapi(http_method, url, request_body[0] if request_body else "")
+            logger.info("ISAPI response from {} ({} {}): {}", doorbell._config.name, http_method, url, response)
             attributes = {
                 "request": text_string,
                 "response": response
