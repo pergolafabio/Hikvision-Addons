@@ -63,3 +63,26 @@ def test_isapi_input_keeps_spaces_and_unicode_in_body(mock_doorbell: Doorbell, m
 def test_isapi_input_without_body(mock_doorbell: Doorbell, mocker: MockerFixture):
     doorbell = _send_isapi_text(mocker, mock_doorbell, 'GET /ISAPI/System/deviceInfo')
     doorbell._call_isapi.assert_called_once_with('GET', '/ISAPI/System/deviceInfo', '')
+
+
+def test_backlight_mode_loads_initial_state_from_device(mock_doorbell: Doorbell, mocker: MockerFixture):
+    mock_doorbell._type = DeviceType.OUTDOOR
+    mock_doorbell._call_isapi.return_value = '{"backlightMode":"auto","customBacklightTime":{},"hostSyncEnabled":true}'
+    registry = Registry()
+    registry[0] = mock_doorbell
+
+    mocker.patch("mqtt_input.extract_device_info", return_value=DeviceInfo(name="test", identifiers="id"))
+    mocker.patch("mqtt.get_shared_client", return_value=Client())
+    mocker.patch("mqtt_input.Button")
+    mocker.patch("mqtt_input.Text")
+    mocker.patch("mqtt_input.Image")
+    mocker.patch("mqtt_input.UserManager.is_users_supported", return_value=False)
+    mocker.patch("mqtt_input.UserManager.is_passwords_supported", return_value=False)
+    select_mock = mocker.Mock()
+    mocker.patch("mqtt_input.Select", return_value=select_mock)
+
+    mqtt_input = MQTTInput(AppConfig.MQTT(host="localhost"), registry)
+
+    mock_doorbell._call_isapi.assert_called_with("GET", "/ISAPI/VideoIntercom/SubModuleBacklight?format=json")
+    select_mock.select_option.assert_called_once_with("auto")
+    assert mqtt_input._sensors[mock_doorbell]["backlight_mode"] is select_mock

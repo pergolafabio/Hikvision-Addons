@@ -4,7 +4,7 @@ import os
 import base64
 import re
 import time
-from typing import Any, cast
+from typing import Any, Optional, cast
 from config import AppConfig
 from pathlib import Path
 from doorbell import DeviceType, Doorbell, Registry, sanitize_doorbell_name
@@ -234,6 +234,11 @@ class MQTTInput():
                 mode_select = Select(settings, self._backlight_mode_callback)
                 mode_select.set_availability(True)
                 _register_reconnect_handler(mode_select)
+                self._sensors[doorbell]['backlight_mode'] = mode_select
+                initial_mode = self._get_backlight_mode(doorbell)
+                if initial_mode in ("on", "off", "auto"):
+                    mode_select.select_option(initial_mode)
+                    logger.info("Initial backlight mode for {}: {}", doorbell._config.name, initial_mode)
 
 
             ##################
@@ -817,6 +822,17 @@ class MQTTInput():
         except Exception as e:
             logger.error("Failed to publish snapshot image: {}", e)
 
+    def _get_backlight_mode(self, doorbell: Doorbell) -> Optional[str]:
+        url = "/ISAPI/VideoIntercom/SubModuleBacklight?format=json"
+        try:
+            response = doorbell._call_isapi("GET", url)
+            data = json.loads(response) if response and response.strip() else {}
+        except (SDKError, ValueError) as err:
+            logger.debug("Unable to fetch initial backlight mode for {}: {}", doorbell._config.name, err)
+            return None
+        mode = data.get("backlightMode") or (data.get("SubModuleBacklight") or {}).get("backlightMode")
+        return str(mode) if mode else None
+
     def _backlight_mode_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
         doorbell = self._get_doorbell_from_args(doorbell, message)
         
@@ -832,6 +848,9 @@ class MQTTInput():
 
         try:
             doorbell._call_isapi("PUT", url, json.dumps(requestBody))
+            mode_select = self._sensors.get(doorbell, {}).get('backlight_mode')
+            if mode_select is not None and command in ("on", "off", "auto"):
+                mode_select.select_option(command)
         except SDKError as err:
             logger.error("Error while updating mode via ISAPI: {}", err)
 
