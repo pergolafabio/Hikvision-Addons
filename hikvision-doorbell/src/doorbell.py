@@ -9,7 +9,7 @@ import requests
 from requests.auth import HTTPDigestAuth
 from datetime import datetime, time
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 from loguru import logger
 from config import AppConfig
 from sdk.hcnetsdk import BOOL, BYTE, DWORD, NET_DVR_VIDEO_INTERCOM_RELATEDEV_CFG, NET_DVR_CALL_STATUS, NET_DVR_JPEGPARA, NET_DVR_VIDEO_CALL_COND, NET_DVR_CLIENTINFO, NET_DVR_VIDEO_CALL_PARAM, NET_DVR_CONTROL_GATEWAY, NET_DVR_DEVICEINFO_V30, NET_DVR_SETUPALARM_PARAM_V50, NET_DVR_VIDEO_INTERCOM_DEVICEID_CFG,  DeviceAbilityType
@@ -1192,8 +1192,8 @@ class Doorbell():
         self._call_isapi("PUT", url, requestBody)
         return new_volume, new_talk
 
-    def get_motion_detection(self) -> Optional[bool]:
-        """Return whether motion detection is enabled on channel 1, or None if unsupported."""
+    def get_motion_detection_settings(self) -> Optional[dict[str, Any]]:
+        """Return motion detection enabled state and sensitivity (with min/max) on channel 1, or None if unsupported."""
         url = "/ISAPI/System/Video/inputs/channels/1/motionDetection"
         try:
             xml_string = self._call_isapi("GET", url)
@@ -1204,7 +1204,32 @@ class Doorbell():
         enabled_el = root.find("{*}enabled")
         if enabled_el is None or not enabled_el.text:
             return None
-        return enabled_el.text.strip().lower() == "true"
+
+        result: dict[str, Any] = {"enabled": enabled_el.text.strip().lower() == "true"}
+        sens_el = root.find(".//{*}sensitivityLevel")
+        if sens_el is not None and sens_el.text and sens_el.text.strip().isdigit():
+            level = int(sens_el.text.strip())
+            min_val, max_val = 0, (100 if level > 6 else 6)
+            try:
+                cap_xml = self._call_isapi("GET", f"{url}/capabilities")
+                cap_root = ET.fromstring(cap_xml)
+                cap_sens = cap_root.find(".//{*}sensitivityLevel")
+                if cap_sens is not None:
+                    if cap_sens.attrib.get("min", "").isdigit():
+                        min_val = int(cap_sens.attrib["min"])
+                    if cap_sens.attrib.get("max", "").isdigit():
+                        max_val = int(cap_sens.attrib["max"])
+            except (SDKError, ET.ParseError):
+                pass
+            result["sensitivity"] = level
+            result["sensitivity_min"] = min_val
+            result["sensitivity_max"] = max_val
+        return result
+
+    def get_motion_detection(self) -> Optional[bool]:
+        """Return whether motion detection is enabled on channel 1, or None if unsupported."""
+        settings = self.get_motion_detection_settings()
+        return settings["enabled"] if settings is not None else None
 
     def set_motion_detection(self, enabled: bool) -> bool:
         """Enable or disable motion detection on channel 1 while preserving sensitivity and regions."""
@@ -1222,6 +1247,22 @@ class Doorbell():
             raise ValueError("Unable to find <enabled> tag in motionDetection XML")
         self._call_isapi("PUT", url, updated_xml)
         return enabled
+
+    def set_motion_sensitivity(self, level: int) -> int:
+        """Update motion detection sensitivityLevel on channel 1 while preserving enabled state and regions."""
+        url = "/ISAPI/System/Video/inputs/channels/1/motionDetection"
+        xml_string = self._call_isapi("GET", url)
+        updated_xml, count = re.subn(
+            r"(<sensitivityLevel\b[^>]*>)\d+(</sensitivityLevel>)",
+            rf"\g<1>{int(level)}\g<2>",
+            xml_string,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+        if count == 0:
+            raise ValueError("Unable to find <sensitivityLevel> tag in motionDetection XML")
+        self._call_isapi("PUT", url, updated_xml)
+        return int(level)
 
     def mute_audio_output(self):
         try:

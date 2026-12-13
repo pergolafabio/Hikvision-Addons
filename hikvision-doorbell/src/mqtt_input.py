@@ -252,9 +252,10 @@ class MQTTInput():
                     logger.info("Initial backlight mode for {}: {}", doorbell._config.name, initial_mode)
 
                 ###########
-                # Motion detection enable/disable switch (outdoor stations supporting motionDetection)
-                initial_motion = doorbell.get_motion_detection()
-                if initial_motion is not None:
+                # Motion detection switch & sensitivity slider (outdoor stations supporting motionDetection)
+                motion_settings = doorbell.get_motion_detection_settings()
+                if isinstance(motion_settings, dict) and "enabled" in motion_settings:
+                    initial_motion = motion_settings["enabled"]
                     motion_info = SwitchInfo(
                         name="Motion detection",
                         unique_id=f"{sanitized_doorbell_name}_motion_detection",
@@ -269,6 +270,28 @@ class MQTTInput():
                     _register_reconnect_handler(motion_switch)
                     self._sensors[doorbell]['motion_detection'] = motion_switch
                     logger.info("Initial motion detection for {}: {}", doorbell._config.name, "ON" if initial_motion else "OFF")
+
+                    if "sensitivity" in motion_settings:
+                        sens_info = NumberInfo(
+                            name="Motion sensitivity",
+                            unique_id=f"{sanitized_doorbell_name}_motion_sensitivity",
+                            device=device,
+                            icon="mdi:tune-variant",
+                            min=motion_settings["sensitivity_min"],
+                            max=motion_settings["sensitivity_max"],
+                            step=1,
+                            mode="slider",
+                            default_entity_id=f"{sanitized_doorbell_name}_motion_sensitivity",
+                        )
+                        settings = Settings(mqtt=mqtt_settings, entity=sens_info, manual_availability=True, user_data=doorbell)
+                        sens_slider = Number(settings, self._motion_sensitivity_callback)
+                        sens_slider.set_availability(True)
+                        sens_slider.set_value(motion_settings["sensitivity"])
+                        _register_reconnect_handler(sens_slider)
+                        self._sensors[doorbell]['motion_sensitivity'] = sens_slider
+                        logger.info("Initial motion sensitivity for {}: {} (range {}-{})",
+                                    doorbell._config.name, motion_settings["sensitivity"],
+                                    motion_settings["sensitivity_min"], motion_settings["sensitivity_max"])
 
 
             ##################
@@ -899,6 +922,23 @@ class MQTTInput():
                 (cast(Switch, motion_switch).on if enabled else cast(Switch, motion_switch).off)()
         except (SDKError, ValueError) as err:
             logger.error("Error updating motion detection for {}: {}", doorbell._config.name, err)
+
+    def _motion_sensitivity_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
+        doorbell = self._get_doorbell_from_args(doorbell, message)
+        raw = message.payload.decode("utf-8").strip()
+        try:
+            level = int(float(raw))
+        except ValueError:
+            logger.warning("Invalid motion sensitivity '{}' for {}", raw, doorbell._config.name)
+            return
+        logger.info("Setting motion sensitivity to {} for doorbell: {}", level, doorbell._config.name)
+        try:
+            doorbell.set_motion_sensitivity(level)
+            slider = self._sensors.get(doorbell, {}).get('motion_sensitivity')
+            if slider is not None:
+                cast(Number, slider).set_value(level)
+        except (SDKError, ValueError) as err:
+            logger.error("Error updating motion sensitivity for {}: {}", doorbell._config.name, err)
 
 
     def _at_home_callback(self, client, doorbell: Doorbell, message: MQTTMessage):

@@ -124,10 +124,12 @@ def test_volume_sliders_load_capabilities_and_update_device(mock_doorbell: Doorb
     sliders[0][1].set_value.assert_called_with(4)
 
 
-def test_motion_detection_switch_loads_initial_state_and_toggles(mock_doorbell: Doorbell, mocker: MockerFixture):
+def test_motion_detection_switch_and_sensitivity_slider(mock_doorbell: Doorbell, mocker: MockerFixture):
     mock_doorbell._type = DeviceType.OUTDOOR
     mock_doorbell.get_audio_out_capabilities.return_value = None
-    mock_doorbell.get_motion_detection.return_value = True
+    mock_doorbell.get_motion_detection_settings.return_value = {
+        "enabled": True, "sensitivity": 6, "sensitivity_min": 0, "sensitivity_max": 6,
+    }
     mock_doorbell._call_isapi.return_value = '{"backlightMode":"auto"}'
     registry = Registry()
     registry[0] = mock_doorbell
@@ -142,11 +144,21 @@ def test_motion_detection_switch_loads_initial_state_and_toggles(mock_doorbell: 
     mocker.patch("mqtt_input.UserManager.is_passwords_supported", return_value=False)
     switch_mock = mocker.Mock()
     mocker.patch("mqtt_input.Switch", return_value=switch_mock)
+    slider_mock = mocker.Mock()
+    number_cls = mocker.patch("mqtt_input.Number", return_value=slider_mock)
 
     mqtt_input = MQTTInput(AppConfig.MQTT(host="localhost"), registry)
 
     switch_mock.on.assert_called_once()
+    assert number_cls.call_args.args[0].entity.max == 6
+    slider_mock.set_value.assert_called_once_with(6)
+
     msg = type("Msg", (), {"payload": b"OFF", "topic": "hmd/switch/Test-doorbell/Motion-detection/command"})()
     mqtt_input._motion_detection_callback(None, mock_doorbell, msg)
     mock_doorbell.set_motion_detection.assert_called_once_with(False)
     switch_mock.off.assert_called_once()
+
+    sens_msg = type("Msg", (), {"payload": b"3", "topic": "hmd/number/Test-doorbell/Motion-sensitivity/command"})()
+    mqtt_input._motion_sensitivity_callback(None, mock_doorbell, sens_msg)
+    mock_doorbell.set_motion_sensitivity.assert_called_once_with(3)
+    slider_mock.set_value.assert_called_with(3)
