@@ -93,8 +93,9 @@ Each of you defined doorbell should be visible as a device under `Settings` -> `
 ### Sensors, switches, input text and buttons
 For each of your doorbells, the following entities are available:
 
-- Sensors
+- Sensors & Binary Sensors
   - `Call state` (_idle_, _ringing_, _dismissed_,)
+  - `Motion` (Outdoor only: `binary_sensor` with `device_class: motion`, turns `ON` when motion is detected and automatically clears back to `OFF` after 15 seconds)
   - `Scene sensor` (Alarm/Scene events (Indoor Station Only))
   - `Online state` (Optional: monitors whether the doorbell is reachable via SDK events)
   - `Latest snapshot` (On incoming ring event or unlock/authentication event, updates with the snapshot image)
@@ -103,8 +104,13 @@ For each of your doorbells, the following entities are available:
   - The last event of each entity is remembered across app restarts and replayed 10 seconds after startup with attributes `replayed: true` and `original_time` so automations can ignore startup replays.
 - Switches
   - `Door relays` (one for each available relay, open the door connected to the output relay of the device)
+  - `Motion detection` (Outdoor only: enable/disable motion detection on the door station, initialized with the live state on startup)
+- Number sliders
+  - `Audio output volume` (Speaker/ringtone volume slider, initialized with the device's live level and min/max range on startup; set to `0` to mute)
+  - `Talk volume` (Intercom talk volume slider, initialized with the device's live level and min/max range on startup)
+  - `Motion sensitivity` (Outdoor only: motion detection sensitivity slider, initialized with the live level on startup)
 - Input Select
-  - `Backlight` (Turn the backlight of the outdoor station to on/off/auto)
+  - `Backlight` (Turn the backlight of the outdoor station to on/off/auto; reads the live mode on startup)
 - Input Text
   - `ISAPI Request` (Custom ISAPI control, see more info below!)
   - `Notice text` (Indoor only: `Title | Body`, e.g. `Home | Gate opened`; body alone uses `Home Assistant`. Up to 255 characters total; title up to 63 UTF-8 bytes.)
@@ -224,6 +230,11 @@ The input string must be in the format
   | closeAlarm  | Turn off the alarm on the indoor panel
   | muteAudioOutput   | Mutes the audio output of the doorbell / indoor station
   | unmuteAudioOutput | Unmutes the audio output of the doorbell / indoor station
+  | setVolume         | Set the speaker/audio output volume (`<optional_parameter>` is the level, e.g. `setVolume front_door 5`, `0` to mute)
+  | setTalkVolume     | Set the intercom talk volume (`<optional_parameter>` is the level, e.g. `setTalkVolume front_door 7`)
+  | motionOn          | Enable motion detection on an outdoor station
+  | motionOff         | Disable motion detection on an outdoor station
+  | motionSensitivity | Set motion detection sensitivity on an outdoor station (`<optional_parameter>` is the level, e.g. `motionSensitivity front_door 4`)
   | takeSnapshot  | Take a snapshot and save it to the /media drive
   | callStatus   | Manually get the Call Status
   | callerInfo | Manually get the Caller Info

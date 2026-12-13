@@ -1,5 +1,22 @@
 # Changelog
 
+## 3.0.37 - 2026-12-13
+
+### Added
+
+- New optional `event_snapshot` doorbell config option (enabled by default) to publish pictures attached to unlock/authentication events (`video_intercom_event`) to the `Latest snapshot` image entity; `snapshot` (ring events) is also enabled by default now
+- New optional `privacy_mode` doorbell config option (disabled by default to avoid breaking existing automations) that omits NFC card/badge numbers from MQTT access/unlock events, `Users - Count` / `Users - Last result` attributes, and logs while still resolving user names internally (#413). Note: previously recorded card numbers may remain in Home Assistant's Recorder database and backups
+- Added `Audio output volume` and `Talk volume` slider entities (`number`) for indoor and outdoor stations supporting `/ISAPI/System/Audio/AudioOut/channels/1`, reading live levels and min/max range from the device on startup
+- Added `Motion` binary sensor (`binary_sensor.<doorbell>_motion`, `device_class: motion`) for outdoor stations, turning `ON` when motion is detected and automatically clearing back to `OFF` after 15 seconds of inactivity
+- Added `Motion detection` enable/disable switch and `Motion sensitivity` slider (`number`) for supported outdoor stations, reading live values on startup via `/ISAPI/System/Video/inputs/channels/1/motionDetection`
+- Outdoor `Backlight Mode` select entity now reads the live mode from the door station on startup via `GET /ISAPI/VideoIntercom/SubModuleBacklight?format=json` instead of starting as `unknown`
+- Added stdin commands `setVolume`, `setTalkVolume`, `motionOn`, `motionOff`, and `motionSensitivity`
+- Log the response of custom `ISAPI request` text commands at `INFO` level
+
+### Breaking Changes
+
+- Removed `Mute audio output` and `Unmute audio output` MQTT button entities (automatically removed from MQTT discovery); use the new `Audio output volume` slider (`0` to mute) instead
+
 ## 3.0.36 - 2026-12-12
 
 ### Added

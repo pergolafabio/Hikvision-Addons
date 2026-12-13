@@ -207,6 +207,48 @@ class InputReader():
             case "unmuteAudioOutput":
                 logger.info("Unmute audio output")
                 doorbell.unmute_audio_output()
+            case "setVolume":
+                if len(arguments) < 3 or not arguments[2].isdigit():
+                    logger.warning("setVolume requires a numeric volume level, e.g. setVolume front_door 5")
+                    return
+                level = int(arguments[2])
+                logger.info("Setting audio output volume to {}", level)
+                doorbell.set_audio_out_volume(volume=level)
+                mqtt_input = get_mqtt_input()
+                if mqtt_input is not None and doorbell in mqtt_input._sensors and 'audio_output_volume' in mqtt_input._sensors[doorbell]:
+                    mqtt_input._sensors[doorbell]['audio_output_volume'].set_value(level)
+            case "setTalkVolume":
+                if len(arguments) < 3 or not arguments[2].isdigit():
+                    logger.warning("setTalkVolume requires a numeric volume level, e.g. setTalkVolume front_door 7")
+                    return
+                level = int(arguments[2])
+                logger.info("Setting talk volume to {}", level)
+                doorbell.set_audio_out_volume(talk_volume=level)
+                mqtt_input = get_mqtt_input()
+                if mqtt_input is not None and doorbell in mqtt_input._sensors and 'talk_volume' in mqtt_input._sensors[doorbell]:
+                    mqtt_input._sensors[doorbell]['talk_volume'].set_value(level)
+            case "motionOn":
+                logger.info("Enabling motion detection")
+                doorbell.set_motion_detection(True)
+                mqtt_input = get_mqtt_input()
+                if mqtt_input is not None and doorbell in mqtt_input._sensors and 'motion_detection' in mqtt_input._sensors[doorbell]:
+                    mqtt_input._sensors[doorbell]['motion_detection'].on()
+            case "motionOff":
+                logger.info("Disabling motion detection")
+                doorbell.set_motion_detection(False)
+                mqtt_input = get_mqtt_input()
+                if mqtt_input is not None and doorbell in mqtt_input._sensors and 'motion_detection' in mqtt_input._sensors[doorbell]:
+                    mqtt_input._sensors[doorbell]['motion_detection'].off()
+            case "motionSensitivity":
+                if len(arguments) < 3 or not arguments[2].isdigit():
+                    logger.warning("motionSensitivity requires a numeric level, e.g. motionSensitivity front_door 4")
+                    return
+                level = int(arguments[2])
+                logger.info("Setting motion sensitivity to {}", level)
+                doorbell.set_motion_sensitivity(level)
+                mqtt_input = get_mqtt_input()
+                if mqtt_input is not None and doorbell in mqtt_input._sensors and 'motion_sensitivity' in mqtt_input._sensors[doorbell]:
+                    mqtt_input._sensors[doorbell]['motion_sensitivity'].set_value(level)
             case "takeSnapshot":
                 logger.info("Take snapshot")
                 doorbell.take_snapshot()
