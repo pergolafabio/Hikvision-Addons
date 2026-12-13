@@ -264,3 +264,12 @@ jobs:
           EOF
 
           gh release create "$TAG" --title "$TAG" --notes-file release_notes.md
+
+  deploy-dockerhub:
+    name: Deploy Docker image on Dockerhub (stable)
+    needs: [extract-version]
+    if: needs.extract-version.outputs.version != '' && !contains(needs.extract-version.outputs.version, 'beta')
+    uses: ./.github/workflows/deploy-dockerhub.yml
+    with:
+      version: ${{ needs.extract-version.outputs.version }}
+    secrets: inherit
