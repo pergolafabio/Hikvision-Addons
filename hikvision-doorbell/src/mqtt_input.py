@@ -9,7 +9,8 @@ from config import AppConfig
 from pathlib import Path
 from doorbell import DeviceType, Doorbell, Registry, sanitize_doorbell_name
 from ha_mqtt_discoverable import Settings, Discoverable
-from ha_mqtt_discoverable.sensors import Button, ButtonInfo, Text, TextInfo, SensorInfo, Sensor, ImageInfo, Image, SelectInfo, Select, SwitchInfo
+from ha_mqtt_discoverable.sensors import Button, ButtonInfo, Text, TextInfo, SensorInfo, Sensor, ImageInfo, Image, SelectInfo, Select, SwitchInfo, Number, NumberInfo
+from ha_mqtt_discoverable.utils import clean_string
 from loguru import logger
 from mqtt import extract_device_info, _register_reconnect_handler, get_mqtt_settings
 from paho.mqtt.client import MQTTMessage
@@ -111,31 +112,41 @@ class MQTTInput():
             answer_button.set_availability(True)
             _register_reconnect_handler(answer_button)
 
-            ###########
-            # Mute audio output button
-            button_info = ButtonInfo(
-                name="Mute audio output",
-                unique_id=f"{sanitized_doorbell_name}_mute_audio_output",
-                device=device,
-                icon="mdi:volume-mute",
-                default_entity_id=f"{sanitized_doorbell_name}_mute_audio_output")
-            settings = Settings(mqtt=mqtt_settings, entity=button_info, manual_availability=True, user_data=doorbell)
-            mute_button = Button(settings, self._mute_audio_output_callback)
-            mute_button.set_availability(True)
-            _register_reconnect_handler(mute_button)
+            # Remove obsolete Mute/Unmute buttons from MQTT discovery (replaced by Audio output volume slider)
+            if mqtt_settings.client is not None:
+                for legacy_name in ("Mute audio output", "Unmute audio output"):
+                    legacy_topic = f"{mqtt_settings.discovery_prefix}/button/{clean_string(device.name)}/{clean_string(legacy_name)}/config"
+                    mqtt_settings.client.publish(legacy_topic, "", retain=True)
 
             ###########
-            # Unmute audio output button
-            button_info = ButtonInfo(
-                name="Unmute audio output",
-                unique_id=f"{sanitized_doorbell_name}_unmute_audio_output",
-                device=device,
-                icon="mdi:volume-high",
-                default_entity_id=f"{sanitized_doorbell_name}_unmute_audio_output")
-            settings = Settings(mqtt=mqtt_settings, entity=button_info, manual_availability=True, user_data=doorbell)
-            unmute_button = Button(settings, self._unmute_audio_output_callback)
-            unmute_button.set_availability(True)
-            _register_reconnect_handler(unmute_button)
+            # Audio output & talk volume sliders (for devices supporting AudioOut/channels/1)
+            audio_caps = doorbell.get_audio_out_capabilities()
+            if audio_caps:
+                for tag, key, label, icon in (
+                    ("volume", "audio_output_volume", "Audio output volume", "mdi:volume-high"),
+                    ("talkVolume", "talk_volume", "Talk volume", "mdi:microphone"),
+                ):
+                    if tag not in audio_caps:
+                        continue
+                    cap = audio_caps[tag]
+                    number_info = NumberInfo(
+                        name=label,
+                        unique_id=f"{sanitized_doorbell_name}_{key}",
+                        device=device,
+                        icon=icon,
+                        min=cap["min"],
+                        max=cap["max"],
+                        step=1,
+                        mode="slider",
+                        default_entity_id=f"{sanitized_doorbell_name}_{key}",
+                    )
+                    settings = Settings(mqtt=mqtt_settings, entity=number_info, manual_availability=True, user_data=doorbell)
+                    slider = Number(settings, self._volume_callback(tag, key))
+                    slider.set_availability(True)
+                    slider.set_value(cap["value"])
+                    _register_reconnect_handler(slider)
+                    self._sensors[doorbell][key] = slider
+                    logger.info("Initial {} for {}: {} (range {}-{})", label, doorbell._config.name, cap["value"], cap["min"], cap["max"])
 
             ###########
             # ISAPI request input text
@@ -1039,23 +1050,27 @@ class MQTTInput():
         logger.info("Broadcast audio path updated for {}: {}", doorbell._config.name, text_string)
 
 
-    def _mute_audio_output_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
-        doorbell = self._get_doorbell_from_args(doorbell, message)
-        logger.info("Received mute audio output command for doorbell: {}", doorbell._config.name)
-
-        try:
-            doorbell.mute_audio_output()
-        except SDKError as err:
-            logger.error("Error muting: {}", err)
-
-    def _unmute_audio_output_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
-        doorbell = self._get_doorbell_from_args(doorbell, message)
-        logger.info("Received unmute audio output command for doorbell: {}", doorbell._config.name)
-
-        try:
-            doorbell.unmute_audio_output()
-        except SDKError as err:
-            logger.error("Error unmuting: {}", err)
+    def _volume_callback(self, tag: str, key: str):
+        def callback(client, doorbell: Doorbell, message: MQTTMessage):
+            doorbell = self._get_doorbell_from_args(doorbell, message)
+            raw = message.payload.decode("utf-8").strip()
+            try:
+                level = int(float(raw))
+            except ValueError:
+                logger.warning("Invalid volume value '{}' for {}", raw, doorbell._config.name)
+                return
+            logger.info("Setting {} to {} for doorbell: {}", key, level, doorbell._config.name)
+            try:
+                if tag == "volume":
+                    doorbell.set_audio_out_volume(volume=level)
+                else:
+                    doorbell.set_audio_out_volume(talk_volume=level)
+                slider = self._sensors.get(doorbell, {}).get(key)
+                if slider is not None:
+                    cast(Number, slider).set_value(level)
+            except SDKError as err:
+                logger.error("Error setting {} for {}: {}", key, doorbell._config.name, err)
+        return callback
 
     def _isapi_input_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
         doorbell = self._get_doorbell_from_args(doorbell, message)

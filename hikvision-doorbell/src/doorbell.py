@@ -1144,6 +1144,54 @@ class Doorbell():
         xml_string = self._call_isapi("GET", "/ISAPI/System/Audio/AudioOut/channels/1")
         return ET.fromstring(xml_string)
 
+    def get_audio_out_capabilities(self) -> Optional[dict[str, dict[str, int]]]:
+        """Return min/max/current values for `volume` and `talkVolume` on channel 1, or None if unsupported."""
+        root = None
+        try:
+            xml_string = self._call_isapi("GET", "/ISAPI/System/Audio/AudioOut/channels/1/capabilities")
+            root = ET.fromstring(xml_string)
+        except (SDKError, ET.ParseError):
+            try:
+                root = self.get_audio_out_settings()
+            except (SDKError, ET.ParseError) as err:
+                logger.debug("Audio output settings not available on {}: {}", self._config.name, err)
+                return None
+
+        result: dict[str, dict[str, int]] = {}
+        for tag in ("volume", "talkVolume"):
+            elem = root.find(f".//{{*}}{tag}")
+            if elem is not None and elem.text and elem.text.strip().isdigit():
+                min_val = int(elem.attrib["min"]) if elem.attrib.get("min", "").isdigit() else 0
+                max_val = int(elem.attrib["max"]) if elem.attrib.get("max", "").isdigit() else 10
+                result[tag] = {"value": int(elem.text.strip()), "min": min_val, "max": max_val}
+        return result or None
+
+    def set_audio_out_volume(self, volume: Optional[int] = None, talk_volume: Optional[int] = None) -> tuple[int, int]:
+        """Update speaker output volume and/or talk volume via ISAPI, preserving the other value."""
+        current_volume, current_talk = 7, 7
+        try:
+            current_settings = self.get_audio_out_settings()
+            vol_el = current_settings.find('.//{*}volume')
+            if vol_el is not None and vol_el.text and vol_el.text.strip().isdigit():
+                current_volume = int(vol_el.text.strip())
+            talk_el = current_settings.find('.//{*}talkVolume')
+            if talk_el is not None and talk_el.text and talk_el.text.strip().isdigit():
+                current_talk = int(talk_el.text.strip())
+        except (SDKError, ET.ParseError):
+            pass
+
+        new_volume = current_volume if volume is None else int(volume)
+        new_talk = current_talk if talk_volume is None else int(talk_volume)
+        url = "/ISAPI/System/Audio/AudioOut/channels/1"
+        requestBody = (
+            "<AudioOut><id>1</id><AudioOutVolumelist><AudioOutVlome>"
+            "<type>audioOutput</type>"
+            f"<volume>{new_volume}</volume><talkVolume>{new_talk}</talkVolume>"
+            "</AudioOutVlome></AudioOutVolumelist></AudioOut>"
+        )
+        self._call_isapi("PUT", url, requestBody)
+        return new_volume, new_talk
+
     def mute_audio_output(self):
         try:
             current_settings = self.get_audio_out_settings()

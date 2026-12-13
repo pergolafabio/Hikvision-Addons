@@ -86,3 +86,39 @@ def test_backlight_mode_loads_initial_state_from_device(mock_doorbell: Doorbell,
     mock_doorbell._call_isapi.assert_called_with("GET", "/ISAPI/VideoIntercom/SubModuleBacklight?format=json")
     select_mock.select_option.assert_called_once_with("auto")
     assert mqtt_input._sensors[mock_doorbell]["backlight_mode"] is select_mock
+
+
+def test_volume_sliders_load_capabilities_and_update_device(mock_doorbell: Doorbell, mocker: MockerFixture):
+    mock_doorbell._type = DeviceType.OUTDOOR
+    mock_doorbell.get_audio_out_capabilities.return_value = {
+        "volume": {"value": 9, "min": 0, "max": 10},
+        "talkVolume": {"value": 10, "min": 0, "max": 10},
+    }
+    mock_doorbell._call_isapi.return_value = '{"backlightMode":"auto"}'
+    registry = Registry()
+    registry[0] = mock_doorbell
+
+    mocker.patch("mqtt_input.extract_device_info", return_value=DeviceInfo(name="test", identifiers="id"))
+    mocker.patch("mqtt.get_shared_client", return_value=Client())
+    mocker.patch("mqtt_input.Button")
+    mocker.patch("mqtt_input.Text")
+    mocker.patch("mqtt_input.Image")
+    mocker.patch("mqtt_input.Select")
+    mocker.patch("mqtt_input.UserManager.is_users_supported", return_value=False)
+    mocker.patch("mqtt_input.UserManager.is_passwords_supported", return_value=False)
+    sliders = []
+    mocker.patch("mqtt_input.Number", side_effect=lambda *args, **kwargs: sliders.append((args[0].entity, mocker.Mock())) or sliders[-1][1])
+
+    mqtt_input = MQTTInput(AppConfig.MQTT(host="localhost"), registry)
+
+    assert len(sliders) == 2
+    assert sliders[0][0].name == "Audio output volume" and sliders[0][0].min == 0 and sliders[0][0].max == 10
+    sliders[0][1].set_value.assert_called_once_with(9)
+    assert sliders[1][0].name == "Talk volume" and sliders[1][0].min == 0 and sliders[1][0].max == 10
+    sliders[1][1].set_value.assert_called_once_with(10)
+
+    # Moving the audio output slider calls set_audio_out_volume(volume=4)
+    msg = type("Msg", (), {"payload": b"4", "topic": "hmd/number/Test-doorbell/Audio-output-volume/command"})()
+    mqtt_input._volume_callback("volume", "audio_output_volume")(None, mock_doorbell, msg)
+    mock_doorbell.set_audio_out_volume.assert_called_once_with(volume=4)
+    sliders[0][1].set_value.assert_called_with(4)
