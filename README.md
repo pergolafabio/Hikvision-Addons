@@ -1,22 +1,4 @@
-# Home Assistant Hikvision Apps
-
-<p align="center">
-    <a href="https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fpergolafabio%2FHikvision-Addons">
-        <img src="https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg" alt="Open your Home Assistant instance and show the add apps repository dialog with a specific repository URL pre-filled.">
-    </a>
-</p>
-
-<p align="center">
-   <a href="https://img.shields.io/badge/amd64-yes-green.svg">
-      <img alt="Supports amd64 Architecture" src="https://img.shields.io/badge/amd64-yes-green.svg">
-   </a>
-   <a href="https://img.shields.io/badge/aarch64-yes-green.svg">
-      <img alt="Supports aarch64 Architecture" src="https://img.shields.io/badge/aarch64-yes-green.svg">
-   </a>
-   <a href="https://img.shields.io/badge/i386-yes-green.svg">
-      <img alt="Supports i386 Architecture" src="https://img.shields.io/badge/i386-yes-green.svg">
-   </a>
-</p>
+# Home Assistant Hikvision Doorbell
 
 This repository provides both a **Home Assistant App (Add-on, MQTT-based)** and a **native Home Assistant Custom Component (no MQTT, with Two-Way Audio)** for Hikvision IP doorbells and indoor stations.
 
@@ -24,21 +6,22 @@ Both integrations are built on Hikvision's official **Device Network SDK (`HCNet
 
 ## [Hikvision Doorbell App (MQTT)](doorbell/README.md)
 
-MQTT-based Home Assistant App (Add-on) that connects your Hikvision IP doorbells and indoor stations to Home Assistant via MQTT Discovery — ideal for Home Assistant OS or standalone Docker setups.
+MQTT-based Home Assistant App (Add-on) that connects your Hikvision IP doorbells and indoor stations to Home Assistant via MQTT Discovery — ideal for Home Assistant OS or standalone Docker setups (`amd64` / `aarch64` / `i386`).
 
-**Quick install (App):**
-1. Click the button below (or go to **Settings → Apps → App Store → ⋮ → Repositories** and add `https://github.com/pergolafabio/Hikvision-Addons`).
-2. Install **Hikvision Doorbell**, configure your station IP/credentials under **Configuration**, and start the app.
+**Quick install:**
+1. Click the button below (or add `https://github.com/pergolafabio/Hikvision-Addons` in **Settings → Apps → App Store → ⋮ → Repositories**).
+2. Install **Hikvision Doorbell**, enter your station IP/credentials under **Configuration**, and start the app.
 
-[![Open your Home Assistant instance and show the dashboard of a Supervisor apps.](https://my.home-assistant.io/badges/supervisor_addon.svg)](https://my.home-assistant.io/redirect/supervisor_addon/?addon=aff2db71_hikvision_doorbell&repository_url=https%3A%2F%2Fgithub.com%2Fpergolafabio%2FHikvision-Addons)
+[![Add repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fpergolafabio%2FHikvision-Addons)
+[![Open Hikvision Doorbell App](https://my.home-assistant.io/badges/supervisor_addon.svg)](https://my.home-assistant.io/redirect/supervisor_addon/?addon=aff2db71_hikvision_doorbell&repository_url=https%3A%2F%2Fgithub.com%2Fpergolafabio%2FHikvision-Addons)
 
 ## [Hikvision Doorbell Custom Component (Native / Two-Way Audio)](custom_components/hikvision_doorbell/README.md)
 
-Native Home Assistant integration (`custom_components/hikvision_doorbell`) with **no MQTT broker required**, UI config flow setup, isolated SDK worker process, and a **native Home Assistant Camera entity with Two-Way Audio** (RTSP + ISAPI via Home Assistant's built-in `go2rtc`, HA 2026.11+).
+Native Home Assistant integration (`custom_components/hikvision_doorbell`) with **no MQTT broker required**, UI config flow setup, isolated SDK worker process, and a **native Home Assistant Camera entity with Two-Way Audio** (RTSP + ISAPI via Home Assistant's built-in `go2rtc`, HA 2026.11+) (`amd64` / `aarch64`).
 
-**Quick install (Custom Component):**
-1. **Via Marketplace:** Open **Marketplace** → **⋮** → **Custom repositories** → add `https://github.com/pergolafabio/Hikvision-Addons` as an **Integration**, download **Hikvision Doorbell**, and restart Home Assistant. *(Or download `hikvision_doorbell.zip` from the latest GitHub Release and extract `custom_components/hikvision_doorbell` into `/config/custom_components/`.)*
-2. Go to **Settings → Devices & Services → Add Integration** and search for **Hikvision Doorbell**.
+**Quick install:**
+1. In **Marketplace → ⋮ → Custom repositories**, add `https://github.com/pergolafabio/Hikvision-Addons` (**Integration**), download **Hikvision Doorbell**, and restart HA. *(Manual: extract `hikvision_doorbell.zip` from the latest Release into `/config/`.)*
+2. Go to **Settings → Devices & Services → Add Integration** → **Hikvision Doorbell**.
 
 > **Note (Two-Way Audio):** Native two-way audio in Home Assistant (2026.11+) is currently a Labs feature and must be enabled under **Settings → System → Labs → Two-way audio** (requires accessing Home Assistant over HTTPS for browser microphone access).
 
@@ -54,6 +37,18 @@ Both the MQTT App and the Custom Component expose your Hikvision outdoor and ind
 - **Access Management:** Manage outdoor station users, RFID cards/badges, validity dates, and public door unlock passwords directly from Home Assistant, plus privacy mode to redact sensitive card numbers.
 - **Custom ISAPI Commands:** Execute raw ISAPI `GET` / `PUT` / `POST` / `DELETE` requests directly against your stations.
 
+### Example
+
+<p align="center">
+   <img src="https://raw.githubusercontent.com/pergolafabio/Hikvision-Addons/main/hikvision-doorbell/assets/outdoor.png" width="500px" alt="Outdoor station entities">
+</p>
+<p align="center">
+   <img src="https://raw.githubusercontent.com/pergolafabio/Hikvision-Addons/main/hikvision-doorbell/assets/indoor.png" width="500px" alt="Indoor station entities">
+</p>
+<p align="center">
+   <img src="https://raw.githubusercontent.com/pergolafabio/Hikvision-Addons/main/hikvision-doorbell/assets/users.png" width="500px" alt="User management entities">
+</p>
+
 
 ## [Running as a standalone container](docs/docker.md)
 
@@ -64,6 +59,44 @@ This program can run as a standalone Docker container, for all other type of ins
 
 - **[Use Asterisk as Indoor extension](asterisk/asterisk.as.indoor.md)** — An alternative way to set up Asterisk as an indoor extension without configuring SIP on the devices.
 - **[Use Advanced Card (Lovelace) with Two-Way Audio Support](advanced_card/twowayaudio.with.advanced.camera.card.md)** — An alternative way to answer calls in Home Assistant using the Advanced Camera Card with Two-Way Audio ISAPI support.
+
+## Supported devices
+
+These devices have been reported to be working by other HA users.
+If your device is not on the list, we are happy to include it — just [open an issue here](https://github.com/pergolafabio/Hikvision-Addons/issues) on GitHub and let us know which device you have.
+
+- DS-KV8413
+- DS-KD8003
+- DS-KV8113
+- DS-KV8213
+- DS-KV6113
+- DS-K1T34X
+- DS-K1T67X
+- DS-K1T670M
+- DS-KB8113
+- DS-KV9503 (no call event)
+- DS-K1T344
+- Rebranded devices confirmed working, such as VDM10 made by Metzler
+- *This is just a confirmed list — other Hikvision intercom / indoor stations (e.g. DS-KH6320, DS-KH9310, DS-KH9510) are likely working too.*
+- DS-KV8102-IM (First generation not supported, only open lock works)
+- DS-K1T502DBFWX (Not supported)
+- DS-HD1 and DS-HD2 (Not supported / no ISAPI)
+
+## Additional resources
+
+- [Home Assistant community forum](https://community.home-assistant.io/t/hikvision-doorbell-videointercom-integration/532796)
+
+## Contributing
+
+This is an active open-source project. We are always open to people who want to use the code or contribute to it. Thank you for being involved! :heart_eyes:
+
+### Contributors
+
+<a href="https://github.com/pergolafabio/Hikvision-Addons/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=pergolafabio/Hikvision-Addons" />
+</a>
+
+Made with [contrib.rocks](https://contrib.rocks).
 
 ## License
 
@@ -77,4 +110,9 @@ The following files are not covered by it: they belong to their own authors and 
 - `doorbell/icon.png`, `doorbell/logo.png`, `doorbell_beta/icon.png`, `doorbell_beta/logo.png`, and `custom_components/hikvision_doorbell/brand/`: the Hik-Connect logo. Hikvision and Hik-Connect are trademarks of Hangzhou Hikvision Digital Technology Co., Ltd.; this project is not affiliated with or endorsed by Hikvision.
 
 ## Donations
- Like my work? You can always [send me a donation](https://paypal.me/pergolafabio).
+
+Like my work? You can always [send me a donation](https://paypal.me/pergolafabio).
+
+## Credits
+
+This project was initially inspired by [this script](https://github.com/laszlojakab/hikvision-intercom-python-demo).
