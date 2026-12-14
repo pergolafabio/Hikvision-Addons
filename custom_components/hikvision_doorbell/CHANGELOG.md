@@ -1,6 +1,6 @@
 # Changelog (Custom Component)
 
-## 1.0.0 - 2026-12-14
+## 2026.12.0 - 2026-12-14
 
 ### Added
 

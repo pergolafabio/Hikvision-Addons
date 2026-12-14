@@ -33,7 +33,7 @@ body:
       description: >
         App: `Settings -> Apps -> Hikvision Doorbell -> Current version`.
         Custom Component: `Settings -> Devices & Services -> Hikvision Doorbell` (or `manifest.json`).
-      placeholder: 3.0.37
+      placeholder: e.g. 3.0.37 (App) or 2026.12.0 (Custom Component)
     validations:
       required: true
   - type: dropdown
