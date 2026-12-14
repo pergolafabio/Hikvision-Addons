@@ -70,7 +70,7 @@ The following files are not covered by it: they belong to their own authors and 
 - `hikvision-doorbell/lib-amd64/`, `hikvision-doorbell/lib-aarch64/`, and `custom_components/hikvision_doorbell/sdk/libs/`: Hikvision's Device Network SDK (HCNetSDK), proprietary, redistributed as Hikvision ships it, together with the libraries it bundles (OpenSSL, zlib, OpenAL), each under its own license.
 - `hikvision-doorbell/docs/Device Network SDK.pdf` and `hikvision-doorbell/docs/Device Network SDK Programming Manual.chm`: Hikvision's documentation.
 - `hikvision-doorbell/examples/hikcli-main/`: hikcli, under the Apache License 2.0 (see its `LICENSE`).
-- `doorbell/icon.png`, `doorbell/logo.png`, `doorbell_beta/icon.png` and `doorbell_beta/logo.png`: the Hik-Connect logo. Hikvision and Hik-Connect are trademarks of Hangzhou Hikvision Digital Technology Co., Ltd.; this project is not affiliated with or endorsed by Hikvision.
+- `doorbell/icon.png`, `doorbell/logo.png`, `doorbell_beta/icon.png`, `doorbell_beta/logo.png`, and `custom_components/hikvision_doorbell/brand/`: the Hik-Connect logo. Hikvision and Hik-Connect are trademarks of Hangzhou Hikvision Digital Technology Co., Ltd.; this project is not affiliated with or endorsed by Hikvision.
 
 ## Donations
  Like my work? You can always [send me a donation](https://paypal.me/pergolafabio).
