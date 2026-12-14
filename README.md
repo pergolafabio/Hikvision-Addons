@@ -20,6 +20,8 @@
 
 This repository provides both a **Home Assistant App (Add-on, MQTT-based)** and a **native Home Assistant Custom Component (no MQTT, with Two-Way Audio)** for Hikvision IP doorbells and indoor stations.
 
+Both integrations are built on Hikvision's official **Device Network SDK (`HCNetSDK`)**, connecting directly to your stations locally over SDK port `8000` (no cloud or Hik-Connect account required). Using the native SDK enables instant push events (doorbell rings, unlocks, motion, alarms), full indoor/outdoor control, notices, and ISAPI commands — even on firmware and models where standard HTTP ISAPI endpoints are limited or unavailable.
+
 ## [Hikvision Doorbell App (MQTT)](doorbell/README.md)
 
 MQTT-based Home Assistant App (Add-on) that connects your Hikvision IP doorbells and indoor stations to Home Assistant via MQTT Discovery — ideal for Home Assistant OS or standalone Docker setups.

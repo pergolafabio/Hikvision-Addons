@@ -12,12 +12,14 @@ body:
   - type: dropdown
     id: app
     attributes:
-      label: App
-      description: What App are you referring to?
+      label: App / Integration
+      description: Which integration or app are you referring to?
       options:
-        - Doorbell
+        - Hikvision Doorbell App (MQTT)
+        - Hikvision Doorbell Custom Component (Native)
+        - Both
   - type: textarea
     id: feature
     attributes:
       label: Your feature request
-      description: How do you think the app could be improved/what is currently missing?
+      description: How do you think the app or custom component could be improved / what is currently missing?
