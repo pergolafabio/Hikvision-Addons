@@ -26,12 +26,19 @@ Both integrations are built on Hikvision's official **Device Network SDK (`HCNet
 
 MQTT-based Home Assistant App (Add-on) that connects your Hikvision IP doorbells and indoor stations to Home Assistant via MQTT Discovery — ideal for Home Assistant OS or standalone Docker setups.
 
-To quickly get started, click the following button:
+**Quick install (App):**
+1. Click the button below (or go to **Settings → Apps → App Store → ⋮ → Repositories** and add `https://github.com/pergolafabio/Hikvision-Addons`).
+2. Install **Hikvision Doorbell**, configure your station IP/credentials under **Configuration**, and start the app.
+
 [![Open your Home Assistant instance and show the dashboard of a Supervisor apps.](https://my.home-assistant.io/badges/supervisor_addon.svg)](https://my.home-assistant.io/redirect/supervisor_addon/?addon=aff2db71_hikvision_doorbell&repository_url=https%3A%2F%2Fgithub.com%2Fpergolafabio%2FHikvision-Addons)
 
 ## [Hikvision Doorbell Custom Component (Native / Two-Way Audio)](custom_components/hikvision_doorbell/README.md)
 
 Native Home Assistant integration (`custom_components/hikvision_doorbell`) with **no MQTT broker required**, UI config flow setup, isolated SDK worker process, and a **native Home Assistant Camera entity with Two-Way Audio** (RTSP + ISAPI via Home Assistant's built-in `go2rtc`, HA 2026.11+).
+
+**Quick install (Custom Component):**
+1. **Via Marketplace:** Open **Marketplace** → **⋮** → **Custom repositories** → add `https://github.com/pergolafabio/Hikvision-Addons` as an **Integration**, download **Hikvision Doorbell**, and restart Home Assistant. *(Or download `hikvision_doorbell.zip` from the latest GitHub Release and extract `custom_components/hikvision_doorbell` into `/config/custom_components/`.)*
+2. Go to **Settings → Devices & Services → Add Integration** and search for **Hikvision Doorbell**.
 
 > **Note (Two-Way Audio):** Native two-way audio in Home Assistant (2026.11+) is currently a Labs feature and must be enabled under **Settings → System → Labs → Two-way audio** (requires accessing Home Assistant over HTTPS for browser microphone access).
 
@@ -53,13 +60,10 @@ Both the MQTT App and the Custom Component expose your Hikvision outdoor and ind
 This program can run as a standalone Docker container, for all other type of installations. (Openhab, Home Assistant Container, ...)
 
 
-## [Use Asterisk as Indoor extension](asterisk/asterisk.as.indoor.md)
+## Tips & Guides
 
-__NOTE__: This is not an app, just an alternate way to setup Asterisk without setting up SIP on the devices!
-
-## [Use Advanced Card (Lovelace) with Two Audio Support](advanced_card/twowayaudio.with.advanced.camera.card.md)
-
-__NOTE__: This is not an app, just an alternate way to answers calls using Home Assistant with Two Way Audio ISAPI support!
+- **[Use Asterisk as Indoor extension](asterisk/asterisk.as.indoor.md)** — An alternative way to set up Asterisk as an indoor extension without configuring SIP on the devices.
+- **[Use Advanced Card (Lovelace) with Two-Way Audio Support](advanced_card/twowayaudio.with.advanced.camera.card.md)** — An alternative way to answer calls in Home Assistant using the Advanced Camera Card with Two-Way Audio ISAPI support.
 
 ## License
 

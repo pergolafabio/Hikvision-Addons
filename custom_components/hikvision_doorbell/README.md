@@ -34,12 +34,12 @@ The integration runs Hikvision's HCNetSDK inside an **isolated child worker subp
 
 ## Installation
 
-### Option 1: HACS (Recommended)
+### Option 1: Marketplace (Recommended)
 
-1. Open **HACS** in Home Assistant.
+1. Open **Marketplace** in Home Assistant.
 2. Click the three-dot menu (**⋮**) → **Custom repositories**.
 3. Add `https://github.com/pergolafabio/Hikvision-Addons` with category **Integration**.
-4. Search for **Hikvision Doorbell** in HACS and click **Download**.
+4. Search for **Hikvision Doorbell** in Marketplace and click **Download**.
 5. Restart Home Assistant.
 6. Go to **Settings → Devices & Services → Add Integration** and search for **Hikvision Doorbell**.
 

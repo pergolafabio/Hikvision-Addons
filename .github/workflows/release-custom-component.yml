@@ -1,4 +1,4 @@
-# Publishes independent GitHub Releases for the Hikvision Doorbell Custom Component (HACS).
+# Publishes independent GitHub Releases for the Hikvision Doorbell Custom Component (Marketplace).
 # Triggered automatically when custom_components/hikvision_doorbell/manifest.json is bumped on main,
 # or manually when a v* tag is pushed.
 
