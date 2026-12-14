@@ -31,6 +31,7 @@ except ImportError:  # Home Assistant < 2026.11
 from . import HikvisionConfigEntry
 from .entity import HikvisionDoorbellEntity
 from .hub import DoorbellHub
+from .isapi_audio import IsapiBackchannelBridge
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -52,6 +53,14 @@ class HikvisionDoorbellCamera(HikvisionDoorbellEntity, Camera):
             )
         self._webrtc_sessions: dict[str, Any] = {}
         self._pending_candidates: dict[str, list[RTCIceCandidateInit]] = {}
+        self._audio_bridge: IsapiBackchannelBridge | None = None
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Clean up local RTSP->ISAPI two-way audio bridge on unload."""
+        await super().async_will_remove_from_hass()
+        if self._audio_bridge is not None:
+            await self._audio_bridge.async_stop()
+            self._audio_bridge = None
 
     @property
     def _stream_identifier(self) -> str:
@@ -132,15 +141,38 @@ class HikvisionDoorbellCamera(HikvisionDoorbellEntity, Camera):
 
         self._pending_candidates.setdefault(session_id, [])
         stream_id = self._stream_identifier
+
+        # Detect whether the connected go2rtc instance has the `isapi` module enabled
+        # (HA's built-in go2rtc disables `isapi`, so we transparently bridge via local RTSP backchannel)
+        supports_isapi = False
+        try:
+            schemes = await provider._rest_client.schemes.list()
+            supports_isapi = "isapi" in schemes
+        except Exception as err:
+            _LOGGER.debug("Could not query go2rtc schemes (%r); assuming built-in go2rtc", err)
+
+        rtsp_no_backchannel = f"{self._rtsp_url}#backchannel=0"
+        if supports_isapi:
+            backchannel_url = self._isapi_audio_url
+        else:
+            if self._audio_bridge is None:
+                self._audio_bridge = IsapiBackchannelBridge(
+                    self._hub.config.ip,
+                    self._hub.config.username,
+                    self._hub.config.password,
+                )
+            await self._audio_bridge.async_start()
+            backchannel_url = self._audio_bridge.rtsp_url
+
         candidate_source_sets = [
             [
-                self._rtsp_url,
-                self._isapi_audio_url,
+                rtsp_no_backchannel,
+                backchannel_url,
                 f"ffmpeg:{stream_id}#audio=opus#query=log_level=debug",
             ],
             [
-                self._rtsp_url,
-                self._isapi_audio_url,
+                rtsp_no_backchannel,
+                backchannel_url,
             ],
             [
                 self._rtsp_url,
@@ -157,7 +189,7 @@ class HikvisionDoorbellCamera(HikvisionDoorbellEntity, Camera):
                 break
             except (Go2RtcClientError, Exception) as err:
                 last_err = err
-                redacted = str(err).replace(self._hub.config.password, "***")
+                redacted = repr(err).replace(self._hub.config.password, "***")
                 _LOGGER.warning(
                     "go2rtc streams.add failed for %s (%d sources): %s",
                     self._hub.config.name,
