@@ -1,90 +1,71 @@
-"""The alarms aiohikvision reads, as the structures the event handlers get from Hikvision's SDK.
+"""What the entities and the triggers show of the alarms, in the form they always had.
 
-The handlers do not tell where an alarm came from, so the topics, entities and triggers are the same with and
-without the SDK. The structures are plain memory: nothing here needs the SDK's libraries.
+The automations of the users depend on these values: they stay as they were when Hikvision's SDK gave them.
 """
-from ctypes import Structure, memmove, sizeof
-from datetime import datetime
-from typing import Optional
+import copy
+import json
+import re
+import xml.etree.ElementTree as ET
+from typing import Union
 
-from aiohikvision.sdk.alarm_frames import DeviceAlarm, IntercomNotice, IntercomRecord, PortAlarm, RecordCode
+from aiohikvision.sdk.document_frames import DocumentAlarm
 
-from sdk.hcnetsdk import (
-    COMM_ALARM_V30,
-    COMM_ALARM_VIDEO_INTERCOM,
-    COMM_UPLOAD_VIDEO_INTERCOM_EVENT,
-    NET_DVR_ALARMINFO_V30,
-    NET_DVR_TIME_EX,
-    NET_DVR_VIDEO_INTERCOM_ALARM,
-    NET_DVR_VIDEO_INTERCOM_EVENT,
-)
+CONTROL_SOURCE_SIZE = 32
+"""Bytes a device has for what opened a door"""
+SKIPPED_OF_AN_ILLEGAL_CARD = 4
+"""Bytes missing at the start of the control source of an illegal card: always so, see `illegal_card_source`"""
 
 
-def to_sdk(alarm: PortAlarm) -> Optional[tuple[int, Structure]]:
-    """Return the command and the structure the SDK hands over for an alarm; None for one that is not read."""
-    if isinstance(alarm, DeviceAlarm):
-        return COMM_ALARM_V30, _device_alarm(alarm)
-    if isinstance(alarm, IntercomNotice):
-        return COMM_ALARM_VIDEO_INTERCOM, _intercom_alarm(alarm)
-    if isinstance(alarm, IntercomRecord):
-        return COMM_UPLOAD_VIDEO_INTERCOM_EVENT, _intercom_event(alarm)
-    return None
+def control_source(source: str) -> str:
+    """Return what opened a door as the `control_source` attribute: the number of each byte, one after the other"""
+    return _control_source(source.encode("utf-8"))
 
 
-def _device_alarm(alarm: DeviceAlarm) -> NET_DVR_ALARMINFO_V30:
-    info = NET_DVR_ALARMINFO_V30()
-    info.dwAlarmType = alarm.number
-    # An array with a byte for each channel, the first one at 0
-    for channel in alarm.channels:
-        info.byChannel[channel - 1] = 1
-    return info
+def illegal_card_source(card: str) -> str:
+    """Return the `control_source` attribute of a card the device does not know.
+
+    It misses the first characters of the card, as it always did: an automation may compare it."""
+    return _control_source(card.encode("utf-8")[SKIPPED_OF_AN_ILLEGAL_CARD:])
 
 
-def _intercom_alarm(notice: IntercomNotice) -> NET_DVR_VIDEO_INTERCOM_ALARM:
-    info = NET_DVR_VIDEO_INTERCOM_ALARM()
-    info.dwSize = sizeof(info)
-    info.struTime = _time(notice.time)
-    _write(info.byDevNumber, notice.station)
-    info.byAlarmType = notice.code
-    # aiohikvision counts doors and zones from 1, the SDK from 0
-    if notice.zone is not None:
-        info.uAlarmInfo.struZoneAlarm.dwZonendex = notice.zone - 1
-        info.uAlarmInfo.struZoneAlarm.byZoneType = notice.zone_type or 0
-    if notice.door is not None:
-        info.wLockID = notice.door - 1
-    return info
+def serial_identifier(serial: str) -> str:
+    """Return the serial number as it is in the identifiers of the MQTT devices and entities"""
+    return re.sub(r"0*$", "", _numbers(serial.encode("utf-8")))
 
 
-def _intercom_event(record: IntercomRecord) -> NET_DVR_VIDEO_INTERCOM_EVENT:
-    info = NET_DVR_VIDEO_INTERCOM_EVENT()
-    info.dwSize = sizeof(info)
-    info.struTime = _time(record.time)
-    _write(info.byDevNumber, record.station)
-    info.byEventType = record.code
-    details = info.uEventInfo
-    if record.code == RecordCode.UNLOCKED:
-        details.struUnlockRecord.byUnlockType = record.method or 0
-        details.struUnlockRecord.wLockID = (record.door or 1) - 1
-        _write(details.struUnlockRecord.byControlSrc, record.source)
-    elif record.code == RecordCode.AUTHENTICATED:
-        # 1 let through, 2 refused, 0 when the device does not say
-        details.struAuthInfo.byAuthResult = {True: 1, False: 2}.get(record.recognized, 0)
-        _write(details.struAuthInfo.byCardNo, record.source)
-    else:
-        _write(details.struSendCardInfo.byCardNo, record.source)
-    # Where event.py keeps the picture it copies from the SDK's memory
-    info.picture = record.picture
-    return info
+def employee_id(employee: str) -> Union[int, str]:
+    """Return the employee number of an access control event: a number, 0 without one, or its text when it has letters"""
+    if not employee:
+        return 0
+    return int(employee) if employee.isdecimal() else employee
 
 
-def _time(when: Optional[datetime]) -> NET_DVR_TIME_EX:
-    """Return the time as the device wrote it; all zeros without one."""
-    if when is None:
-        return NET_DVR_TIME_EX()
-    return NET_DVR_TIME_EX(when.year, when.month, when.day, when.hour, when.minute, when.second, 0)
+def document_text(alarm: DocumentAlarm) -> str:
+    """Return the JSON or the XML of an ISAPI event; empty when it has none"""
+    document = alarm.event.document
+    if document is None:
+        return ""
+    if isinstance(document, dict):
+        return json.dumps(document, ensure_ascii=False)
+    return _xml_text(document.element)
 
 
-def _write(field, text: str) -> None:
-    """Write a text in an array of bytes, cut to what fits."""
-    data = text.encode("utf-8")[:sizeof(field)]
-    memmove(field, data, len(data))
+def _xml_text(element: ET.Element) -> str:
+    """Write an XML document as the devices do: its namespace once, at the root, and no prefixes"""
+    root = copy.deepcopy(element)
+    namespace = root.tag[1:].partition("}")[0] if root.tag.startswith("{") else ""
+    for node in root.iter():
+        if isinstance(node.tag, str):
+            node.tag = node.tag.rpartition("}")[2]
+    if namespace:
+        root.set("xmlns", namespace)
+    return ET.tostring(root, encoding="unicode")
+
+
+def _control_source(source: bytes) -> str:
+    return re.sub(r"0*$", "0", _numbers(source[:CONTROL_SOURCE_SIZE].ljust(CONTROL_SOURCE_SIZE, b"\0")))
+
+
+def _numbers(data: bytes) -> str:
+    """Write each byte as a signed number, all together"""
+    return "".join(str(byte - 256 if byte > 127 else byte) for byte in data)

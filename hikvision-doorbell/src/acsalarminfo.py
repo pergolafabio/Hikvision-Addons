@@ -1,4 +1,4 @@
-## Macro definitions for NET_DVR_ACS_ALARM_INFO https://open.hikvision.com/hardware/structures/NET_DVR_ACS_ALARM_INFO.html
+"""The events of an access controller, by the major and minor numbers the devices send. The names are part of the device triggers"""
 from enum import Enum
 
 class AcsAlarmInfoMajor(Enum):

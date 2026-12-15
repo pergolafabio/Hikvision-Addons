@@ -24,7 +24,7 @@ For each of your doorbells, repeat the following configuration:
 | event_snapshot  | true          | (optional) Publish the picture attached by the doorbell on unlock and authentication events (`video_intercom_event`) to the `Latest snapshot` image entity
 | privacy_mode    | false         | (optional) Omit NFC card/badge numbers from MQTT events, entity attributes (`Users - Count`, `Users - Last result`), and logs while still resolving user names internally. Note: historical card numbers may remain in Home Assistant's Recorder database and backups.
 | scenes          | false         | (optional) Extra Scene buttons for indoor panels
-| online_sensor   | false         | (optional) An extra sensor that checks if the device is online by SDK event, disabled by default, can be resource hungry?
+| online_sensor   | false         | (optional) An extra sensor that checks if the device is online, by its connection, disabled by default
 | call_state_poll | 5             | (optional) Make the call state poll every 5 sec, for devices that dont support the ringing event, devices for example running 3.7.x or newer... 
 | scene_state_poll | 15           | (optional) Make the scene state poll every 15 sec if scenes are enabled
 | alarm_state_poll | 15           | (optional) Make the alarm state poll every 15 sec if scenes are enabled
@@ -54,12 +54,10 @@ The following system settings are available:
 | Name              | Default               | Description                           |
 | --------          | ----                  | ----                                  |
 | log_level         | WARNING               | The verbosity of the App logs. Available options: _ERROR_ _WARNING_ _INFO_ _DEBUG_
-| sdk_log_level     | NONE               | The verbosity of the Hikvision SDK logs. Available options: _NONE_ _ERROR_ _INFO_ _DEBUG_
 
 #### Example config
 ```yaml
 log_level: WARNING
-sdk_log_level: NONE
 ```
 
 ## Setup
@@ -97,7 +95,7 @@ For each of your doorbells, the following entities are available:
   - `Call state` (_idle_, _ringing_, _dismissed_,)
   - `Motion` (Outdoor only: `binary_sensor` with `device_class: motion`, turns `ON` when motion is detected and automatically clears back to `OFF` after 15 seconds)
   - `Scene sensor` (Alarm/Scene events (Indoor Station Only))
-  - `Online state` (Optional: monitors whether the doorbell is reachable via SDK events)
+  - `Online state` (Optional: monitors whether the doorbell is reachable)
   - `Latest snapshot` (On incoming ring event or unlock/authentication event, updates with the snapshot image)
 - Event entities
   - `Ring`, `Motion detection`, `Video intercom alarm`, `Video intercom event`, `Access control alarm`, `ISAPI alarm` (fired together with the device triggers; badge/face unlocks also include the user name).
@@ -166,10 +164,7 @@ For each of your doorbells, the following entities are available:
   </p>
 
 ## Isapi Control
-   - `Isapi request` (This input text is usefull for sending ISAPI commands to indoor/outdoor devices. Indoor devices dont have port 80 open to send ISAPI commands, but it does work using this app, since its based on the SDK. Be carefull using this service, it can crash the app/docker if not properly used. An example service is posted below. GET/PUT is mandatory, as well as the ISAPI command, the JSON/XML is optional, depending on the command used. Make sure there is only 1 space between the input. A sample list of usefull ISAPI commands can be found here... [ISAPI](https://github.com/pergolafabio/Hikvision-Addons/blob/main/doorbell/ISAPI.md)
-   
-   For a full documentation, see here: [SDK Development Guide](https://github.com/pergolafabio/Hikvision-Addons/blob/main/hikvision-doorbell/docs/Device%20Network%20SDK.pdf)
-
+   - `Isapi request` (This input text is usefull for sending ISAPI commands to indoor/outdoor devices. Indoor devices dont have port 80 open to send ISAPI commands, but it does work using this app, since it sends them over port 8000. Be carefull using this service, it can crash the app/docker if not properly used. An example service is posted below. GET/PUT is mandatory, as well as the ISAPI command, the JSON/XML is optional, depending on the command used. Make sure there is only 1 space between the input. A sample list of usefull ISAPI commands can be found here... [ISAPI](https://github.com/pergolafabio/Hikvision-Addons/blob/main/doorbell/ISAPI.md)
 
   ```
   # Get call status
@@ -299,7 +294,6 @@ You can increase the verbosity by changing the `system.log_level` configuration 
 ```yaml
 system:
   log_level: DEBUG
-  sdk_log_level: DEBUG
 ```
 
 *N.B.*: When app connects to a doorbell for the first time, it might happen that your door station gets stuck, because it is downloading the complete backlog of events. A reboot might be required.

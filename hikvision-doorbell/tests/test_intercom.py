@@ -1,14 +1,15 @@
-"""The doorbells without the SDK, with stand-ins for what aiohikvision opens on the device"""
+"""The doorbells, with stand-ins for what aiohikvision opens on the device"""
 import asyncio
 import threading
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 from aiohikvision import BadCredentials, Unreachable, Unsupported
 from aiohikvision.isapi.wire.xmlview import parse
-from aiohikvision.sdk.alarm_frames import DeviceAlarm, IntercomNotice, IntercomRecord, RawAlarm
+from aiohikvision.isapi.wire.feed import FeedFrame
+from aiohikvision.sdk.alarm_frames import AccessRecord, DeviceAlarm, DocumentAlarm, IntercomNotice, IntercomRecord, RawAlarm
 from aiohikvision.sdk.calls import Apartment, CallCommand
 from aiohikvision.sdk.frames import PortIdentity
 from aiohikvision.services.intercom.talk import TalkChannel, TalkError
@@ -16,13 +17,11 @@ from pytest_mock import MockerFixture
 
 import intercom
 import isapi
-import main
 from config import AppConfig
-from doorbell import DeviceType, Doorbell, Registry
+from errors import DeviceError
+from doorbell import DeviceType, Doorbell
 from event import EventManager
 from intercom import IntercomClient
-from isapi import IsapiError
-from sdk.utils import SDKError
 
 SERIAL = "DS-TEST00000000"
 JPEG = b"\xff\xd8jpeg\xff\xd9"
@@ -203,7 +202,7 @@ class TestAlarms:
     def test_refused_at_first_is_an_error(self, client: IntercomClient):
         FakeAlarms.refusals.append(Unsupported("notSupport"))
 
-        with pytest.raises(SDKError) as err:
+        with pytest.raises(DeviceError) as err:
             client.listen(lambda alarm: None, lambda online: None)
 
         assert err.value.args[1] == 23
@@ -261,6 +260,29 @@ class TestAlarms:
         wait_until(lambda: heard)
 
         assert heard == [ring]
+
+    def test_old_access_control_and_isapi_events_are_dropped(self, client: IntercomClient):
+        """Some say their time is UTC, some give the time zone; the clock of this device is an hour ahead"""
+        FakeLink.clock_ahead = timedelta(hours=1)
+        heard = []
+        client.listen(heard.append, lambda online: None)
+        now = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=1)
+        before = now - timedelta(minutes=10)
+        new = [AccessRecord(5, 1, now, utc=True), AccessRecord(5, 1, now),
+               DocumentAlarm(FeedFrame("VMD", "active", device_time=now)), DocumentAlarm(FeedFrame("VMD", "active"))]
+        FakeAlarms.made[0].say(AccessRecord(5, 1, before, utc=True), AccessRecord(5, 1, before),
+                               DocumentAlarm(FeedFrame("VMD", "active", device_time=before)), *new)
+        wait_until(lambda: len(heard) == len(new))
+
+        assert heard == new
+
+    def test_an_isapi_event_with_a_wrong_time_zone_is_not_old(self, client: IntercomClient):
+        """It gives its local time, right, with the time zone of somewhere else"""
+        heard = []
+        client.listen(heard.append, lambda online: None)
+        now = datetime.now(UTC).replace(microsecond=0, tzinfo=timezone(timedelta(hours=8)))
+        FakeAlarms.made[0].say(DocumentAlarm(FeedFrame("VMD", "active", device_time=now)))
+        wait_until(lambda: heard)
 
     def test_without_a_time_is_never_old(self, heard):
         FakeAlarms.made[0].say(DeviceAlarm(3), IntercomNotice(17))
@@ -359,7 +381,7 @@ class TestVoice:
     def test_a_refusal_has_the_number_of_its_cause(self, client: IntercomClient):
         FakeVoice.fault = Unsupported("notSupport")
 
-        with pytest.raises(IsapiError) as err:
+        with pytest.raises(DeviceError) as err:
             client.open_voice()
 
         assert err.value.args[1] == 23
@@ -371,7 +393,7 @@ class TestVoice:
 
 
 @pytest.mark.parametrize("number, command", [(2, "ANSWER"), (3, "REJECT"), (5, "HANG_UP")])
-def test_call_signals_have_the_numbers_of_the_sdk(client: IntercomClient, mocker: MockerFixture, number, command):
+def test_call_signals_have_the_numbers_of_hikvision(client: IntercomClient, mocker: MockerFixture, number, command):
     send = mocker.patch("intercom.send_call_signal", mocker.AsyncMock())
     client.send_call_signal(number)
 
@@ -385,10 +407,8 @@ class TestDoorbell:
 
         def make(type_number=603, **options) -> Doorbell:
             FakeLink.type_number = type_number
-            config = AppConfig.Doorbell(name="test", ip="192.0.2.10", username="admin", password="password",
-                                        aiohikvision=True, **options)
-            # Without the SDK: any use of it fails
-            doorbell = Doorbell(0, config, None)
+            config = AppConfig.Doorbell(name="test", ip="192.0.2.10", username="admin", password="password", **options)
+            doorbell = Doorbell(0, config)
             doorbell.authenticate()
             made.append(doorbell)
             return doorbell
@@ -397,17 +417,16 @@ class TestDoorbell:
         for doorbell in made:
             doorbell.logout()
 
-    def test_same_identifier_as_with_the_sdk(self, make):
+    def test_identifier(self, make):
         doorbell = make()
 
-        assert doorbell._device_info.serialNumber() == "".join(str(byte) for byte in SERIAL.encode()).rstrip("0")
+        assert doorbell.serial_identifier == "".join(str(byte) for byte in SERIAL.encode()).rstrip("0")
         assert doorbell._type is DeviceType.OUTDOOR
-        assert not doorbell.uses_sdk
 
     def test_login_refused(self, make):
         FakeLink.fault = BadCredentials("wrong")
 
-        with pytest.raises(SDKError) as err:
+        with pytest.raises(DeviceError) as err:
             make()
 
         assert err.value.args[1] == 1
@@ -440,7 +459,7 @@ class TestDoorbell:
     def test_outputs_unknown(self, make, mocker: MockerFixture):
         mocker.patch("intercom.intercom.count_outputs", mocker.AsyncMock(return_value=None))
         doorbell = make()
-        mocker.patch.object(doorbell._client, "call", side_effect=IsapiError("no", 23, "no"))
+        mocker.patch.object(doorbell._client, "call", side_effect=DeviceError("no", 23, "no"))
 
         assert doorbell.get_num_outputs() == 1
 
@@ -506,12 +525,6 @@ class TestDoorbell:
 
         assert make().start_voice_forwarding("sound.mp3") is False
 
-    def test_access_control_says_what_is_missing(self, make, mocker: MockerFixture):
-        warning = mocker.patch("doorbell.logger.warning")
-        make(10503).listen(lambda alarm: None, lambda online: None)
-
-        assert "access control events" in warning.call_args.args[0]
-
     def test_events_reach_the_handlers_while_the_main_loop_waits_for_isapi(self, make, mocker: MockerFixture):
         """The main loop waits for the thread of the alarms, so that thread must not wait for it"""
         doorbell = make()
@@ -520,7 +533,7 @@ class TestDoorbell:
         handler.video_intercom_alarm = mocker.AsyncMock()
 
         async def run():
-            manager = EventManager(None, Registry({0: doorbell}))
+            manager = EventManager()
             manager._handlers = {handler}
             manager.start()
             manager.arm(doorbell)
@@ -531,15 +544,15 @@ class TestDoorbell:
 
         asyncio.run(run())
 
-        received, command, _, alarm_info = handler.video_intercom_alarm.call_args.args[:4]
+        received, alarm = handler.video_intercom_alarm.call_args.args
         assert received is doorbell
-        assert (command, alarm_info.byAlarmType) == (0x1133, 17)
+        assert alarm.code == 17
 
     def test_online_sensor(self, make, mocker: MockerFixture):
         doorbell = make()
 
         async def scenario():
-            manager = EventManager(None, Registry({0: doorbell}))
+            manager = EventManager()
             manager._offline_debounce_seconds = 0
             set_state = mocker.patch.object(manager, "_set_online_sensor_state", mocker.AsyncMock())
             manager.arm(doorbell)
@@ -550,22 +563,3 @@ class TestDoorbell:
 
         assert asyncio.run(scenario()) == ["offline", "online"]
 
-
-def test_the_sdk_is_armed_as_before(mocker: MockerFixture):
-    doorbell = mocker.Mock(uses_sdk=True)
-
-    async def run():
-        EventManager(mocker.Mock(), Registry()).arm(doorbell)
-
-    asyncio.run(run())
-
-    doorbell.setup_alarm.assert_called_once_with()
-    doorbell.listen.assert_not_called()
-
-
-@pytest.mark.parametrize("options, needed", [((), True), ((True, True), False), ((True, False), True), ((False,), True)])
-def test_the_sdk_is_loaded_only_when_needed(options, needed):
-    doorbells = [{"name": f"test {index}", "ip": "192.0.2.10", "username": "admin", "password": "password",
-                  "aiohikvision": option} for index, option in enumerate(options)]
-
-    assert main.needs_sdk(AppConfig(doorbells=doorbells, system={})) is needed

@@ -1,4 +1,4 @@
-"""Run the actual nested poll functions without SDK, broker or hardware.
+"""Run the actual nested poll functions without broker or hardware.
 
 The source functions are compiled unchanged inside their original per-device
 closure shape. This exercises late binding rather than inspecting source text.
@@ -73,7 +73,7 @@ def poll_factory(filename, name, interval_variable, sensor_argument):
     sensor_map = {}
     handler = SimpleNamespace(_set_call_state=lambda d, state: sensor_map[d].set_state(state))
     namespace = {'FakeSensor': FakeSensor, 'Doorbell': FakeDoorbell, 'Sensor': FakeSensor,
-                 'SDKError': RuntimeError, 'json': json, 'ET': ET, 'logger': SilentLog(),
+                 'DeviceError': RuntimeError, 'json': json, 'ET': ET, 'logger': SilentLog(),
                  'asyncio': SimpleNamespace(sleep=stop_sleep), 'self': handler}
     exec(compile(ast.fix_missing_locations(wrapper), str(SOURCE / filename), 'exec'), namespace)
 

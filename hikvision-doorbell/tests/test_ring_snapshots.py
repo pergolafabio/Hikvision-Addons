@@ -1,4 +1,4 @@
-"""Exercise actual transition methods without SDK/broker/network imports."""
+"""Exercise actual transition methods without broker/network imports."""
 import ast
 import asyncio
 import copy
@@ -64,7 +64,7 @@ class RingSnapshots(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.snapshots, [door])
         self.assertEqual(self.states[door], ['idle', 'ring', 'ring', 'ring'])
 
-    async def test_sdk_and_poll_share_ring(self):
+    async def test_event_and_poll_share_ring(self):
         for sequence in [('ringing', 'ring', 'ringing'), ('ring', 'ringing', 'ring')]:
             door = Door(); obj = self.make(door)
             for state in sequence:

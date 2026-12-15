@@ -1,7 +1,6 @@
-"""A device without Hikvision's SDK: everything the add-on asks of it goes through port 8000 with aiohikvision.
+"""A device, with aiohikvision: everything the add-on asks of it goes through its port 8000.
 
-The methods are synchronous, as the calls of the SDK they take the place of, and fail with the same numbers
-(`IsapiError`). They all share one session of the device.
+The methods are synchronous, and fail with a `DeviceError`. They all share one session of the device.
 
 The alarms come in the thread of aiohikvision. Never wait there for the main loop: that one may be waiting for
 an ISAPI request, which needs this thread.
@@ -14,7 +13,7 @@ from aiohikvision import BadCredentials, HikvisionError, LockedOut
 from aiohikvision.models.calls import CallStatus
 from aiohikvision.parsers.system import TIME, parse_clock
 from aiohikvision.sdk import intercom
-from aiohikvision.sdk.alarm_frames import PortAlarm, RawAlarm
+from aiohikvision.sdk.alarm_frames import AccessRecord, DocumentAlarm, PortAlarm, RawAlarm
 from aiohikvision.sdk.alarms import AlarmChannel
 from aiohikvision.sdk.calls import Apartment, CallCommand, Ring, read_call_status, send_call_signal
 from aiohikvision.sdk.frames import PortIdentity
@@ -26,7 +25,7 @@ from loguru import logger
 import isapi
 from isapi import IsapiClient, describe
 
-# The command types of the SDK (NET_DVR_VIDEO_CALL_PARAM.dwCmdType)
+# The command types of `callsignal`, by the numbers Hikvision gives them
 CALL_COMMANDS = {
     0: CallCommand.REQUEST,
     1: CallCommand.CANCEL,
@@ -36,17 +35,17 @@ CALL_COMMANDS = {
     5: CallCommand.HANG_UP,
     6: CallCommand.DEVICE_ON_CALL,
 }
-# What NET_DVR_GetDeviceStatus says of a call (NET_DVR_CALL_STATUS.byCallStatus)
+# Where a call stands, by the numbers Hikvision gives it
 CALL_STATUSES = {CallStatus.IDLE: 1, CallStatus.RINGING: 2, CallStatus.ON_CALL: 3}
 
-# Written by the device in its record of the unlocking: what the add-on gives the SDK, so that the control
-# source of the events stays the same
+# Written by the device in its record of the unlocking: what the add-on always wrote, so that the
+# control source of the events stays the same
 UNLOCK_REASON = "abcd"
 # The picture of the main stream of the first channel
 PICTURE_URL = "/ISAPI/Streaming/channels/101/picture"
-# A device that does not name the codec of its voice gets mu-law, which the add-on always sent through the SDK
+# A device that does not name the codec of its voice gets mu-law, which the add-on always sent
 DEFAULT_VOICE = TalkChannel("1", "G.711ulaw")
-# Seconds between the answer of an indoor station and its voice, as with the SDK
+# Seconds between the answer of an indoor station and its voice
 VOICE_AFTER_ANSWER = 0.5
 
 # Seconds before listening again to a device that went away, the last one for every further attempt
@@ -70,6 +69,7 @@ class IntercomClient(IsapiClient):
         self._following: Optional[asyncio.Task[None]] = None
         self._voice: Optional[VoiceTalk] = None
         self._clock_offset: Optional[timedelta] = None
+        self._clock_error: Optional[timedelta] = None
         self._clock_read_at = datetime.min.replace(tzinfo=UTC)
         self._unread_codes: set[int] = set()
 
@@ -120,14 +120,14 @@ class IntercomClient(IsapiClient):
     # -------------------------------------------------------------- the call
 
     def send_call_signal(self, cmd_type: int) -> None:
-        """Answer, refuse or end the call the device is in; `cmd_type` is the number of the SDK."""
+        """Answer, refuse or end the call the device is in; `cmd_type` is one of CALL_COMMANDS."""
         async def send() -> None:
             await send_call_signal(await self._linked(), CALL_COMMANDS[cmd_type])
 
         self._run("Error while sending the call signal", send(), isapi.CALL_WITHIN)
 
     def call_status(self) -> int:
-        """Return where the call of the device stands, by the numbers of the SDK; 0 when it does not say."""
+        """Return where the call of the device stands, by the numbers of CALL_STATUSES; 0 when it does not say."""
         async def read() -> int:
             status = await read_call_status(await self._linked())
             return 0 if status is None else CALL_STATUSES.get(status, 0)
@@ -233,7 +233,7 @@ class IntercomClient(IsapiClient):
         goes away (False) and comes back (True).
 
         Raises:
-            IsapiError: the device refused to send its alarms, or did not answer
+            DeviceError: the device refused to send its alarms, or did not answer
         """
         self._run("Error while listening to events", self._start_listening(on_alarm, on_connection),
                   isapi.CALL_WITHIN)
@@ -273,8 +273,8 @@ class IntercomClient(IsapiClient):
             if isinstance(alarm, RawAlarm):
                 self._tell_unread(alarm)
             elif await self._is_old(alarm, since):
-                logger.info("Dropped an alarm the device at {} kept, of {:%Y-%m-%d %H:%M:%S}",
-                            self._endpoint.host, alarm.time)
+                logger.info("Dropped an alarm the device at {} kept, of {:%Y-%m-%d %H:%M:%S} UTC",
+                            self._endpoint.host, max(self._times(alarm)))
             else:
                 try:
                     on_alarm(alarm)
@@ -310,28 +310,44 @@ class IntercomClient(IsapiClient):
     async def _read_clock(self, link: SdkLink) -> None:
         """Learn how far the clock of the device is from UTC; without it no alarm is taken for an old one."""
         self._clock_read_at = datetime.now(UTC)
-        self._clock_offset = None
+        self._clock_offset = self._clock_error = None
         try:
             clock = parse_clock(await link.read_xml(TIME, optional=True))
         except HikvisionError as err:
             logger.debug("The clock of the device at {} was not read: {}", self._endpoint.host, describe(err))
             return
         if clock is not None and clock.local_time is not None:
-            # The alarms have no time zone: aiohikvision reads them as UTC, and so must the clock be
-            self._clock_offset = clock.local_time.replace(tzinfo=UTC) - datetime.now(UTC)
+            now = datetime.now(UTC)
+            # Most alarms have no time zone: aiohikvision reads them as UTC, and so must the clock be
+            self._clock_offset = clock.local_time.replace(tzinfo=UTC) - now
+            # How wrong the clock itself is, for the alarms that do have one
+            self._clock_error = clock.local_time - now
 
     async def _is_old(self, alarm: PortAlarm, since: datetime) -> bool:
         """Return whether an alarm is from before the add-on listened."""
-        written = getattr(alarm, "time", None)
-        if written is None:
-            return False
-
         def is_before() -> bool:
-            return self._clock_offset is not None and written - self._clock_offset < since - BEFORE_LISTENING
+            times = self._times(alarm)
+            return bool(times) and max(times) < since - BEFORE_LISTENING
 
         if is_before() and datetime.now(UTC) - self._clock_read_at > CLOCK_VALID_FOR:
             await self._read_clock(await self._linked())
         return is_before()
+
+    def _times(self, alarm: PortAlarm) -> list[datetime]:
+        """Return when an alarm happened, by our clock; none without its time or the clock of the device.
+
+        An ISAPI event has two: some devices write their local time with a time zone that is not theirs."""
+        if self._clock_offset is None or self._clock_error is None:
+            return []
+        if isinstance(alarm, DocumentAlarm):
+            written = alarm.event.device_time
+            return [] if written is None else [written - self._clock_error,
+                                               written.replace(tzinfo=UTC) - self._clock_offset]
+        written = getattr(alarm, "time", None)
+        if written is None:
+            return []
+        is_utc = isinstance(alarm, AccessRecord) and alarm.utc
+        return [written - (self._clock_error if is_utc else self._clock_offset)]
 
     async def _close(self) -> None:
         """End everything that is open on the device, then its session."""

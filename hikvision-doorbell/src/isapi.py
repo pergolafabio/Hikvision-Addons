@@ -1,6 +1,4 @@
-"""ISAPI requests sent by aiohikvision through port 8000, instead of by Hikvision's SDK.
-
-The requests are the ones the SDK tunnels (`NET_DVR_STDXMLConfig`), so a device does not need its port 80 open.
+"""ISAPI requests sent by aiohikvision through port 8000, so a device does not need its port 80 open.
 
 aiohikvision is asynchronous, while the add-on calls ISAPI from synchronous code, in the main loop and in the
 threads of the MQTT client. The requests run in an event loop of their own, in a thread shared by all the doorbells.
@@ -17,18 +15,8 @@ from aiohikvision.isapi.wire.link import Endpoint
 from aiohikvision.sdk.link import SdkLink
 from loguru import logger
 
-from sdk.utils import SDKError, redact_card_numbers, redact_passwords
-
-# Error numbers of the SDK (NET_DVR_GetLastError): the add-on decides what to do by them
-NET_DVR_PASSWORD_ERROR = 1
-NET_DVR_NOENOUGHPRI = 2
-NET_DVR_NETWORK_FAIL_CONNECT = 7
-NET_DVR_NETWORK_RECV_TIMEOUT = 10
-NET_DVR_NETWORK_ERRORDATA = 11
-NET_DVR_NOSUPPORT = 23
-NET_DVR_BUSY = 24
-NET_DVR_DVROPRATEFAILED = 29
-NET_DVR_USER_LOCKED = 153
+from errors import DeviceError, ErrorNumber
+from redaction import redact_card_numbers, redact_passwords
 
 # Seconds for a request, its wait for the ones before it and a login included. The library bounds each step
 # (10 to connect, 15 to read, 20 to write): this one only keeps a caller from waiting forever.
@@ -43,34 +31,26 @@ _loop_thread: Optional[threading.Thread] = None
 _loop_lock = threading.Lock()
 
 
-class IsapiError(SDKError):
-    """An ISAPI request that failed, with the same `args` as an error of the SDK: message, number, description."""
-
-    def __init__(self, user_message: str, error_code: int, error_message: str) -> None:
-        # Not SDKError.__init__: it asks the SDK for its last error, which is about another call
-        RuntimeError.__init__(self, user_message, error_code, error_message)
-
-
-def sdk_error_code(err: HikvisionError) -> int:
-    """Return the error number the SDK gives for the same failure."""
+def error_number(err: HikvisionError) -> ErrorNumber:
+    """Return the number Hikvision gives to a failure."""
     if isinstance(err, Unsupported):
-        return NET_DVR_NOSUPPORT
+        return ErrorNumber.NOT_SUPPORTED
     # Before Unreachable, which it is for the library: the device did answer, and refused the login
     if isinstance(err, (AuthHiccup, BadCredentials)):
-        return NET_DVR_PASSWORD_ERROR
+        return ErrorNumber.PASSWORD
     if isinstance(err, Unreachable):
         # Refused or without a route: the request never left. Anything else is a device that stopped answering,
         # as one does while it reboots.
         cause = err.__cause__
         never_left = isinstance(cause, OSError) and not isinstance(cause, (TimeoutError, ConnectionResetError))
-        return NET_DVR_NETWORK_FAIL_CONNECT if never_left else NET_DVR_NETWORK_RECV_TIMEOUT
+        return ErrorNumber.CONNECTION_FAILED if never_left else ErrorNumber.NO_ANSWER
     if isinstance(err, LockedOut):
-        return NET_DVR_USER_LOCKED
+        return ErrorNumber.USER_LOCKED
     if isinstance(err, Forbidden):
-        return NET_DVR_NOENOUGHPRI
+        return ErrorNumber.NO_PERMISSION
     if isinstance(err, DeviceRejected):
-        return NET_DVR_BUSY if err.retryable else NET_DVR_DVROPRATEFAILED
-    return NET_DVR_NETWORK_ERRORDATA
+        return ErrorNumber.BUSY if err.retryable else ErrorNumber.OPERATION_FAILED
+    return ErrorNumber.BAD_DATA
 
 
 def describe(err: HikvisionError) -> str:
@@ -116,7 +96,7 @@ class IsapiClient:
         """Send a request and return the body of its answer.
 
         Raises:
-            IsapiError: the device refused the request or did not answer
+            DeviceError: the device refused the request or did not answer
         """
         logger.debug("Call ISAPI through aiohikvision, request method url body: {} {} {}",
                      http_method, url, self._redacted(redact_passwords(request_body)))
@@ -139,13 +119,13 @@ class IsapiClient:
             logger.debug("The ISAPI session did not end cleanly: {}", err)
 
     def _run(self, message: str, coroutine: Coroutine[Any, Any, T], within: Optional[float]) -> T:
-        """Run a coroutine and wait for its result; a failure is an IsapiError that starts with `message`."""
+        """Run a coroutine and wait for its result; a failure is a DeviceError that starts with `message`."""
         try:
             return _wait_for(coroutine, within)
         except HikvisionError as err:
-            raise IsapiError(message, sdk_error_code(err), describe(err)) from err
+            raise DeviceError(message, error_number(err), describe(err)) from err
         except TimeoutError as err:
-            raise IsapiError(message, NET_DVR_NETWORK_RECV_TIMEOUT, "no answer in time") from err
+            raise DeviceError(message, ErrorNumber.NO_ANSWER, "no answer in time") from err
 
     def _redacted(self, text: str) -> str:
         return redact_card_numbers(text) if self._redact_cards else text

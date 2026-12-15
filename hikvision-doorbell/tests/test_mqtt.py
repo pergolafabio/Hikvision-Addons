@@ -1,6 +1,6 @@
 import asyncio
 import json
-from ctypes import c_void_p
+from datetime import UTC, datetime
 import pytest
 from pytest_mock import MockerFixture
 from config import AppConfig
@@ -10,9 +10,13 @@ from ha_mqtt_discoverable import DeviceInfo, Settings
 from paho.mqtt.client import Client
 import xml.etree.ElementTree as ET
 
-from sdk.hcnetsdk import NET_DVR_ACS_ALARM_INFO, VIDEO_INTERCOM_ALARM_ALARMTYPE_ZONE_ALARM, VIDEO_INTERCOM_ALARM_ALARMTYPE_DOOR_NOT_CLOSED, VIDEO_INTERCOM_ALARM_ALARMTYPE_DOOR_NOT_OPEN, VIDEO_INTERCOM_ALARM_ALARMTYPE_TAMPERING_ALARM, VIDEO_INTERCOM_EVENT_EVENTTYPE_UNLOCK_LOG, UnlockType, VideoInterComAlarmType
-from sdk.acsalarminfo import AcsAlarmInfoMajor, AcsAlarmInfoMajorEvent
-from sdk.utils import SDKError
+from aiohikvision.isapi.wire.feed import FeedFrame
+from aiohikvision.sdk.alarm_frames import AccessRecord, DeviceAlarm, DocumentAlarm, IntercomNotice, IntercomRecord
+from acsalarminfo import AcsAlarmInfoMajor, AcsAlarmInfoMajorEvent
+from alarm_types import UnlockType, VideoInterComAlarmType, VideoInterComEventType
+from errors import DeviceError
+
+WHEN = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 
 
 @pytest.fixture()
@@ -23,7 +27,7 @@ def mocked_doorbell(mocker: MockerFixture) -> Doorbell:
     mocked_doorbell._config.name = "Test doorbell"
     mocked_doorbell._config.call_state_poll = None
     mocked_doorbell._config.online_sensor = False
-    mocked_doorbell._device_info.serialNumber = lambda: "123"
+    mocked_doorbell.serial_identifier = "123"
     mocked_doorbell.get_num_outputs.return_value = 1
     return mocked_doorbell
 
@@ -101,7 +105,7 @@ async def test_init(mocked_doorbell, mocker: MockerFixture):
 
 def test_extract_device_info(mocker: MockerFixture):
     # Create a fake doorbell and set the parameters read by the handler
-    attributes = {'_config.name': 'test', '_device_info.serialNumber.return_value': "123"}
+    attributes = {'_config.name': 'test', 'serial_identifier': "123"}
     mocked_doorbell = mocker.patch('doorbell.Doorbell', **attributes)
     mocked_doorbell.get_device_info.return_value = ET.Element("")
     info = extract_device_info(mocked_doorbell)
@@ -109,13 +113,13 @@ def test_extract_device_info(mocker: MockerFixture):
 
 
 def test_extract_device_info_with_exception(mocker: MockerFixture):
-    # Define a subclass of SDKError that does nothing, to be raised during the test
-    class MockSDKError(SDKError):
+    # Define a subclass of DeviceError that does nothing, to be raised during the test
+    class MockDeviceError(DeviceError):
         def __init__(self):
             pass
 
     # Create a fake doorbell and set the parameters read by the handler
-    attributes = {'_config.name': 'test', '_device_info.serialNumber.return_value': "123", "get_device_info.side_effect": MockSDKError}
+    attributes = {'_config.name': 'test', 'serial_identifier': "123", "get_device_info.side_effect": MockDeviceError}
     mocked_doorbell = mocker.patch('doorbell.Doorbell', **attributes)
     info = extract_device_info(mocked_doorbell)
     assert info is not None
@@ -124,14 +128,10 @@ def test_extract_device_info_with_exception(mocker: MockerFixture):
 def test_legal_card_pass_includes_card_number_and_door(mocked_doorbell: Doorbell, mocker: MockerFixture):
     handler = MQTTHandler.__new__(MQTTHandler)
     handler.handle_device_trigger = mocker.Mock()
-    alarm_info = NET_DVR_ACS_ALARM_INFO()
-    alarm_info.dwMajor = AcsAlarmInfoMajor.MAJOR_EVENT.value
-    alarm_info.dwMinor = AcsAlarmInfoMajorEvent.MINOR_LEGAL_CARD_PASS.value
-    card_no = b'0319845527'
-    alarm_info.struAcsEventInfo.byCardNo[:len(card_no)] = card_no
-    alarm_info.struAcsEventInfo.dwDoorNo = 1
+    alarm = AccessRecord(AcsAlarmInfoMajor.MAJOR_EVENT.value, AcsAlarmInfoMajorEvent.MINOR_LEGAL_CARD_PASS.value, WHEN,
+                         door=1, card="0319845527")
 
-    asyncio.run(handler.acs_alarm(mocked_doorbell, 0, None, alarm_info, 0, c_void_p(None)))
+    asyncio.run(handler.acs_alarm(mocked_doorbell, alarm))
 
     trigger = handler.handle_device_trigger.call_args.args[1]
     assert trigger['payload'] == {
@@ -141,137 +141,132 @@ def test_legal_card_pass_includes_card_number_and_door(mocked_doorbell: Doorbell
     }
 
 
-'''
-async def test_video_intercom_event(mocker: MockerFixture, mocked_doorbell: Doorbell, handler: MQTTHandler):
-    alarmer = mocker.patch('sdk.hcnetsdk.NET_DVR_ALARMER')
-    video_intercom_event = mocker.patch('sdk.hcnetsdk.NET_DVR_VIDEO_INTERCOM_EVENT')
-    video_intercom_event.byEventType = VIDEO_INTERCOM_EVENT_EVENTTYPE_UNLOCK_LOG
-    video_intercom_event.uEventInfo.struUnlockRecord.wLockID = 0
-    video_intercom_event.uEventInfo.struUnlockRecord.controlSource = lambda: "test_source"
-    
-    asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, alarmer, video_intercom_event, 0, c_void_p(None)))
+@pytest.mark.parametrize("employee, employee_id", [("12", 12), ("", 0), ("A12", "A12")])
+def test_face_pass_has_the_employee(mocked_doorbell: Doorbell, mocker: MockerFixture, employee, employee_id):
+    handler = MQTTHandler.__new__(MQTTHandler)
+    handler.handle_device_trigger = mocker.Mock()
+
+    asyncio.run(handler.acs_alarm(mocked_doorbell, AccessRecord(5, 75, WHEN, door=1, employee=employee)))
+
+    trigger = handler.handle_device_trigger.call_args.args[1]
+    assert trigger['name'] == "major_event minor_face_verify_pass"
+    assert trigger['payload'] == {'employee_id': employee_id}
 
 
-async def test_video_intercom_event_non_existing_id(mocker: MockerFixture, mocked_doorbell: Doorbell, handler: MQTTHandler):
-    """The returned lock ID from the SDK is not valid"""
-    alarmer = mocker.patch('sdk.hcnetsdk.NET_DVR_ALARMER')
-    video_intercom_event = mocker.patch('sdk.hcnetsdk.NET_DVR_VIDEO_INTERCOM_EVENT')
-    video_intercom_event.byEventType = VIDEO_INTERCOM_EVENT_EVENTTYPE_UNLOCK_LOG
-    # Set to return a "strange" door ID
-    video_intercom_event.uEventInfo.struUnlockRecord.wLockID = 24322
-    video_intercom_event.uEventInfo.struUnlockRecord.controlSource = lambda: "test_source"
-    
-    asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, alarmer, video_intercom_event, 0, c_void_p(None)))
+def test_unknown_access_control_event_is_no_trigger(mocked_doorbell: Doorbell, mocker: MockerFixture):
+    handler = MQTTHandler.__new__(MQTTHandler)
+    handler.handle_device_trigger = mocker.Mock()
+    handler.record_activity = mocker.Mock()
+
+    asyncio.run(handler.acs_alarm(mocked_doorbell, AccessRecord(5, 0xFFFF, WHEN)))
+
+    handler.handle_device_trigger.assert_not_called()
+    assert "Unknown access control event" in handler.record_activity.call_args.args[1]
 
 
+def test_isapi_alarm_has_the_document(mocked_doorbell: Doorbell, mocker: MockerFixture):
+    handler = MQTTHandler.__new__(MQTTHandler)
+    handler.handle_device_trigger = mocker.Mock()
+    event = {"eventType": "VMD", "channelID": 1}
+
+    asyncio.run(handler.isapi_alarm(mocked_doorbell, DocumentAlarm(FeedFrame("VMD", "active", document=event))))
+
+    trigger = handler.handle_device_trigger.call_args.args[1]
+    assert trigger['name'] == "ISAPI VMD"
+    assert json.loads(trigger['payload']['data']) == event
+
+
+def test_isapi_alarm_without_a_document_is_no_trigger(mocked_doorbell: Doorbell, mocker: MockerFixture):
+    handler = MQTTHandler.__new__(MQTTHandler)
+    handler.handle_device_trigger = mocker.Mock()
+
+    asyncio.run(handler.isapi_alarm(mocked_doorbell, DocumentAlarm(FeedFrame("VMD", "active"))))
+
+    handler.handle_device_trigger.assert_not_called()
+
+
+@pytest.fixture
+def current_event_loop():
+    # The handler fixture schedules its polling task on the current event loop, which asyncio.run()
+    # in earlier tests leaves unset. The events themselves run in asyncio.run(), so that task never runs.
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    yield
+    loop.close()
+
+
+@pytest.mark.usefixtures("current_event_loop")
 class TestDeviceTrigger:
+    @pytest.fixture
+    def triggered(self, handler: MQTTHandler, mocker: MockerFixture):
+        return mocker.patch.object(handler, "handle_device_trigger")
 
-    def test_zone_alarm(self, mocked_doorbell: Doorbell, handler: MQTTHandler, mocker: MockerFixture):
-        video_intercom_alarm = mocker.patch("sdk.hcnetsdk.NET_DVR_VIDEO_INTERCOM_ALARM")
-        video_intercom_alarm.byAlarmType = VIDEO_INTERCOM_ALARM_ALARMTYPE_ZONE_ALARM
-        video_intercom_alarm.uAlarmInfo.struZoneAlarm.byZoneType = 1
-        video_intercom_alarm.uAlarmInfo.struZoneAlarm.dwZonendex = 1
-        
-        asyncio.run(handler.video_intercom_alarm(mocked_doorbell, 0, None, video_intercom_alarm, 0, None))
+    @pytest.mark.parametrize("alarm, name, subtype", [
+        (IntercomNotice(1, WHEN, zone=2, zone_type=1), "Zone 2", "alarm_2"),
+        (IntercomNotice(5, WHEN, door=1), "door_not_open_0", "Door 1"),
+        (IntercomNotice(6, WHEN, door=2), "door_not_closed_1", "Door 2"),
+        (IntercomNotice(23, WHEN, door=2), "door open by external force", "door_open_by_external_force"),
+    ])
+    def test_doors_and_zones(self, mocked_doorbell, handler: MQTTHandler, triggered, alarm, name, subtype):
+        asyncio.run(handler.video_intercom_alarm(mocked_doorbell, alarm))
 
-        # Check that the entity is saved in the dict
-        #assert handler._sensors[mocked_doorbell]["zone_alarm_0"] is not None
- 
-    def test_door_not_open(self, mocked_doorbell: Doorbell, handler: MQTTHandler, mocker: MockerFixture):
-        video_intercom_alarm = mocker.patch("sdk.hcnetsdk.NET_DVR_VIDEO_INTERCOM_ALARM")
-        video_intercom_alarm.byAlarmType = VIDEO_INTERCOM_ALARM_ALARMTYPE_DOOR_NOT_OPEN
-        video_intercom_alarm.wLockID = 0
-        
-        asyncio.run(handler.video_intercom_alarm(mocked_doorbell, 0, None, video_intercom_alarm, 0, None))
+        trigger = triggered.call_args.args[1]
+        assert (trigger['name'], trigger['subtype']) == (name, subtype)
 
-        # Check that the entity is saved in the dict
-        assert handler._sensors[mocked_doorbell]["door_not_open_0"] is not None
+    @pytest.mark.parametrize("alarm_type", list(DEVICE_TRIGGERS_DEFINITIONS))
+    def test_other_alarms(self, mocked_doorbell, handler: MQTTHandler, triggered, alarm_type):
+        asyncio.run(handler.video_intercom_alarm(mocked_doorbell, IntercomNotice(alarm_type.value, WHEN)))
 
-    def test_door_not_closed(self, mocked_doorbell: Doorbell, handler: MQTTHandler, mocker: MockerFixture):
-        video_intercom_alarm = mocker.patch("sdk.hcnetsdk.NET_DVR_VIDEO_INTERCOM_ALARM")
-        video_intercom_alarm.byAlarmType = VIDEO_INTERCOM_ALARM_ALARMTYPE_DOOR_NOT_CLOSED
-        video_intercom_alarm.wLockID = 0
-        
-        asyncio.run(handler.video_intercom_alarm(mocked_doorbell, 0, None, video_intercom_alarm, 0, None))
+        triggered.assert_called_once_with(mocked_doorbell, DEVICE_TRIGGERS_DEFINITIONS[alarm_type], "video_intercom_alarm")
 
-        # Check that the entity is saved in the dict
-        assert handler._sensors[mocked_doorbell]["door_not_closed_0"] is not None
+    def test_unknown_alarm(self, mocked_doorbell, handler: MQTTHandler, triggered):
+        asyncio.run(handler.video_intercom_alarm(mocked_doorbell, IntercomNotice(99, WHEN)))
 
-    @pytest.mark.parametrize(argnames="alarm_type", argvalues=list(VideoInterComAlarmType))
-    def test_all_alarm_types(self, mocked_doorbell: Doorbell, handler: MQTTHandler, mocker: MockerFixture, alarm_type: VideoInterComAlarmType):
-        if alarm_type in (VideoInterComAlarmType.DOOR_NOT_OPEN, 
-                          VideoInterComAlarmType.DOOR_NOT_CLOSED,
-                          VideoInterComAlarmType.ZONE_ALARM,
-                          VideoInterComAlarmType.DOORBELL_RINGING,
-                          VideoInterComAlarmType.DISMISS_INCOMING_CALL,
-                          VideoInterComAlarmType.DOOR_OPEN_BY_EXTERNAL_FORCE
-                          ):
-            pytest.skip("Tested in another function")
-        video_intercom_alarm = mocker.patch("sdk.hcnetsdk.NET_DVR_VIDEO_INTERCOM_ALARM")
-        video_intercom_alarm.byAlarmType = alarm_type.value
+        triggered.assert_not_called()
 
-        asyncio.run(handler.video_intercom_alarm(mocked_doorbell, 0, None, video_intercom_alarm, 0, None))
+    def test_ring(self, mocked_doorbell, handler: MQTTHandler, mocker: MockerFixture):
+        mocker.patch("mqtt.asyncio.sleep")
+        states = mocker.patch.object(handler, "_set_call_state", return_value=1)
 
-        entity_key_name = DEVICE_TRIGGERS_DEFINITIONS[alarm_type]['name']
+        asyncio.run(handler.video_intercom_alarm(mocked_doorbell, IntercomNotice(17, WHEN, "10010100000")))
 
-        # Check that the entity is saved in the dict
-        assert handler._sensors[mocked_doorbell][entity_key_name] is not None
-    
-    def test_motion_detection(self, mocked_doorbell: Doorbell, handler: MQTTHandler, mocker: MockerFixture):
-        alarm_info = mocker.patch("sdk.hcnetsdk.NET_DVR_ALARMINFO_V30")
+        assert states.call_args_list[0].args == (mocked_doorbell, "ringing")
+        handler._sensors[mocked_doorbell]['call'].set_attributes.assert_any_call({'device_number': "10010100000"})
 
-        asyncio.run(handler.motion_detection(mocked_doorbell, 0, None, alarm_info, 0, None))
+    def test_a_lock_without_an_entity_updates_them_all(self, mocked_doorbell, handler: MQTTHandler, triggered, mocker):
+        mocker.patch("mqtt.asyncio.sleep")
 
-        # Check that the entity is saved in the dict
-        assert handler._sensors[mocked_doorbell]["motion_detection"] is not None
+        asyncio.run(handler.video_intercom_event(mocked_doorbell, IntercomRecord(1, WHEN, door=24323, method=5, source="abcd")))
 
-    def test_unknown_alarm_type(self, mocked_doorbell: Doorbell, handler: MQTTHandler, mocker: MockerFixture):
-        video_intercom_alarm = mocker.patch("sdk.hcnetsdk.NET_DVR_VIDEO_INTERCOM_ALARM")
-        video_intercom_alarm.byAlarmType = 999
-
-        asyncio.run(handler.video_intercom_alarm(mocked_doorbell, 0, None, video_intercom_alarm, 0, None))
-    '''
+        trigger = triggered.call_args.args[1]
+        assert trigger['subtype'] == "door 0"
+        payload = trigger['payload']
+        assert (payload['control_source'], payload['number'], payload['card_user_id']) == ("979899100", "abcd", 0)
 
 
+@pytest.mark.usefixtures("current_event_loop")
 class TestUnlockUserName:
-    @pytest.fixture(autouse=True)
-    def current_event_loop(self):
-        # The handler fixture schedules its polling task on the current event loop, which asyncio.run()
-        # in earlier tests leaves unset. The events themselves run in asyncio.run(), so that task never runs.
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        yield
-        loop.close()
-
-    def _unlock_event(self, mocker: MockerFixture, unlock_type: UnlockType, decoded: str = "1"):
-        event = mocker.patch('sdk.hcnetsdk.NET_DVR_VIDEO_INTERCOM_EVENT')
-        event.byEventType = VIDEO_INTERCOM_EVENT_EVENTTYPE_UNLOCK_LOG
-        record = event.uEventInfo.struUnlockRecord
-        record.wLockID = 0
-        record.controlSource = lambda: "4900"
-        record.controlSource_decoded = lambda: decoded
-        record.byUnlockType = unlock_type.value
-        record.dwCardUserID = 0
+    def _unlock_event(self, mocker: MockerFixture, unlock_type: UnlockType, source: str = "1") -> IntercomRecord:
         mocker.patch('mqtt.asyncio.sleep')
-        return event
+        return IntercomRecord(VideoInterComEventType.UNLOCK_LOG, WHEN, door=1, method=unlock_type.value, source=source)
 
     def test_face_unlock_adds_name(self, mocked_doorbell: Doorbell, handler: MQTTHandler, mocker: MockerFixture):
         event = self._unlock_event(mocker, UnlockType.FACE)
         mocked_doorbell.get_card_employee_no.return_value = None
         mocked_doorbell.get_user_name.return_value = "Alice"
 
-        asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, None, event, 0, c_void_p(None)))
+        asyncio.run(handler.video_intercom_event(mocked_doorbell, event))
 
         mocked_doorbell.get_user_name.assert_called_once_with("1")
         attributes = handler._sensors[mocked_doorbell]['door_0'].set_attributes.call_args.args[0]
         assert attributes['name'] == "Alice"
 
     def test_face_unlock_with_card_number(self, mocked_doorbell: Doorbell, handler: MQTTHandler, mocker: MockerFixture):
-        event = self._unlock_event(mocker, UnlockType.FACE, decoded="1234567890")
+        event = self._unlock_event(mocker, UnlockType.FACE, source="1234567890")
         mocked_doorbell.get_card_employee_no.return_value = "1"
         mocked_doorbell.get_user_name.return_value = "Alice"
 
-        asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, None, event, 0, c_void_p(None)))
+        asyncio.run(handler.video_intercom_event(mocked_doorbell, event))
 
         mocked_doorbell.get_user_name.assert_called_once_with("1")
         attributes = handler._sensors[mocked_doorbell]['door_0'].set_attributes.call_args.args[0]
@@ -282,17 +277,17 @@ class TestUnlockUserName:
         mocked_doorbell.get_card_employee_no.return_value = None
         mocked_doorbell.get_user_name.return_value = None
 
-        asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, None, event, 0, c_void_p(None)))
+        asyncio.run(handler.video_intercom_event(mocked_doorbell, event))
 
         attributes = handler._sensors[mocked_doorbell]['door_0'].set_attributes.call_args.args[0]
         assert 'name' not in attributes
 
     def test_card_unlock_adds_name(self, mocked_doorbell: Doorbell, handler: MQTTHandler, mocker: MockerFixture):
-        event = self._unlock_event(mocker, UnlockType.CARD, decoded="1234567890")
+        event = self._unlock_event(mocker, UnlockType.CARD, source="1234567890")
         mocked_doorbell.get_card_employee_no.return_value = "1"
         mocked_doorbell.get_user_name.return_value = "Alice"
 
-        asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, None, event, 0, c_void_p(None)))
+        asyncio.run(handler.video_intercom_event(mocked_doorbell, event))
 
         mocked_doorbell.get_card_employee_no.assert_called_once_with("1234567890")
         mocked_doorbell.get_user_name.assert_called_once_with("1")
@@ -300,10 +295,10 @@ class TestUnlockUserName:
         assert attributes['name'] == "Alice"
 
     def test_unknown_card_skips_user_lookup(self, mocked_doorbell: Doorbell, handler: MQTTHandler, mocker: MockerFixture):
-        event = self._unlock_event(mocker, UnlockType.CARD, decoded="123")
+        event = self._unlock_event(mocker, UnlockType.CARD, source="123")
         mocked_doorbell.get_card_employee_no.return_value = None
 
-        asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, None, event, 0, c_void_p(None)))
+        asyncio.run(handler.video_intercom_event(mocked_doorbell, event))
 
         mocked_doorbell.get_user_name.assert_not_called()
         attributes = handler._sensors[mocked_doorbell]['door_0'].set_attributes.call_args.args[0]
@@ -312,7 +307,7 @@ class TestUnlockUserName:
     def test_other_unlock_skips_lookup(self, mocked_doorbell: Doorbell, handler: MQTTHandler, mocker: MockerFixture):
         event = self._unlock_event(mocker, UnlockType.HOUSEHOLDER)
 
-        asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, None, event, 0, c_void_p(None)))
+        asyncio.run(handler.video_intercom_event(mocked_doorbell, event))
 
         mocked_doorbell.get_user_name.assert_not_called()
         mocked_doorbell.get_card_employee_no.assert_not_called()
@@ -466,16 +461,14 @@ def test_event_entity_keeps_the_other_persistent_values(mocker: MockerFixture, p
 def test_video_intercom_event_picture_respects_event_snapshot_option(
         mocker: MockerFixture, mocked_doorbell: Doorbell, handler: MQTTHandler):
     publish = mocker.patch.object(handler, "_publish_event_picture")
-    alarm_info = mocker.Mock()
-    alarm_info.byEventType = 2  # AUTHENTICATION_LOG
-    alarm_info.picture = b"\xff\xd8\xff"
+    event = IntercomRecord(VideoInterComEventType.AUTHENTICATION_LOG, WHEN, picture=b"\xff\xd8\xff")
 
     mocked_doorbell._config.event_snapshot = False
-    asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, mocker.Mock(), alarm_info, 0, None))
+    asyncio.run(handler.video_intercom_event(mocked_doorbell, event))
     publish.assert_not_called()
 
     mocked_doorbell._config.event_snapshot = True
-    asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, mocker.Mock(), alarm_info, 0, None))
+    asyncio.run(handler.video_intercom_event(mocked_doorbell, event))
     publish.assert_called_once_with(mocked_doorbell, b"\xff\xd8\xff")
 
 
@@ -487,41 +480,26 @@ def test_privacy_mode_omits_card_numbers_in_events_and_resolves_name(
     mocker.patch("mqtt.asyncio.sleep", new=mocker.AsyncMock())
 
     # ACS legal card pass omits card_no
-    acs_alarm = mocker.Mock()
-    acs_alarm.dwMajor = AcsAlarmInfoMajor.MAJOR_EVENT.value
-    acs_alarm.dwMinor = AcsAlarmInfoMajorEvent.MINOR_LEGAL_CARD_PASS.value
-    acs_alarm.struAcsEventInfo.dwDoorNo = 1
-    acs_alarm.struAcsEventInfo.dwEmployeeNo = 6
-    acs_alarm.struAcsEventInfo.byCardNo = b"987654321\x00"
+    acs_alarm = AccessRecord(AcsAlarmInfoMajor.MAJOR_EVENT.value, AcsAlarmInfoMajorEvent.MINOR_LEGAL_CARD_PASS.value, WHEN,
+                             door=1, card="987654321", employee="6")
     handle_trigger = mocker.patch.object(handler, "handle_device_trigger")
-    asyncio.run(handler.acs_alarm(mocked_doorbell, 0, mocker.Mock(), acs_alarm, 0, None))
+    asyncio.run(handler.acs_alarm(mocked_doorbell, acs_alarm))
     acs_payload = handle_trigger.call_args.args[1]["payload"]
     assert "card_no" not in acs_payload and acs_payload["event"] == "legal_card_pass"
 
     # Video intercom unlock omits control_source and number, keeps resolved name
     door_switch = mocker.Mock()
     handler._sensors[mocked_doorbell]["door_0"] = door_switch
-    unlock = mocker.Mock()
-    from sdk.hcnetsdk import UnlockType, VideoInterComEventType
-    unlock.byEventType = VideoInterComEventType.UNLOCK_LOG.value
-    unlock.picture = None
-    unlock.uEventInfo.struUnlockRecord.wLockID = 0
-    unlock.uEventInfo.struUnlockRecord.controlSource.return_value = "987654321"
-    unlock.uEventInfo.struUnlockRecord.controlSource_decoded.return_value = "987654321"
-    unlock.uEventInfo.struUnlockRecord.byUnlockType = UnlockType.CARD.value
-    unlock.uEventInfo.struUnlockRecord.dwCardUserID = 6
-    asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, mocker.Mock(), unlock, 0, None))
+    unlock = IntercomRecord(VideoInterComEventType.UNLOCK_LOG, WHEN, door=1, method=UnlockType.CARD.value, source="987654321")
+    asyncio.run(handler.video_intercom_event(mocked_doorbell, unlock))
     attrs = door_switch.set_attributes.call_args.args[0]
     assert "control_source" not in attrs and "number" not in attrs
     assert attrs["name"] == "Fabio"
 
     # Illegal card swiping omits control_source
-    illegal = mocker.Mock()
-    illegal.byEventType = VideoInterComEventType.ILLEGAL_CARD_SWIPING_EVENT.value
-    illegal.picture = None
-    illegal.uEventInfo.struUnlockRecord.controlSource.return_value = "111222333"
+    illegal = IntercomRecord(VideoInterComEventType.ILLEGAL_CARD_SWIPING_EVENT, WHEN, source="111222333")
     handle_trigger.reset_mock()
-    asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, mocker.Mock(), illegal, 0, None))
+    asyncio.run(handler.video_intercom_event(mocked_doorbell, illegal))
     assert handle_trigger.call_args.args[1]["payload"] == {}
 
 
@@ -535,7 +513,7 @@ def test_outdoor_motion_binary_sensor_turns_on_and_clears(
     mocker.patch.object(handler, "handle_device_trigger")
 
     async def run():
-        await handler.motion_detection(mocked_doorbell, 0, mocker.Mock(), mocker.Mock(), 0, None)
+        await handler.motion_detection(mocked_doorbell, DeviceAlarm(3, channels=(1,)))
         motion_sensor.on.assert_called_once()
         await handler._motion_clear_tasks[mocked_doorbell]
         motion_sensor.off.assert_called_once()
@@ -594,23 +572,13 @@ def test_last_activity_records_unlock_privacy_and_truncation(
     mocker.patch.object(handler, "handle_device_trigger")
     mocker.patch("mqtt.asyncio.sleep", return_value=None)
 
-    unlock = mocker.Mock()
-    from sdk.hcnetsdk import VideoInterComEventType
-    unlock.byEventType = VideoInterComEventType.UNLOCK_LOG.value
-    unlock.picture = None
-    unlock.uEventInfo.struUnlockRecord.wLockID = 0
-    unlock.uEventInfo.struUnlockRecord.controlSource.return_value = "987654321"
-    unlock.uEventInfo.struUnlockRecord.controlSource_decoded.return_value = "987654321"
-    unlock.uEventInfo.struUnlockRecord.byUnlockType = UnlockType.CARD.value
-    unlock.uEventInfo.struUnlockRecord.dwCardUserID = 1
-    asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, mocker.Mock(), unlock, 0, None))
+    unlock = IntercomRecord(VideoInterComEventType.UNLOCK_LOG, WHEN, door=1, method=UnlockType.CARD.value, source="987654321")
+    asyncio.run(handler.video_intercom_event(mocked_doorbell, unlock))
     assert activity_sensor.set_state.call_args.args == ("Door 1 unlocked via CARD by Fabio",)
 
     # Unlock with privacy_mode=False includes decoded source
     mocked_doorbell._config.privacy_mode = False
-    unlock.uEventInfo.struUnlockRecord.controlSource.return_value = "112117981081059900"
-    unlock.uEventInfo.struUnlockRecord.controlSource_decoded.return_value = "public"
-    unlock.uEventInfo.struUnlockRecord.byUnlockType = UnlockType.PASSWORD.value
+    unlock = IntercomRecord(VideoInterComEventType.UNLOCK_LOG, WHEN, door=1, method=UnlockType.PASSWORD.value, source="public")
     mocked_doorbell.get_user_name.return_value = None
-    asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, mocker.Mock(), unlock, 0, None))
+    asyncio.run(handler.video_intercom_event(mocked_doorbell, unlock))
     assert activity_sensor.set_state.call_args.args == ("Door 1 unlocked via PASSWORD (public)",)
