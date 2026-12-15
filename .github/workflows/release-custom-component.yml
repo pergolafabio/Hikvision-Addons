@@ -1,26 +1,32 @@
-# Publishes independent GitHub Releases for the Hikvision Doorbell Custom Component (Marketplace).
-# Triggered automatically when custom_components/hikvision_doorbell/manifest.json is bumped on main,
-# or manually when a v* tag is pushed.
+# Syncs custom_components/hikvision_doorbell to the dedicated Marketplace repository
+# (pergolafabio/hikvision-doorbell) and publishes independent GitHub Releases there.
+#
+# Why a separate target repo? Home Assistant Marketplace rejects repositories that
+# contain repository.yaml (Apps/Add-ons repos). Keeping development here and syncing
+# only the custom component files keeps both the MQTT Apps repo and Marketplace working.
+#
+# Required Actions secret in Hikvision-Addons:
+#   CUSTOM_COMPONENT_SYNC_TOKEN - PAT with Contents (Read & Write) on pergolafabio/hikvision-doorbell
 
-name: Release Custom Component
+name: Sync & Release Custom Component
 
 on:
   push:
     branches:
       - main
     paths:
-      - "custom_components/hikvision_doorbell/manifest.json"
-    tags:
-      - "v*"
+      - "custom_components/hikvision_doorbell/**"
+      - ".github/workflows/release-custom-component.yml"
+  workflow_dispatch:
 
 jobs:
-  release:
-    name: Validate & Publish Custom Component Release
+  sync-and-release:
+    name: Validate, Sync & Publish Custom Component Release
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    env:
+      TARGET_REPO: pergolafabio/hikvision-doorbell
     steps:
-      - name: Checkout
+      - name: Checkout source repository
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
@@ -36,45 +42,80 @@ jobs:
           python3 -m py_compile custom_components/hikvision_doorbell/*.py custom_components/hikvision_doorbell/sdk/*.py
           flake8 custom_components/hikvision_doorbell --count --select=E9,F63,F7,F82 --show-source --statistics
 
-      - name: Extract version and create tag
-        id: version
+      - name: Sync custom component to Marketplace repo
+        env:
+          SYNC_TOKEN: ${{ secrets.CUSTOM_COMPONENT_SYNC_TOKEN }}
         run: |
-          if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            TAG="${{ github.ref_name }}"
-            VERSION="${TAG#v}"
-            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-            exit 0
+          set -euo pipefail
+          if [[ -z "${SYNC_TOKEN}" ]]; then
+            echo "::error::Missing CUSTOM_COMPONENT_SYNC_TOKEN secret. Create a PAT with Contents (Read & Write) on ${TARGET_REPO} and add it as an Actions secret in Hikvision-Addons."
+            exit 1
           fi
 
+          SYNC_DIR="/tmp/hikvision-doorbell-sync"
+          rm -rf "$SYNC_DIR"
+          mkdir -p "$SYNC_DIR"
+
+          if git clone --branch main --single-branch "https://x-access-token:${SYNC_TOKEN}@github.com/${TARGET_REPO}.git" "$SYNC_DIR" 2>/dev/null; then
+            echo "Cloned existing main branch of ${TARGET_REPO}"
+          else
+            echo "Initializing new main branch for ${TARGET_REPO}"
+            git init -b main "$SYNC_DIR"
+            git -C "$SYNC_DIR" remote add origin "https://x-access-token:${SYNC_TOKEN}@github.com/${TARGET_REPO}.git"
+          fi
+
+          # Remove old tracked files (keep .git)
+          find "$SYNC_DIR" -mindepth 1 -maxdepth 1 ! -name ".git" -exec rm -rf {} +
+
+          # Copy ONLY Marketplace-compatible files (never repository.yaml or add-on dirs)
+          mkdir -p "$SYNC_DIR/custom_components"
+          cp -a custom_components/hikvision_doorbell "$SYNC_DIR/custom_components/"
+          find "$SYNC_DIR/custom_components" -type d -name "__pycache__" -exec rm -rf {} +
+          find "$SYNC_DIR/custom_components" -type f -name "*.pyc" -delete
+
+          cp custom_components/hikvision_doorbell/README.md "$SYNC_DIR/README.md"
+          cp custom_components/hikvision_doorbell/CHANGELOG.md "$SYNC_DIR/CHANGELOG.md"
+          cp LICENSE "$SYNC_DIR/LICENSE"
+          cat <<'JSON' > "$SYNC_DIR/hacs.json"
+          {
+            "name": "Hikvision Doorbell",
+            "render_readme": true
+          }
+          JSON
+
+          git -C "$SYNC_DIR" config user.name "github-actions[bot]"
+          git -C "$SYNC_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$SYNC_DIR" add -A
+          if ! git -C "$SYNC_DIR" diff --cached --quiet; then
+            git -C "$SYNC_DIR" commit -m "Sync Hikvision Doorbell custom component (${GITHUB_SHA::7})"
+            git -C "$SYNC_DIR" push -u origin main
+            echo "Pushed updated files to ${TARGET_REPO}"
+          else
+            echo "No file changes to sync to ${TARGET_REPO}"
+          fi
+
+      - name: Tag & Publish GitHub Release on Marketplace repo
+        env:
+          GH_TOKEN: ${{ secrets.CUSTOM_COMPONENT_SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          SYNC_DIR="/tmp/hikvision-doorbell-sync"
           VERSION=$(python3 -c 'import json; print(json.load(open("custom_components/hikvision_doorbell/manifest.json"))["version"])')
           if [[ -z "$VERSION" ]]; then
             echo "Unable to parse version from manifest.json"
             exit 1
           fi
-
           TAG="v$VERSION"
-          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-            echo "Tag $TAG already exists, skipping release."
+
+          if gh release view "$TAG" --repo "$TARGET_REPO" >/dev/null 2>&1; then
+            echo "Release $TAG already exists on ${TARGET_REPO}, skipping."
             exit 0
           fi
 
-          git tag "$TAG"
-          git push origin "$TAG"
-          echo "Created and pushed tag $TAG"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-
-      - name: Publish GitHub Release
-        if: steps.version.outputs.version != ''
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.version.outputs.version }}
-          TAG: ${{ steps.version.outputs.tag }}
-        run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists, skipping."
-            exit 0
+          if ! git -C "$SYNC_DIR" ls-remote --tags origin "refs/tags/$TAG" | grep -q "$TAG"; then
+            git -C "$SYNC_DIR" tag "$TAG"
+            git -C "$SYNC_DIR" push origin "$TAG"
+            echo "Created and pushed tag $TAG on ${TARGET_REPO}"
           fi
 
           python3 - "$VERSION" <<'EOF' > release_notes.md
@@ -89,9 +130,9 @@ jobs:
                   text,
                   flags=re.M | re.S,
               )
-              print(match.group(1).strip() if match else f"Custom Component release v{version}")
+              print(match.group(1).strip() if match else f"Hikvision Doorbell v{version}")
           else:
-              print(f"Custom Component release v{version}")
+              print(f"Hikvision Doorbell v{version}")
           EOF
 
           zip -r hikvision_doorbell.zip custom_components/hikvision_doorbell \
@@ -103,5 +144,6 @@ jobs:
           fi
 
           gh release create "$TAG" hikvision_doorbell.zip "${FLAGS[@]}" \
-            --title "Hikvision Doorbell Custom Component $TAG" \
+            --repo "$TARGET_REPO" \
+            --title "Hikvision Doorbell $TAG" \
             --notes-file release_notes.md
