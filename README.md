@@ -15,12 +15,12 @@ MQTT-based Home Assistant App (Add-on) that connects your Hikvision IP doorbells
 [![Add repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fpergolafabio%2FHikvision-Addons)
 [![Open Hikvision Doorbell App](https://my.home-assistant.io/badges/supervisor_addon.svg)](https://my.home-assistant.io/redirect/supervisor_addon/?addon=aff2db71_hikvision_doorbell&repository_url=https%3A%2F%2Fgithub.com%2Fpergolafabio%2FHikvision-Addons)
 
-## [Hikvision Doorbell Custom Component (Native / Two-Way Audio)](custom_components/hikvision_doorbell/README.md)
+## [Hikvision Doorbell Custom Component (Native / Two-Way Audio)](https://github.com/pergolafabio/hikvision-doorbell)
 
 Native Home Assistant integration (`custom_components/hikvision_doorbell`) with **no MQTT broker required**, UI config flow setup, isolated SDK worker process, and a **native Home Assistant Camera entity with Two-Way Audio** (RTSP + ISAPI via Home Assistant's built-in `go2rtc`, HA 2026.11+) (`amd64` / `aarch64`).
 
 **Quick install:**
-1. In **Marketplace → ⋮ → Custom repositories**, add `https://github.com/pergolafabio/Hikvision-Addons` (**Integration**), download **Hikvision Doorbell**, and restart HA. *(Manual: extract `hikvision_doorbell.zip` from the latest Release into `/config/`.)*
+1. In **Marketplace → ⋮ → Custom repositories**, add `https://github.com/pergolafabio/hikvision-doorbell` (**Integration**), download **Hikvision Doorbell**, and restart HA. *(Manual: extract `hikvision_doorbell.zip` from the [latest Release](https://github.com/pergolafabio/hikvision-doorbell/releases) into `/config/`.)*
 2. Go to **Settings → Devices & Services → Add Integration** → **Hikvision Doorbell**.
 
 > **Note (Two-Way Audio):** Native two-way audio in Home Assistant (2026.11+) is currently a Labs feature and must be enabled under **Settings → System → Labs → Two-way audio** (requires accessing Home Assistant over HTTPS for browser microphone access).
