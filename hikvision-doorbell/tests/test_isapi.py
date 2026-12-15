@@ -22,11 +22,10 @@ class FakeLink:
     made: list["FakeLink"] = []
     answer: object = "<ok/>"
 
-    def __init__(self, session, endpoint, username, password, *, trusted):
+    def __init__(self, session, endpoint, username, password):
         self.session = session
         self.endpoint = endpoint
         self.account = (username, password)
-        self.trusted = trusted
         self.calls: list[tuple] = []
         self.closed = False
         FakeLink.made.append(self)
@@ -194,7 +193,7 @@ class TestDoorbell:
 
         doorbell.logout()
         assert link.made[0].closed
-        doorbell._sdk.NET_DVR_Logout_V30.assert_called_with(0)
+        doorbell._sdk.NET_DVR_Logout_V30.assert_not_called()
 
     def test_through_the_sdk_by_default(self, make_doorbell, link):
         doorbell = make_doorbell()

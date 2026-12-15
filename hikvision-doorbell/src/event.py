@@ -1,9 +1,11 @@
 """Manage events coming from the Hikvision devices"""
 import asyncio
-from ctypes import CDLL, CFUNCTYPE, POINTER, c_void_p, cast, string_at
+from ctypes import CDLL, CFUNCTYPE, POINTER, c_void_p, cast, sizeof, string_at
 from typing import Optional
 from typing_extensions import override
 from loguru import logger
+from aiohikvision.sdk.alarm_frames import PortAlarm
+import alarms
 from doorbell import Doorbell, Registry
 
 from sdk.hcnetsdk import ALARMINFO_V30_ALARMTYPE_MOTION_DETECTION, BOOL, COMM_ALARM_V30, COMM_ALARM_VIDEO_INTERCOM, COMM_UPLOAD_VIDEO_INTERCOM_EVENT, DWORD, LONG, NET_DVR_ALARMER, NET_DVR_ALARMINFO_V30, NET_DVR_VIDEO_INTERCOM_ALARM, NET_DVR_VIDEO_INTERCOM_EVENT, NET_DVR_ALARM_ISAPI_INFO, NET_DVR_ACS_ALARM_INFO, COMM_ISAPI_ALARM, COMM_ALARM_ACS, MessageCallbackAlarmInfoUnion, VIDEO_INTERCOM_EVENT_EVENTTYPE_AUTHENTICATION_LOG, VIDEO_INTERCOM_EVENT_EVENTTYPE_UNLOCK_LOG
@@ -172,22 +174,21 @@ class ConsoleHandler(EventHandler):
 
 
 class EventManager:
-    """Register callbacks to be invoked when there is some SDK events coming from the devices.
-    The devices need to be put in `alarm mode` for the callbacks to be invoked.
+    """Invoke the handlers when there are events coming from the devices, through the SDK or aiohikvision.
 
     Use `register_handler` with a subclass of `EventHandler`.
 
-    Call `start`, then put each device in `alarm mode`.
+    Call `start`, then `arm` each device: it sends no event before.
     """
     _handlers: set[EventHandler] = set()
     _background_tasks = set()
     _offline_debounce_seconds = 2.0
 
-    def __init__(self, sdk: CDLL, doorbells: Registry, enable_exception_callback: bool = False):
+    def __init__(self, sdk: Optional[CDLL], doorbells: Registry, enable_exception_callback: bool = False):
         self._sdk = sdk
         self._doorbells = doorbells
         self._enable_exception_callback = enable_exception_callback
-        self._pending_offline_tasks: dict[int, asyncio.Task] = {}
+        self._pending_offline_tasks: dict[Doorbell, asyncio.Task] = {}
         self._online_sensor_states: dict[Doorbell, str] = {}
         # Save a reference to the main asyncio loop to schedule from another thread
         self._async_loop = asyncio.get_running_loop()
@@ -211,6 +212,10 @@ class EventManager:
     async def _invoke_handlers(self, command, device: NET_DVR_ALARMER, alarm_info, buffer_length, user_pointer):
         # Match the device information from the callback with a Doorbell instance in the registry
         doorbell = self._doorbells.getBySerialNumber(device.serialNumber())
+        await self._dispatch(doorbell, command, device, alarm_info, buffer_length, user_pointer)
+
+    async def _dispatch(self, doorbell: Optional[Doorbell], command, device: NET_DVR_ALARMER, alarm_info, buffer_length, user_pointer):
+        """Start the function of each handler for this type of alarm"""
         logger.debug("Invoking {} handlers", len(self._handlers))
         for handler in self._handlers:
 
@@ -281,6 +286,28 @@ class EventManager:
             self._async_loop)
         future.result()
 
+    def arm(self, doorbell: Doorbell):
+        """Receive the events of a doorbell, the way it is configured for. It must be authenticated already"""
+        if doorbell.uses_sdk:
+            doorbell.setup_alarm()
+            return
+
+        # Both are called in the thread of aiohikvision: they only schedule the work on the main loop and never
+        # wait for it, since the main loop may be waiting for an ISAPI request that needs that thread
+        def on_alarm(alarm: PortAlarm):
+            structure = alarms.to_sdk(alarm)
+            if structure is None:
+                return
+            command, alarm_info = structure
+            asyncio.run_coroutine_threadsafe(
+                self._dispatch(doorbell, command, NET_DVR_ALARMER(), alarm_info, sizeof(alarm_info), None),
+                self._async_loop)
+
+        def on_connection(online: bool):
+            asyncio.run_coroutine_threadsafe(self._connection_changed(doorbell, online), self._async_loop)
+
+        doorbell.listen(on_alarm, on_connection)
+
     async def _process_exception(self, exception_type: int, user_id: int):
         """Toggles the HA sensor state based on native SDK connection exceptions."""
         target_index = None
@@ -305,21 +332,25 @@ class EventManager:
 
         logger.debug(log_msg)
 
-        if exception_type == 0x8006:
-            if user_id not in self._pending_offline_tasks:
-                self._pending_offline_tasks[user_id] = asyncio.create_task(
-                    self._set_offline_after_debounce(user_id, target_doorbell)
+        await self._connection_changed(target_doorbell, online=exception_type == 0x8016)
+
+    async def _connection_changed(self, target_doorbell: Doorbell, online: bool):
+        """Show whether the device is there, once it has been away for a moment"""
+        if not online:
+            if target_doorbell not in self._pending_offline_tasks:
+                self._pending_offline_tasks[target_doorbell] = asyncio.create_task(
+                    self._set_offline_after_debounce(target_doorbell)
                 )
             return
 
-        pending_task = self._pending_offline_tasks.pop(user_id, None)
+        pending_task = self._pending_offline_tasks.pop(target_doorbell, None)
         if pending_task:
             pending_task.cancel()
         await self._set_online_sensor_state(target_doorbell, "online")
 
-    async def _set_offline_after_debounce(self, user_id: int, target_doorbell: Doorbell):
+    async def _set_offline_after_debounce(self, target_doorbell: Doorbell):
         await asyncio.sleep(self._offline_debounce_seconds)
-        self._pending_offline_tasks.pop(user_id, None)
+        self._pending_offline_tasks.pop(target_doorbell, None)
         await self._set_online_sensor_state(target_doorbell, "offline")
 
     async def _set_online_sensor_state(self, target_doorbell: Doorbell, new_state: str):
@@ -380,7 +411,15 @@ class EventManager:
         return callback
 
     def start(self):
-        """Register the callbacks with the SDK"""
+        """Register the callbacks with the SDK, when some doorbell uses it"""
+        if self._sdk is not None:
+            self._register_callbacks()
+
+        # Warn if there are no handlers defined (apart from ConsoleHandler, that is only useful for troubleshooting)
+        if not any([not isinstance(handler, ConsoleHandler) for handler in self._handlers]):
+            logger.warning("No handler defined!")
+
+    def _register_callbacks(self):
         logger.debug("Registering callback function using SDK")
         self.callback_func = self._get_callback_func()
         result = self._sdk.NET_DVR_SetDVRMessageCallBack_V50(
@@ -396,7 +435,3 @@ class EventManager:
             exc_result = self._sdk.NET_DVR_SetExceptionCallBack_V30(0, None, self.exception_callback_func, None)
             if not exc_result:
                 raise SDKError(self._sdk, "Error while setting up event manager exception callback")
-        
-        # Warn if there are no handlers defined (apart from ConsoleHandler, that is only useful for troubleshooting)
-        if not any([not isinstance(handler, ConsoleHandler) for handler in self._handlers]):
-            logger.warning("No handler defined!")
