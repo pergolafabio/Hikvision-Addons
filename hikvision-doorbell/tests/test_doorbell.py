@@ -18,7 +18,9 @@ from sdk.utils import SDKError, loadSDK, setupSDK, shutdownSDK, SDKConfig, SDKLo
 def mock_doorbell(mocker: MockerFixture) -> Doorbell:
     # mock SDK
     sdk = mocker.patch('ctypes.CDLL')
-    config = AppConfig.Doorbell(name="test", ip="localhost", username="admin", password="password")
+    # These tests are about the calls to the SDK; test_isapi.py has those through aiohikvision
+    config = AppConfig.Doorbell(name="test", ip="localhost", username="admin", password="password",
+                                aiohikvision=False)
 
     return Doorbell(0, config, sdk)
 

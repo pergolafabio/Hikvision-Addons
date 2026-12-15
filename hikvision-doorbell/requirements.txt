@@ -1,4 +1,4 @@
-aiohikvision[isapi]==0.2.9
+aiohikvision[sdk]==0.3.0b1
 attrs==22.2.0
 audioop-lts==0.2.2
 autopep8==2.0.1
