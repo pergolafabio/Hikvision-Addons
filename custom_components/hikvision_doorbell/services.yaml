@@ -21,8 +21,6 @@ send_notice:
 call_isapi:
   name: Call ISAPI
   description: Execute a raw ISAPI request through the Hikvision SDK.
-  response:
-    optional: true
   fields:
     doorbell:
       name: Doorbell
