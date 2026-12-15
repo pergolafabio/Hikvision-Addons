@@ -1,11 +1,14 @@
 # Hikvision Doorbell (Home Assistant Custom Component)
 
-Native Home Assistant custom integration for Hikvision Video Intercom doorbells and indoor stations using the Hikvision HCNetSDK — **no MQTT broker or add-on required**.
+Native Home Assistant custom integration for **Hikvision Video Intercom** outdoor doorbells and indoor panels using Hikvision's official Device Network SDK (`HCNetSDK`) — connects locally over SDK port `8000` with **no cloud, MQTT broker, or separate App required**.
 
-## Features (100% parity with the Add-on)
+> **Looking for MQTT or standalone Docker?** A companion [Hikvision Doorbell MQTT App & standalone Docker container](https://github.com/pergolafabio/Hikvision-Addons) is also available in the main repository (for MQTT-based setups, OpenHAB, or standalone Docker).
+
+## Features
 
 - **Native UI Config Flow & Options Flow** (`Settings → Devices & Services → Add Integration → Hikvision Doorbell`)
-- **Camera with Two-Way Audio** (outdoor stations): native HA `camera` entity using Home Assistant's built-in `go2rtc` with a built-in RTSP-backchannel → Hikvision ISAPI TwoWayAudio bridge (no external `go2rtc` add-on required; automatically uses direct `isapi://` if configured with an external `go2rtc`) and `CameraEntityCapabilities(two_way_audio=True)` (enable **Settings → System → Labs → Two-way audio** on HA 2026.11+ over HTTPS)
+- **Camera with Two-Way Audio** (outdoor stations): native HA `camera` entity using Home Assistant's built-in `go2rtc` with a built-in RTSP-backchannel → Hikvision ISAPI TwoWayAudio bridge (no external `go2rtc` App required; automatically uses direct `isapi://` if configured with an external `go2rtc`) and `CameraEntityCapabilities(two_way_audio=True)` (enable **Settings → System → Labs → Two-way audio** on HA 2026.11+ over HTTPS)
+- **Rich Activity (Logbook) timeline**: detailed door unlocks (method, user, code/badge respecting `privacy_mode`), intercom/ACS/ISAPI alarms (with decoded zone types), rings, motion, button & ISAPI action results, connection status, warnings, and errors directly on the **Device → Activity** card
 - **Sensors**: Call state (push + optional polling), Online state (SDK exception callback), Indoor Scene & Alarm sensors
 - **Binary Sensor**: Outdoor Motion sensor (auto-resets after 15s)
 - **Event Entities** (native HA `event.*` + `hikvision_doorbell_event` bus events): Ring, Video intercom alarm, Video intercom event, Access control alarm, ISAPI alarm, Motion detection
