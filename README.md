@@ -20,8 +20,10 @@ MQTT-based Home Assistant App (Add-on) that connects your Hikvision IP doorbells
 Native Home Assistant integration (`custom_components/hikvision_doorbell`) with **no MQTT broker required**, UI config flow setup, isolated SDK worker process, and a **native Home Assistant Camera entity with Two-Way Audio** (RTSP + ISAPI via Home Assistant's built-in `go2rtc`, HA 2026.11+) (`amd64` / `aarch64`).
 
 **Quick install:**
-1. In **Marketplace → ⋮ → Custom repositories**, add `https://github.com/pergolafabio/hikvision-doorbell` (**Integration**), download **Hikvision Doorbell**, and restart HA. *(Manual: extract `hikvision_doorbell.zip` from the [latest Release](https://github.com/pergolafabio/hikvision-doorbell/releases) into `/config/`.)*
+1. Click the button below (or in **Marketplace → ⋮ → Custom repositories**, add `https://github.com/pergolafabio/hikvision-doorbell` as **Integration**), download **Hikvision Doorbell**, and restart HA. *(Manual: extract `hikvision_doorbell.zip` from the [latest Release](https://github.com/pergolafabio/hikvision-doorbell/releases) into `/config/`.)*
 2. Go to **Settings → Devices & Services → Add Integration** → **Hikvision Doorbell**.
+
+[![Open your Home Assistant instance and open a repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=pergolafabio&repository=hikvision-doorbell&category=integration)
 
 > **Note (Two-Way Audio):** Native two-way audio in Home Assistant (2026.11+) is currently a Labs feature and must be enabled under **Settings → System → Labs → Two-way audio** (requires accessing Home Assistant over HTTPS for browser microphone access).
 
