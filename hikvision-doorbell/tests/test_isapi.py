@@ -186,8 +186,8 @@ class TestDoorbell:
 
         return make
 
-    def test_through_aiohikvision_by_default(self, make_doorbell, link):
-        doorbell = make_doorbell()
+    def test_through_aiohikvision_when_asked(self, make_doorbell, link):
+        doorbell = make_doorbell(aiohikvision=True)
 
         assert doorbell._call_isapi("GET", "/ISAPI/X") == "<ok/>"
         doorbell._sdk.NET_DVR_STDXMLConfig.assert_not_called()
@@ -196,8 +196,8 @@ class TestDoorbell:
         assert link.made[0].closed
         doorbell._sdk.NET_DVR_Logout_V30.assert_called_with(0)
 
-    def test_through_the_sdk_when_asked(self, make_doorbell, link):
-        doorbell = make_doorbell(aiohikvision=False)
+    def test_through_the_sdk_by_default(self, make_doorbell, link):
+        doorbell = make_doorbell()
 
         assert doorbell._call_isapi("GET", "/ISAPI/X") == ""
         doorbell._sdk.NET_DVR_STDXMLConfig.assert_called_once()
@@ -205,9 +205,9 @@ class TestDoorbell:
 
     def test_reboot_without_an_answer_is_no_error(self, make_doorbell, link):
         link.answer = caused_by(TimeoutError())
-        make_doorbell().reboot_device()
+        make_doorbell(aiohikvision=True).reboot_device()
 
     def test_reboot_refused_is_an_error(self, make_doorbell, link):
         link.answer = Unsupported("notSupport")
         with pytest.raises(SDKError):
-            make_doorbell().reboot_device()
+            make_doorbell(aiohikvision=True).reboot_device()

@@ -29,6 +29,7 @@ options:
       privacy_mode: false
       scenes: false
       online_sensor: false
+      aiohikvision: false
   system:
     log_level: INFO
     sdk_log_level: NONE
@@ -48,6 +49,7 @@ schema:
       privacy_mode: "bool?"
       scenes: "bool?"
       online_sensor: "bool?"
+      aiohikvision: "bool?"
       call_state_poll: "int?"
       scene_state_poll: "int?"
       alarm_state_poll: "int?"
