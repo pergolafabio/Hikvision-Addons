@@ -1,0 +1,368 @@
+"""Hikvision Doorbell native Home Assistant integration (no MQTT required)."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+import voluptuous as vol
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
+from homeassistant.exceptions import (
+    ConfigEntryNotReady,
+    HomeAssistantError,
+    ServiceValidationError,
+)
+from homeassistant.helpers import device_registry as dr
+
+from .const import (
+    CONF_ALARM_STATE_POLL,
+    CONF_CALL_STATE_POLL,
+    CONF_EVENT_SNAPSHOT,
+    CONF_HOST,
+    CONF_NAME,
+    CONF_ONLINE_SENSOR,
+    CONF_OUTPUT_RELAYS,
+    CONF_PASSWORD,
+    CONF_PORT,
+    CONF_PRIVACY_MODE,
+    CONF_SCENE_STATE_POLL,
+    CONF_SCENES,
+    CONF_SDK_LOG_LEVEL,
+    CONF_SNAPSHOT,
+    CONF_USERNAME,
+    DEFAULT_ALARM_STATE_POLL,
+    DEFAULT_EVENT_SNAPSHOT,
+    DEFAULT_ONLINE_SENSOR,
+    DEFAULT_PORT,
+    DEFAULT_PRIVACY_MODE,
+    DEFAULT_SCENE_STATE_POLL,
+    DEFAULT_SCENES,
+    DEFAULT_SDK_LOG_LEVEL,
+    DEFAULT_SNAPSHOT,
+    DOMAIN,
+    PLATFORMS,
+    SERVICE_BROADCAST_AUDIO,
+    SERVICE_CALL_ISAPI,
+    SERVICE_CALL_SIGNAL,
+    SERVICE_SEND_NOTICE,
+    SERVICE_STOP_BROADCAST,
+    SERVICE_TAKE_SNAPSHOT,
+    SERVICE_UNLOCK_DOOR,
+)
+from .doorbell import DoorbellConfig
+from .hub import DoorbellHub, SDKRuntime, WorkerSDKError
+from .sdk.utils import SDKLogLevel
+
+_LOGGER = logging.getLogger(__name__)
+
+HikvisionConfigEntry = ConfigEntry[DoorbellHub]
+
+_ALL_SERVICES = (
+    SERVICE_SEND_NOTICE,
+    SERVICE_CALL_ISAPI,
+    SERVICE_CALL_SIGNAL,
+    SERVICE_BROADCAST_AUDIO,
+    SERVICE_STOP_BROADCAST,
+    SERVICE_TAKE_SNAPSHOT,
+    SERVICE_UNLOCK_DOOR,
+)
+
+_CALL_SIGNAL_MAP = {
+    "request": ("request", 0),
+    "cancel": ("cancel", 1),
+    "answer": ("answer", 2),
+    "reject": ("reject", 3),
+    "hangUp": ("hangUp", 5),
+}
+
+
+def _config_from_entry(entry: HikvisionConfigEntry) -> tuple[DoorbellConfig, SDKLogLevel]:
+    data = entry.data
+    opts = entry.options
+    cfg = DoorbellConfig(
+        name=data[CONF_NAME],
+        ip=data[CONF_HOST],
+        port=data.get(CONF_PORT, DEFAULT_PORT),
+        username=data[CONF_USERNAME],
+        password=data[CONF_PASSWORD],
+        output_relays=opts.get(CONF_OUTPUT_RELAYS),
+        snapshot=opts.get(CONF_SNAPSHOT, DEFAULT_SNAPSHOT),
+        event_snapshot=opts.get(CONF_EVENT_SNAPSHOT, DEFAULT_EVENT_SNAPSHOT),
+        privacy_mode=opts.get(CONF_PRIVACY_MODE, DEFAULT_PRIVACY_MODE),
+        scenes=opts.get(CONF_SCENES, DEFAULT_SCENES),
+        online_sensor=opts.get(CONF_ONLINE_SENSOR, DEFAULT_ONLINE_SENSOR),
+        call_state_poll=opts.get(CONF_CALL_STATE_POLL),
+        scene_state_poll=opts.get(CONF_SCENE_STATE_POLL, DEFAULT_SCENE_STATE_POLL),
+        alarm_state_poll=opts.get(CONF_ALARM_STATE_POLL, DEFAULT_ALARM_STATE_POLL),
+    )
+    sdk_level_name = opts.get(CONF_SDK_LOG_LEVEL, DEFAULT_SDK_LOG_LEVEL)
+    try:
+        sdk_level = SDKLogLevel[sdk_level_name]
+    except KeyError:
+        sdk_level = SDKLogLevel.NONE
+    return cfg, sdk_level
+
+
+def _resolve_hub(runtime: SDKRuntime, doorbell_name: str | None) -> DoorbellHub:
+    if doorbell_name:
+        hub = runtime.get_hub_by_name(doorbell_name)
+        if hub is None:
+            raise ServiceValidationError(f"Unknown Hikvision doorbell '{doorbell_name}'")
+        return hub
+    if len(runtime.hubs) == 1:
+        return next(iter(runtime.hubs.values()))
+    raise ServiceValidationError(
+        "Multiple Hikvision doorbells are configured; please specify the 'doorbell' parameter."
+    )
+
+
+def _register_services(hass: HomeAssistant, runtime: SDKRuntime) -> None:
+    if hass.services.has_service(DOMAIN, SERVICE_SEND_NOTICE):
+        return
+
+    async def handle_send_notice(call: ServiceCall) -> None:
+        hub = _resolve_hub(runtime, call.data.get("doorbell"))
+        try:
+            await hub.async_send_notice(call.data.get("text"), call.data.get("image_path"))
+        except HomeAssistantError as err:
+            hub.log_activity("error", str(err))
+            raise
+        except Exception as err:
+            msg = f"Failed to send notice: {err}"
+            hub.log_activity("error", msg)
+            raise HomeAssistantError(msg) from err
+
+    async def handle_call_isapi(call: ServiceCall) -> ServiceResponse:
+        hub = _resolve_hub(runtime, call.data.get("doorbell"))
+        method = call.data["method"]
+        url = call.data["url"]
+        body = call.data.get("body", "")
+        cmd = f"{method} {url} {body}".strip()
+        try:
+            response = await hub.async_call_isapi_command(cmd)
+        except HomeAssistantError as err:
+            hub.log_activity("error", str(err))
+            raise
+        except Exception as err:
+            msg = f"ISAPI request failed: {err}"
+            hub.log_activity("error", msg)
+            raise HomeAssistantError(msg) from err
+        return {"response": response}
+
+    async def handle_call_signal(call: ServiceCall) -> None:
+        hub = _resolve_hub(runtime, call.data.get("doorbell"))
+        cmd = call.data["command"]
+        if cmd not in _CALL_SIGNAL_MAP:
+            raise ServiceValidationError(f"Unsupported call signal command: {cmd}")
+        isapi_cmd, sdk_code = _CALL_SIGNAL_MAP[cmd]
+        try:
+            await hub.async_call_signal(isapi_cmd, sdk_code)
+        except HomeAssistantError as err:
+            hub.log_activity("error", str(err))
+            raise
+        except Exception as err:
+            msg = f"Failed to send call signal '{cmd}': {err}"
+            hub.log_activity("error", msg)
+            raise HomeAssistantError(msg) from err
+
+    async def handle_broadcast_audio(call: ServiceCall) -> None:
+        hub = _resolve_hub(runtime, call.data.get("doorbell"))
+        try:
+            await hub.async_broadcast_on(call.data.get("audio_path"))
+        except HomeAssistantError as err:
+            hub.log_activity("error", str(err))
+            raise
+        except Exception as err:
+            msg = f"Failed to broadcast audio: {err}"
+            hub.log_activity("error", msg)
+            raise HomeAssistantError(msg) from err
+
+    async def handle_stop_broadcast(call: ServiceCall) -> None:
+        hub = _resolve_hub(runtime, call.data.get("doorbell"))
+        try:
+            await hub.async_broadcast_off()
+        except HomeAssistantError as err:
+            hub.log_activity("error", str(err))
+            raise
+        except Exception as err:
+            msg = f"Failed to stop broadcast: {err}"
+            hub.log_activity("error", msg)
+            raise HomeAssistantError(msg) from err
+
+    async def handle_take_snapshot(call: ServiceCall) -> None:
+        hub = _resolve_hub(runtime, call.data.get("doorbell"))
+        try:
+            data = await hub.async_take_snapshot()
+        except HomeAssistantError as err:
+            hub.log_activity("error", str(err))
+            raise
+        except Exception as err:
+            msg = f"Failed to capture snapshot from {hub.config.name}: {err}"
+            hub.log_activity("error", msg)
+            raise HomeAssistantError(msg) from err
+        if not data:
+            msg = f"Failed to capture snapshot from {hub.config.name}"
+            hub.log_activity("error", msg)
+            raise HomeAssistantError(msg)
+
+    async def handle_unlock_door(call: ServiceCall) -> None:
+        hub = _resolve_hub(runtime, call.data.get("doorbell"))
+        door_id = int(call.data.get("door_id", 1)) - 1
+        try:
+            await hub.async_unlock_door(door_id)
+        except HomeAssistantError as err:
+            hub.log_activity("error", str(err))
+            raise
+        except Exception as err:
+            msg = f"Failed to unlock door {door_id + 1}: {err}"
+            hub.log_activity("error", msg)
+            raise HomeAssistantError(msg) from err
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_SEND_NOTICE,
+        handle_send_notice,
+        schema=vol.Schema(
+            {
+                vol.Optional("doorbell"): str,
+                vol.Optional("text"): str,
+                vol.Optional("image_path"): str,
+            }
+        ),
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_CALL_ISAPI,
+        handle_call_isapi,
+        schema=vol.Schema(
+            {
+                vol.Optional("doorbell"): str,
+                vol.Required("method"): str,
+                vol.Required("url"): str,
+                vol.Optional("body", default=""): str,
+            }
+        ),
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_CALL_SIGNAL,
+        handle_call_signal,
+        schema=vol.Schema(
+            {
+                vol.Optional("doorbell"): str,
+                vol.Required("command"): vol.In(list(_CALL_SIGNAL_MAP)),
+            }
+        ),
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_BROADCAST_AUDIO,
+        handle_broadcast_audio,
+        schema=vol.Schema(
+            {
+                vol.Optional("doorbell"): str,
+                vol.Optional("audio_path"): str,
+            }
+        ),
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_STOP_BROADCAST,
+        handle_stop_broadcast,
+        schema=vol.Schema({vol.Optional("doorbell"): str}),
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_TAKE_SNAPSHOT,
+        handle_take_snapshot,
+        schema=vol.Schema({vol.Optional("doorbell"): str}),
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_UNLOCK_DOOR,
+        handle_unlock_door,
+        schema=vol.Schema(
+            {
+                vol.Optional("doorbell"): str,
+                vol.Optional("door_id", default=1): vol.All(
+                    vol.Coerce(int), vol.Range(min=1, max=8)
+                ),
+            }
+        ),
+    )
+
+
+def _unregister_services(hass: HomeAssistant) -> None:
+    for service in _ALL_SERVICES:
+        if hass.services.has_service(DOMAIN, service):
+            hass.services.async_remove(DOMAIN, service)
+
+
+async def _async_update_listener(hass: HomeAssistant, entry: HikvisionConfigEntry) -> None:
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: HikvisionConfigEntry) -> bool:
+    """Set up Hikvision Doorbell from a config entry."""
+    domain_data: dict[str, Any] = hass.data.setdefault(DOMAIN, {})
+    runtime: SDKRuntime = domain_data.setdefault("runtime", SDKRuntime(hass))
+
+    cfg, sdk_level = _config_from_entry(entry)
+    try:
+        await runtime.async_ensure_initialized(
+            sdk_log_level=sdk_level,
+            enable_exception_cb=bool(cfg.online_sensor),
+        )
+    except Exception as err:
+        raise ConfigEntryNotReady(f"Unable to initialize Hikvision SDK worker: {err}") from err
+
+    hub = DoorbellHub(hass, entry.entry_id, cfg, runtime)
+    try:
+        await hub.async_setup()
+    except (WorkerSDKError, Exception) as err:
+        raise ConfigEntryNotReady(
+            f"Unable to connect to Hikvision doorbell {cfg.name} ({cfg.ip}): {err}"
+        ) from err
+
+    runtime.register_hub(entry.entry_id, hub)
+    entry.runtime_data = hub
+
+    device_registry = dr.async_get(hass)
+    parent_device = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, hub.serial_number)},
+        name=hub.config.name,
+        manufacturer="Hikvision",
+        model=hub.model,
+        sw_version=hub.sw_version,
+        hw_version=hub.hw_version,
+    )
+    hub.parent_device_id = parent_device.id
+    hub.log_activity("info", f"Connected ({hub.device_type}, {hub.model or hub.config.ip})")
+
+    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+    _register_services(hass, runtime)
+
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    return True
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: HikvisionConfigEntry) -> bool:
+    """Unload a Hikvision Doorbell config entry."""
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if not unload_ok:
+        return False
+
+    domain_data = hass.data.get(DOMAIN, {})
+    runtime: SDKRuntime | None = domain_data.get("runtime")
+    hub: DoorbellHub = entry.runtime_data
+    if runtime is not None:
+        runtime.unregister_hub(entry.entry_id)
+    await hub.async_shutdown()
+    if runtime is not None and not runtime.hubs:
+        _unregister_services(hass)
+        await runtime.async_shutdown_if_empty()
+    return True

@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report an issue with one of the apps.
+description: Report an issue with the Hikvision Doorbell App (MQTT) or Custom Component.
 labels: ["bug"]
 body:
   - type: markdown
@@ -18,53 +18,64 @@ body:
   - type: dropdown
     id: app
     attributes:
-      label: App
-      description: What is the app that is causing the issue?
+      label: App / Integration
+      description: Which integration or app is causing the issue?
       options:
-        - Hikvision Doorbell
+        - Hikvision Doorbell App (MQTT)
+        - Hikvision Doorbell Beta App (MQTT)
+        - Hikvision Doorbell Custom Component (Native)
     validations:
       required: true
   - type: input
     id: version
     attributes:
-      label: What version of the app are you running?
+      label: What version are you running?
       description: >
-        If running as an HA app, can be found in: [Settings -> Apps -> "App name" -> `Current version`]
-      placeholder: 3.0.0
+        App: `Settings -> Apps -> Hikvision Doorbell -> Current version`.
+        Custom Component: `Settings -> Devices & Services -> Hikvision Doorbell` (or `manifest.json`).
+      placeholder: e.g. 3.0.37 (App) or 2026.12.0 (Custom Component)
     validations:
       required: true
   - type: dropdown
     id: installation
     attributes:
       label: Installation type
-      description: How are you running the app?
+      description: How are you running it?
       options:
-        - Home Assistant app
+        - Home Assistant App (Add-on)
+        - Home Assistant Custom Component
         - Docker container (standalone)
     validations:
       required: true
+  - type: input
+    id: device
+    attributes:
+      label: Hikvision device model(s) & firmware
+      description: Which outdoor / indoor station models and firmware versions are you using?
+      placeholder: e.g. DS-KD8003-IME1 (V2.2.62), DS-KH9510 (V2.2.88)
+    validations:
+      required: false
   - type: textarea
     id: logs
     attributes:
       label: Relevant log output
-      description: Please copy and paste any relevant log output. This will be automatically formatted into code, so no need for backticks.
+      description: Please copy and paste any relevant log output (Home Assistant logs or App logs). This will be automatically formatted into code, so no need for backticks.
       render: Text
   - type: textarea
     id: configuration
     attributes:
-      label: Relevant configuration
+      label: Relevant configuration / diagnostics
       description: |
-        If you think the bug is related to your specific setup, please copy and paste the piece of YAML configuration that can help us understand the problem.
-        You can leave black if you prefer. This will be automatically formatted into code, so no need for backticks.
-        **Note**: Make sure to leave out security details like your **passwords**!
+        If you think the bug is related to your specific setup, please paste the relevant YAML configuration (App) or attach the diagnostics file from `Settings -> Devices & Services -> Hikvision Doorbell -> Download diagnostics` (Custom Component).
+        You can leave this blank if you prefer.
+        **Note**: Make sure to leave out sensitive details like your **passwords**!
       render: YAML
-
   - type: textarea
     attributes:
       label: Anything else?
       description: |
-        Links? References? Anything that will give us more context about the issue you are encountering!
+        Links? References? Home Assistant version / architecture (`amd64` / `aarch64`)? Anything that gives more context!
 
-        Tip: You can attach images or by clicking this area to highlight it and then dragging files in.
+        Tip: You can attach screenshots or diagnostics files by dragging and dropping them here.
     validations:
       required: false

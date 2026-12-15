@@ -1,0 +1,107 @@
+# Publishes independent GitHub Releases for the Hikvision Doorbell Custom Component (Marketplace).
+# Triggered automatically when custom_components/hikvision_doorbell/manifest.json is bumped on main,
+# or manually when a v* tag is pushed.
+
+name: Release Custom Component
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "custom_components/hikvision_doorbell/manifest.json"
+    tags:
+      - "v*"
+
+jobs:
+  release:
+    name: Validate & Publish Custom Component Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Validate custom component syntax
+        run: |
+          pip install flake8
+          python3 -m py_compile custom_components/hikvision_doorbell/*.py custom_components/hikvision_doorbell/sdk/*.py
+          flake8 custom_components/hikvision_doorbell --count --select=E9,F63,F7,F82 --show-source --statistics
+
+      - name: Extract version and create tag
+        id: version
+        run: |
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            TAG="${{ github.ref_name }}"
+            VERSION="${TAG#v}"
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          VERSION=$(python3 -c 'import json; print(json.load(open("custom_components/hikvision_doorbell/manifest.json"))["version"])')
+          if [[ -z "$VERSION" ]]; then
+            echo "Unable to parse version from manifest.json"
+            exit 1
+          fi
+
+          TAG="v$VERSION"
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "Tag $TAG already exists, skipping release."
+            exit 0
+          fi
+
+          git tag "$TAG"
+          git push origin "$TAG"
+          echo "Created and pushed tag $TAG"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        if: steps.version.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists, skipping."
+            exit 0
+          fi
+
+          python3 - "$VERSION" <<'EOF' > release_notes.md
+          import os, re, sys
+
+          version = sys.argv[1]
+          path = "custom_components/hikvision_doorbell/CHANGELOG.md"
+          if os.path.exists(path):
+              text = open(path, encoding="utf-8").read()
+              match = re.search(
+                  rf"^##\s+v?{re.escape(version)}\b[^\n]*\n(.*?)(?=^##\s|\Z)",
+                  text,
+                  flags=re.M | re.S,
+              )
+              print(match.group(1).strip() if match else f"Custom Component release v{version}")
+          else:
+              print(f"Custom Component release v{version}")
+          EOF
+
+          zip -r hikvision_doorbell.zip custom_components/hikvision_doorbell \
+            -x "*/__pycache__/*" "*.pyc"
+
+          FLAGS=()
+          if [[ "$VERSION" == *"alpha"* || "$VERSION" == *"beta"* || "$VERSION" == *"rc"* || "$VERSION" =~ [0-9](a|b)[0-9]+$ ]]; then
+            FLAGS+=(--prerelease)
+          fi
+
+          gh release create "$TAG" hikvision_doorbell.zip "${FLAGS[@]}" \
+            --title "Hikvision Doorbell Custom Component $TAG" \
+            --notes-file release_notes.md

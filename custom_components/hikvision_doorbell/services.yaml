@@ -1,0 +1,121 @@
+send_notice:
+  name: Send notice
+  description: Send a text notice and optional JPEG image to a Hikvision indoor station.
+  fields:
+    doorbell:
+      name: Doorbell
+      description: Name of the configured indoor station (optional if only one is configured).
+      selector:
+        text:
+    text:
+      name: Notice text
+      description: Text to display on the indoor station.
+      selector:
+        text:
+    image_path:
+      name: JPEG image path
+      description: Optional local path to a JPEG image (max 512 KB).
+      selector:
+        text:
+
+call_isapi:
+  name: Call ISAPI
+  description: Execute a raw ISAPI request through the Hikvision SDK.
+  fields:
+    doorbell:
+      name: Doorbell
+      description: Name of the configured device (optional if only one is configured).
+      selector:
+        text:
+    method:
+      name: HTTP Method
+      required: true
+      default: GET
+      selector:
+        select:
+          options:
+            - GET
+            - PUT
+            - POST
+            - DELETE
+    url:
+      name: ISAPI URL
+      required: true
+      example: /ISAPI/System/deviceInfo
+      selector:
+        text:
+    body:
+      name: Request body
+      required: false
+      selector:
+        text:
+          multiline: true
+
+call_signal:
+  name: Send call signal
+  description: Send a call signal command (answer, reject, hangUp, etc.).
+  fields:
+    doorbell:
+      name: Doorbell
+      selector:
+        text:
+    command:
+      name: Command
+      required: true
+      selector:
+        select:
+          options:
+            - answer
+            - reject
+            - hangUp
+            - request
+            - cancel
+
+broadcast_audio:
+  name: Broadcast audio
+  description: Stream an audio file to a Hikvision indoor station via voice forwarding.
+  fields:
+    doorbell:
+      name: Doorbell
+      selector:
+        text:
+    audio_path:
+      name: Audio file path
+      description: Path to the audio file (uses saved Broadcast Audio Path if omitted).
+      selector:
+        text:
+
+stop_broadcast:
+  name: Stop broadcast
+  description: Stop active voice talk / audio broadcast.
+  fields:
+    doorbell:
+      name: Doorbell
+      selector:
+        text:
+
+take_snapshot:
+  name: Take snapshot
+  description: Capture a new snapshot and update the Latest Snapshot image entity.
+  fields:
+    doorbell:
+      name: Doorbell
+      selector:
+        text:
+
+unlock_door:
+  name: Unlock door
+  description: Trigger a door relay unlock (1-based door number).
+  fields:
+    doorbell:
+      name: Doorbell
+      selector:
+        text:
+    door_id:
+      name: Door number
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 8
+          mode: box
