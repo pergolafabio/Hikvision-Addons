@@ -59,12 +59,12 @@ jobs:
 
           SYNC_DIR="/tmp/hikvision-doorbell-sync"
           rm -rf "$SYNC_DIR"
-          mkdir -p "$SYNC_DIR"
 
           if git clone --branch main --single-branch "https://x-access-token:${SYNC_TOKEN}@github.com/${TARGET_REPO}.git" "$SYNC_DIR" 2>/dev/null; then
             echo "Cloned existing main branch of ${TARGET_REPO}"
           else
             echo "Initializing new main branch for ${TARGET_REPO}"
+            rm -rf "$SYNC_DIR"
             git init -b main "$SYNC_DIR"
             git -C "$SYNC_DIR" remote add origin "https://x-access-token:${SYNC_TOKEN}@github.com/${TARGET_REPO}.git"
           fi
