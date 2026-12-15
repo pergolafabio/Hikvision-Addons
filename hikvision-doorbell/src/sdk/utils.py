@@ -112,6 +112,11 @@ def redact_card_numbers(text: str) -> str:
     return re.sub(r'("cardNo"\s*:\s*")(?:[^"\\]|\\.)*', r'\1***', text, flags=re.IGNORECASE)
 
 
+def redact_passwords(text: str) -> str:
+    """Redact the JSON passwords from log output"""
+    return re.sub(r'("(?:newPassword|password)"\s*:\s*")(?:[^"\\]|\\.)*', r'\1***', text, flags=re.IGNORECASE)
+
+
 def call_ISAPI(sdk: CDLL, user_id: int, http_method: str, url: str, requestBody: str = "",
                redact_cards: bool = False) -> NET_DVR_XML_CONFIG_OUTPUT:
     """Call the specified ISAPI endpoint using the SDK.
@@ -129,8 +134,7 @@ def call_ISAPI(sdk: CDLL, user_id: int, http_method: str, url: str, requestBody:
     # e.g.: `GET /ISAPI/System/IO/outputs`
     inUrl = f"{http_method} {url}"
 
-    logged_body = re.sub(r'("(?:newPassword|password)"\s*:\s*")(?:[^"\\]|\\.)*',
-                         r'\1***', requestBody, flags=re.IGNORECASE)
+    logged_body = redact_passwords(requestBody)
     if redact_cards:
         logged_body = redact_card_numbers(logged_body)
     logger.debug("Call ISAPI request method url body: {} {} {} ", http_method, url, logged_body)

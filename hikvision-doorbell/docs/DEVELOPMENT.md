@@ -4,7 +4,7 @@ The current setup only works for x86/x64 system due to the HikVision SDK native 
 
 ## Requirements
 
-- Python 3.10
+- Python 3.13
 - (optional) A fresh [virtualenv](https://docs.python.org/3/library/venv.html) for this project
 
 ## Instructions
@@ -13,10 +13,10 @@ After having cloned the repository, run the following commands from the `hikvisi
 - Install the required packages
 ```bash
 sudo apt update
-sudo apt install python3.10-venv python3.10-dev
+sudo apt install python3.13-venv python3.13-dev
 cd ~/Hikvision-Addons/hikvision-doorbell
-python3.10 -m venv venv310
-source venv310/bin/activate
+python3.13 -m venv venv313
+source venv313/bin/activate
 pip install -r requirements.txt
 deactivate
 ```
@@ -29,8 +29,8 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 source ~/.bashrc
 # Delete the broken Python 3.14 environment VS Code made
 rm -rf .venv
-# Create a clean Python 3.10 environment
-uv venv .venv --python 3.10
+# Create a clean Python 3.13 environment
+uv venv .venv --python 3.13
 ```
 
 - Export the required environment variables to configure the software (see `development.env.example` for reference)

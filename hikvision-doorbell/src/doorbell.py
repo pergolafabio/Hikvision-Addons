@@ -12,6 +12,7 @@ import time
 from typing import Any, Callable, Optional
 from loguru import logger
 from config import AppConfig
+from isapi import IsapiClient
 from sdk.hcnetsdk import BOOL, BYTE, DWORD, NET_DVR_VIDEO_INTERCOM_RELATEDEV_CFG, NET_DVR_CALL_STATUS, NET_DVR_JPEGPARA, NET_DVR_VIDEO_CALL_COND, NET_DVR_CLIENTINFO, NET_DVR_VIDEO_CALL_PARAM, NET_DVR_CONTROL_GATEWAY, NET_DVR_DEVICEINFO_V30, NET_DVR_SETUPALARM_PARAM_V50, NET_DVR_VIDEO_INTERCOM_DEVICEID_CFG,  DeviceAbilityType
 from sdk.utils import SDKError, call_ISAPI
 from sdk.hcnetsdk import NET_DVR_NOTICE_DATA, NET_DVR_SEND_NOTICE_DATA, NET_DVR_TIME_EX, MAX_NOTICE_IMAGE_BYTES
@@ -78,6 +79,10 @@ class Doorbell():
         self._config = config
         self._id = id
         self._previouse_audio_out_volume = "5"
+        self._isapi: Optional[IsapiClient] = None
+        if getattr(config, "aiohikvision", False):
+            self._isapi = IsapiClient(config.ip, config.port or 8000, config.username, config.password,
+                                      redact_cards=bool(getattr(config, "privacy_mode", False)))
 
         '''
         # Add these for SIP chime functionality
@@ -128,7 +133,14 @@ class Doorbell():
         if alarm_handle < 0:
             raise SDKError(self._sdk, f"Error while listening to events in {self._config.name}")
 
+    def close_isapi(self):
+        """End the session of the ISAPI requests on the device, when they do not go through the SDK"""
+        isapi = getattr(self, "_isapi", None)
+        if isapi is not None:
+            isapi.close()
+
     def logout(self):
+        self.close_isapi()
         logout_result = self._sdk.NET_DVR_Logout_V30(self.user_id)
         if not logout_result:
             logger.debug("SDK logout result {}", logout_result)
@@ -912,7 +924,7 @@ class Doorbell():
                 raise err
 
     def _call_isapi(self, http_method: str, url: str, requestBody: str = "") -> str:
-        """Call the ISAPI endpoints using the SDK.
+        """Call the ISAPI endpoints using aiohikvision, or the SDK when the `aiohikvision` option is off.
  
         Args:
             http_method: HTTP method to use (e.g. GET, POST, PUT)
@@ -921,6 +933,9 @@ class Doorbell():
         Returns:
             str: The response message as a string
         """
+
+        if self._isapi is not None:
+            return self._isapi.call(http_method, url, requestBody)
 
         # Delegate actual call to helper function
         output = call_ISAPI(self._sdk, self.user_id, http_method, url, requestBody,

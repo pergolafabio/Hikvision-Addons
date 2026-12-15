@@ -95,6 +95,8 @@ class AppConfig(GoodConf):
         snapshot: Optional[bool] = True
         event_snapshot: Optional[bool] = True
         privacy_mode: Optional[bool] = False
+        # Send the ISAPI requests with aiohikvision (port 8000 too) instead of with the SDK
+        aiohikvision: Optional[bool] = False
         scenes: Optional[bool] = False
         online_sensor: Optional[bool] = False
         call_state_poll: Optional[int] = None

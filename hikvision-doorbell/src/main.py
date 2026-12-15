@@ -251,6 +251,8 @@ async def main():
         pass
 
     logger.info("Shutting down")
+    for doorbell in doorbell_registry.values():
+        doorbell.close_isapi()
     shutdownSDK(sdk)
 
 
