@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.0.0-beta.180 - 2026-12-15
+
+### Added
+
+- Added `Last activity` diagnostic sensor (`sensor.<doorbell>_last_activity`, `entity_category: diagnostic`, `force_update: true`) so detailed events, button results, warnings, and errors appear directly in Home Assistant's **Device → Activity** timeline (door unlocks with method/user/source respecting `privacy_mode`, intercom/ACS/ISAPI alarms with decoded zone types, rings, motion, `Call status`, `Caller info`, `ISAPI request` response summary, `Take Snapshot`, `Reboot`, indoor scenes/notices/broadcasts, online/offline transitions, and SDK/command errors)
+
 ## 3.0.0-beta.179 - 2026-12-13
 
 ### Fix
