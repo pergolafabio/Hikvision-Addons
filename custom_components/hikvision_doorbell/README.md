@@ -48,12 +48,11 @@ The integration runs Hikvision's HCNetSDK inside an **isolated child worker subp
 
 ### Option 1: Marketplace (Recommended)
 
-1. Open **Marketplace** in Home Assistant.
-2. Click the three-dot menu (**⋮**) → **Custom repositories**.
-3. Add `https://github.com/pergolafabio/hikvision-doorbell` with category **Integration**.
-4. Search for **Hikvision Doorbell** in Marketplace and click **Download**.
-5. Restart Home Assistant.
-6. Go to **Settings → Devices & Services → Add Integration** and search for **Hikvision Doorbell**.
+[![Open your Home Assistant instance and open a repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=pergolafabio&repository=hikvision-doorbell&category=integration)
+
+1. Click the button above — or open **Marketplace** → **⋮** → **Custom repositories** and add `https://github.com/pergolafabio/hikvision-doorbell` with category **Integration**.
+2. Download **Hikvision Doorbell** and restart Home Assistant.
+3. Go to **Settings → Devices & Services → Add Integration** and search for **Hikvision Doorbell**.
 
 ### Option 2: Manual
 
