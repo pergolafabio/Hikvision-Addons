@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 import requests
 from requests.auth import HTTPDigestAuth
 
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.const import ATTR_DEVICE_ID, EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -28,6 +28,7 @@ from .const import (
     DEVICE_TRIGGERS_DEFINITIONS_EVENT,
     DOMAIN,
     EVENT_HIKVISION_DOORBELL,
+    EVENT_HIKVISION_DOORBELL_ACTIVITY,
     MOTION_CLEAR_SECONDS,
     RING_RESET_SECONDS,
     DeviceTriggerMetadata,
@@ -52,6 +53,16 @@ from .user_manager import UserManager
 _LOGGER = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
+
+_ZONE_TYPE_NAMES: dict[int, str] = {
+    0: "Panic button",
+    1: "Door magnetic",
+    2: "Smoke detector",
+    3: "Active infrared",
+    4: "Passive infrared",
+    11: "Gas detector",
+    21: "Doorbell",
+}
 
 
 class WorkerSDKError(RuntimeError):
@@ -274,6 +285,11 @@ class SDKRuntime:
                     "Hikvision SDK worker exited unexpectedly (code=%s); HA Core unaffected — auto-restarting in 3s",
                     rc,
                 )
+                for hub in list(self.hubs.values()):
+                    hub.log_activity(
+                        "warning",
+                        f"SDK worker exited unexpectedly (code {rc}); restarting",
+                    )
                 if self._reconnect_task is None or self._reconnect_task.done():
                     self._reconnect_task = self.hass.async_create_background_task(
                         self._auto_restart_worker(), name="hikvision_doorbell_sdk_restart"
@@ -295,8 +311,14 @@ class SDKRuntime:
                     _LOGGER.error(
                         "Failed to reconnect %s after worker restart: %s", hub.config.name, err
                     )
+                    hub.log_activity(
+                        "error",
+                        f"Failed to reconnect after SDK worker restart: {err}",
+                    )
         except Exception as err:
             _LOGGER.error("Failed to restart Hikvision SDK worker: %s", err)
+            for hub in list(self.hubs.values()):
+                hub.log_activity("error", f"Failed to restart SDK worker: {err}")
 
     def _dispatch_worker_event(self, msg: dict[str, Any]) -> None:
         entry_id = msg.get("entry_id")
@@ -459,6 +481,7 @@ class DoorbellHub:
         self._tasks: list[asyncio.Task] = []
         self._snapshot_task: Optional[asyncio.Task] = None
         self._motion_clear_task: Optional[asyncio.Task] = None
+        self._poll_error_logged: set[str] = set()
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -514,6 +537,20 @@ class DoorbellHub:
             async_dispatcher_send, self.hass, signal_hub_update(self.entry_id)
         )
 
+    def log_activity(self, level: str, message: str) -> None:
+        """Record an error, warning, or connection lifecycle entry in HA Activity."""
+        bus_data: dict[str, Any] = {
+            "doorbell": self.config.name,
+            "serial_number": self.serial_number,
+            "level": level,
+            "message": message,
+        }
+        if self.parent_device_id:
+            bus_data[ATTR_DEVICE_ID] = self.parent_device_id
+        self.hass.loop.call_soon_threadsafe(
+            self.hass.bus.async_fire, EVENT_HIKVISION_DOORBELL_ACTIVITY, bus_data
+        )
+
     async def async_run_sdk(self, func: Callable[..., _T], *args: Any) -> _T:
         """Run UserManager blocking methods in HA's executor (ISAPI calls go to worker)."""
         if args:
@@ -545,6 +582,29 @@ class DoorbellHub:
         self.audio_caps = info.get("audio_caps") or {}
         self.backlight_mode = info.get("backlight_mode")
 
+        _LOGGER.info(
+            "Connected to doorbell: %s (%s) type: %s, model: %s",
+            self.config.name,
+            self.config.ip,
+            self.device_type,
+            self.model or "unknown",
+        )
+        for tag, label in (("volume", "Audio output volume"), ("talkVolume", "Talk volume")):
+            cap = self.audio_caps.get(tag)
+            if isinstance(cap, dict) and "value" in cap:
+                _LOGGER.info(
+                    "Initial %s for %s: %s (range %s-%s)",
+                    label,
+                    self.config.name,
+                    cap["value"],
+                    cap.get("min", 0),
+                    cap.get("max", 10),
+                )
+        if self.backlight_mode is not None:
+            _LOGGER.info(
+                "Initial backlight mode for %s: %s", self.config.name, self.backlight_mode
+            )
+
         for door_id in range(self.num_doors):
             self.door_states[door_id] = False
             self.door_attributes[door_id] = {}
@@ -555,8 +615,20 @@ class DoorbellHub:
         if isinstance(motion, dict) and "enabled" in motion:
             self.motion_settings = motion
             self.motion_detection_enabled = bool(motion["enabled"])
+            _LOGGER.info(
+                "Initial motion detection for %s: %s",
+                self.config.name,
+                "ON" if self.motion_detection_enabled else "OFF",
+            )
             if "sensitivity" in motion:
                 self.motion_sensitivity = int(motion["sensitivity"])
+                _LOGGER.info(
+                    "Initial motion sensitivity for %s: %s (range %s-%s)",
+                    self.config.name,
+                    self.motion_sensitivity,
+                    motion.get("sensitivity_min", 1),
+                    motion.get("sensitivity_max", 6),
+                )
 
         users_ok = bool(info.get("users_supported"))
         passwords_ok = bool(info.get("passwords_supported"))
@@ -567,6 +639,7 @@ class DoorbellHub:
                 users_supported=users_ok,
                 passwords_supported=passwords_ok,
                 on_update=self.notify_entities,
+                on_error=lambda msg: self.log_activity("error", msg),
             )
 
         self._start_polling_tasks()
@@ -592,6 +665,7 @@ class DoorbellHub:
             {"entry_id": self.entry_id, "config": asdict(self.config)},
         )
         _LOGGER.info("Reconnected %s to restarted Hikvision SDK worker", self.config.name)
+        self.log_activity("info", "Reconnected after SDK worker restart")
 
     def _start_polling_tasks(self) -> None:
         if self.config.call_state_poll is not None:
@@ -612,10 +686,14 @@ class DoorbellHub:
                 call_state = (data.get("CallStatus") or {}).get("status")
                 if call_state:
                     self._set_call_state(call_state)
+                self._poll_error_logged.discard("call_state")
             except asyncio.CancelledError:
                 return
             except Exception as err:
                 _LOGGER.error("Error polling call state for %s: %s", self.config.name, err)
+                if "call_state" not in self._poll_error_logged:
+                    self._poll_error_logged.add("call_state")
+                    self.log_activity("warning", f"Error polling call state: {err}")
             await asyncio.sleep(interval)
 
     async def _poll_scene(self, interval: int) -> None:
@@ -626,10 +704,14 @@ class DoorbellHub:
                 if len(root) > 0 and root[0].text is not None:
                     self.scene_state = root[0].text
                     self.notify_entities()
+                self._poll_error_logged.discard("scene")
             except asyncio.CancelledError:
                 return
             except Exception as err:
                 _LOGGER.error("Error polling scene for %s: %s", self.config.name, err)
+                if "scene" not in self._poll_error_logged:
+                    self._poll_error_logged.add("scene")
+                    self.log_activity("warning", f"Error polling scene: {err}")
             await asyncio.sleep(interval)
 
     async def _poll_alarm(self, interval: int) -> None:
@@ -640,13 +722,18 @@ class DoorbellHub:
                 if len(root) > 0 and root[0].text is not None:
                     self.alarm_state = root[0].text
                     self.notify_entities()
+                self._poll_error_logged.discard("alarm")
             except asyncio.CancelledError:
                 return
             except Exception as err:
                 _LOGGER.error("Error polling alarm for %s: %s", self.config.name, err)
+                if "alarm" not in self._poll_error_logged:
+                    self._poll_error_logged.add("alarm")
+                    self.log_activity("warning", f"Error polling alarm: {err}")
             await asyncio.sleep(interval)
 
     async def async_shutdown(self) -> None:
+        _LOGGER.info("Shutting down Hikvision Doorbell %s", self.config.name)
         for task in self._tasks:
             task.cancel()
         self._tasks.clear()
@@ -667,19 +754,26 @@ class DoorbellHub:
         self, category: str, event_type: str, attributes: Optional[dict[str, Any]] = None
     ) -> None:
         attrs = attributes or {}
+        _LOGGER.info(
+            "Event on %s [%s/%s]: %s",
+            self.config.name,
+            category,
+            event_type,
+            attrs,
+        )
         async_dispatcher_send(
             self.hass, signal_event_fired(self.entry_id, category), event_type, attrs
         )
-        self.hass.bus.async_fire(
-            EVENT_HIKVISION_DOORBELL,
-            {
-                "doorbell": self.config.name,
-                "serial_number": self.serial_number,
-                "category": category,
-                "event_type": event_type,
-                **attrs,
-            },
-        )
+        bus_data: dict[str, Any] = {
+            "doorbell": self.config.name,
+            "serial_number": self.serial_number,
+            "category": category,
+            "event_type": event_type,
+            **attrs,
+        }
+        if self.parent_device_id:
+            bus_data[ATTR_DEVICE_ID] = self.parent_device_id
+        self.hass.bus.async_fire(EVENT_HIKVISION_DOORBELL, bus_data)
 
     def _handle_trigger(self, trigger: DeviceTriggerMetadata, category: str) -> None:
         attrs = {
@@ -693,6 +787,9 @@ class DoorbellHub:
         previous = self.call_state
         if previous != state:
             self._call_state_version += 1
+            _LOGGER.info(
+                "Call state for %s changed: %s -> %s", self.config.name, previous, state
+            )
         self.call_state = state
         self.notify_entities()
 
@@ -707,14 +804,22 @@ class DoorbellHub:
     def _update_snapshot_bytes(self, data: bytes) -> None:
         self.latest_snapshot_bytes = data
         self.latest_snapshot_time = datetime.datetime.now(datetime.timezone.utc)
+        _LOGGER.info("Updated snapshot for %s (%d bytes)", self.config.name, len(data))
         self.notify_entities()
 
     def handle_online_state(self, state: str) -> None:
+        previous = self.online_state
         self.online_state = state
         _LOGGER.info("Doorbell %s online state changed to %s", self.config.name, state)
+        if previous != state:
+            if state == "offline":
+                self.log_activity("warning", "Device went offline")
+            else:
+                self.log_activity("info", "Device is back online")
         self.notify_entities()
 
     async def handle_motion_detection(self) -> None:
+        _LOGGER.info("Motion detected on %s", self.config.name)
         now = datetime.datetime.now()
         attrs = {"motion_detected": now.strftime("%Y-%m-%d %H:%M:%S")}
         if not self.is_indoor:
@@ -764,17 +869,34 @@ class DoorbellHub:
                     return
         except ValueError:
             _LOGGER.warning("Unknown ACS event Major=%s Minor=%s", major, minor)
+            self.log_activity("warning", f"Unknown access control event (major={major}, minor={minor})")
             return
 
         event_name = f"{major_alarm.name.lower()} {minor_alarm.name.lower()}"
-        payload: dict[str, Any] = {}
+        payload: dict[str, Any] = {
+            "major": major_alarm.name.lower(),
+            "minor": minor_alarm.name.lower(),
+        }
+        if door_id:
+            payload["door"] = door_id
+        if employee_id:
+            payload["employee_id"] = employee_id
         if minor_alarm.name == "MINOR_LEGAL_CARD_PASS":
-            payload = {"event": "legal_card_pass", "door": door_id}
+            payload["event"] = "legal_card_pass"
+            payload["door"] = door_id
             if not self.config.privacy_mode:
                 payload["card_no"] = data.get("card_no", "")
         elif minor_alarm.name in ("MINOR_FACE_VERIFY_PASS", "MINOR_FINGERPRINT_COMPARE_PASS"):
-            payload = {"employee_id": employee_id}
+            payload["employee_id"] = employee_id
 
+        _LOGGER.info(
+            "ACS alarm on %s: %s (door=%s, employee=%s%s)",
+            self.config.name,
+            event_name,
+            door_id,
+            employee_id,
+            f", card={payload['card_no']}" if payload.get("card_no") else "",
+        )
         self._handle_trigger(
             {"name": event_name, "type": "", "subtype": event_name, "payload": payload},
             "acs_alarm",
@@ -784,16 +906,25 @@ class DoorbellHub:
         alarm_data = data.get("alarm_data", "")
         if not alarm_data:
             return
+        data_type = data.get("data_type", "UNKNOWN")
         try:
             event_name = json.loads(alarm_data).get("eventType", "isapi_event")
         except Exception:
             event_name = "isapi_event"
+        logged_data = redact_card_numbers(alarm_data) if self.config.privacy_mode else alarm_data
+        _LOGGER.info(
+            "ISAPI alarm (%s) on %s: %s (data=%s)",
+            data_type,
+            self.config.name,
+            event_name,
+            logged_data,
+        )
         self._handle_trigger(
             {
                 "name": f"ISAPI {event_name}",
                 "type": "isapi_alarm",
                 "subtype": event_name,
-                "payload": {"data": alarm_data},
+                "payload": {"data": logged_data if self.config.privacy_mode else alarm_data},
             },
             "isapi_alarm",
         )
@@ -803,6 +934,9 @@ class DoorbellHub:
             event_type = VideoInterComEventType(data["event_type"])
         except ValueError:
             _LOGGER.warning("Unknown VideoInterComEventType: %s", data.get("event_type"))
+            self.log_activity(
+                "warning", f"Unknown video intercom event type ({data.get('event_type')})"
+            )
             return
 
         pic_b64 = data.get("picture_b64")
@@ -820,6 +954,7 @@ class DoorbellHub:
             privacy = self.config.privacy_mode is True
             last_unlocked = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             attrs: dict[str, Any] = {
+                "door_id": door_id + 1,
                 "unlock_type": unlock_name,
                 "card_user_id": card_user_id,
                 "last_unlocked": last_unlocked,
@@ -829,6 +964,17 @@ class DoorbellHub:
                 attrs["number"] = control_source_decoded
             if user_name:
                 attrs["name"] = user_name
+            details = [f"type={unlock_name}"]
+            if user_name:
+                details.append(f"user={user_name}")
+            if not privacy and control_source_decoded:
+                details.append(f"source={control_source_decoded}")
+            _LOGGER.info(
+                "Door %d unlocked on %s (%s)",
+                door_id + 1,
+                self.config.name,
+                ", ".join(details),
+            )
             self.door_attributes[door_id] = attrs
             self.door_states[door_id] = True
             self.notify_entities()
@@ -886,6 +1032,14 @@ class DoorbellHub:
                     if self.config.privacy_mode
                     else {"control_source": data.get("control_source", "")}
                 )
+                if self.config.privacy_mode:
+                    _LOGGER.info("Illegal card swiping event on %s", self.config.name)
+                else:
+                    _LOGGER.info(
+                        "Illegal card swiping event on %s (source=%s)",
+                        self.config.name,
+                        data.get("control_source", ""),
+                    )
                 self._handle_trigger(
                     {
                         "name": "illegal_card_swiping_event",
@@ -898,6 +1052,9 @@ class DoorbellHub:
 
             case VideoInterComEventType.MAGNETIC_DOOR_STATUS:
                 door_id = int(data["door_id"])
+                _LOGGER.info(
+                    "Magnetic door status event on %s (door %d)", self.config.name, door_id + 1
+                )
                 self._handle_trigger(
                     {
                         "name": "magnetic door status",
@@ -909,6 +1066,9 @@ class DoorbellHub:
                 )
 
             case _:
+                _LOGGER.info(
+                    "Video intercom event on %s: %s", self.config.name, event_type.name
+                )
                 if event_type in DEVICE_TRIGGERS_DEFINITIONS_EVENT:
                     self._handle_trigger(
                         DEVICE_TRIGGERS_DEFINITIONS_EVENT[event_type], "video_intercom_event"
@@ -919,33 +1079,56 @@ class DoorbellHub:
             alarm_type = VideoInterComAlarmType(data["alarm_type"])
         except ValueError:
             _LOGGER.warning("Unknown VideoInterComAlarmType: %s", data.get("alarm_type"))
+            self.log_activity(
+                "warning", f"Unknown video intercom alarm type ({data.get('alarm_type')})"
+            )
             return
 
         match alarm_type:
             case VideoInterComAlarmType.DOORBELL_RINGING:
-                self.call_attributes = {"device_number": data.get("dev_number", "unknown_device")}
+                dev_number = data.get("dev_number", "unknown_device")
+                _LOGGER.info(
+                    "Doorbell ringing on %s (device=%s)", self.config.name, dev_number
+                )
+                self.call_attributes = {"device_number": dev_number}
                 version = self._set_call_state("ringing")
                 await asyncio.sleep(RING_RESET_SECONDS)
                 if self._call_state_version == version and self.call_state in ("ring", "ringing"):
                     self._set_call_state("idle")
 
             case VideoInterComAlarmType.DISMISS_INCOMING_CALL:
+                _LOGGER.info("Incoming call dismissed on %s", self.config.name)
                 self._set_call_state("dismissed")
                 self._set_call_state("idle")
 
             case VideoInterComAlarmType.ZONE_ALARM:
                 zone_number = int(data["zone_number"])
+                zone_type_id = int(data.get("zone_type_id", -1))
+                zone_type = _ZONE_TYPE_NAMES.get(zone_type_id, f"Unknown type {zone_type_id}")
+                _LOGGER.info(
+                    "Zone alarm on %s: Zone %d (%s)",
+                    self.config.name,
+                    zone_number + 1,
+                    zone_type,
+                )
                 self._handle_trigger(
                     {
                         "name": f"Zone {zone_number + 1}",
                         "type": "alarm",
                         "subtype": f"alarm_{zone_number + 1}",
+                        "payload": {
+                            "zone_number": zone_number + 1,
+                            "zone_type": zone_type,
+                        },
                     },
                     "video_intercom_alarm",
                 )
 
             case VideoInterComAlarmType.DOOR_NOT_OPEN | VideoInterComAlarmType.DOOR_NOT_CLOSED:
                 door_id = int(data["lock_id"])
+                _LOGGER.info(
+                    "Alarm %s on %s (Door %d)", alarm_type.name, self.config.name, door_id + 1
+                )
                 if data["alarm_type"] == VIDEO_INTERCOM_ALARM_ALARMTYPE_DOOR_NOT_OPEN:
                     trigger: DeviceTriggerMetadata = {
                         "name": f"door_not_open_{door_id}",
@@ -962,6 +1145,9 @@ class DoorbellHub:
 
             case VideoInterComAlarmType.DOOR_OPEN_BY_EXTERNAL_FORCE:
                 door_id = int(data["lock_id"])
+                _LOGGER.info(
+                    "Door %d opened by external force on %s", door_id + 1, self.config.name
+                )
                 self._handle_trigger(
                     {
                         "name": "door open by external force",
@@ -973,6 +1159,9 @@ class DoorbellHub:
                 )
 
             case _:
+                _LOGGER.info(
+                    "Video intercom alarm on %s: %s", self.config.name, alarm_type.name
+                )
                 if alarm_type in DEVICE_TRIGGERS_DEFINITIONS:
                     self._handle_trigger(
                         DEVICE_TRIGGERS_DEFINITIONS[alarm_type], "video_intercom_alarm"
@@ -983,28 +1172,39 @@ class DoorbellHub:
     # ------------------------------------------------------------------
 
     async def async_unlock_door(self, door_id: int) -> None:
+        _LOGGER.info("Received unlock command for %s door %d", self.config.name, door_id + 1)
         await self._runtime.async_call("unlock_door", {"entry_id": self.entry_id, "door_id": door_id})
+        _LOGGER.info("Unlocked door %d on %s", door_id + 1, self.config.name)
         self.door_attributes[door_id] = {
             "last_unlocked": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         }
         self.notify_entities()
 
     async def async_set_com(self, com_id: int, state: bool) -> None:
+        _LOGGER.info(
+            "Setting COM %d on %s to %s", com_id + 1, self.config.name, "ON" if state else "OFF"
+        )
         cmd = "unlock_com" if state else "lock_com"
         await self._runtime.async_call(cmd, {"entry_id": self.entry_id, "com_id": com_id})
         self.com_states[com_id] = state
         self.notify_entities()
 
     async def async_reboot(self) -> None:
+        _LOGGER.info("Received reboot command for %s", self.config.name)
         await self._runtime.async_call("reboot", {"entry_id": self.entry_id})
 
     async def async_call_signal(self, cmd_type: str, sdk_fallback: int) -> None:
+        _LOGGER.info("Received %s command for doorbell: %s", cmd_type, self.config.name)
         url = "/ISAPI/VideoIntercom/callSignal?format=json"
         body = json.dumps({"CallSignal": {"cmdType": cmd_type}})
         try:
             await self.async_isapi("PUT", url, body)
         except WorkerSDKError as err:
             if len(err.args) > 1 and err.args[1] == 23:
+                _LOGGER.info(
+                    "ISAPI callSignal not supported on %s, falling back to SDK callsignal",
+                    self.config.name,
+                )
                 await self._runtime.async_call(
                     "callsignal", {"entry_id": self.entry_id, "cmd_type": sdk_fallback}
                 )
@@ -1015,6 +1215,7 @@ class DoorbellHub:
                 ) from err
 
     async def async_caller_info(self) -> None:
+        _LOGGER.info("Requesting caller info from %s", self.config.name)
         try:
             resp = await self.async_isapi("GET", "/ISAPI/VideoIntercom/callerInfo?format=json")
             self.caller_info_attributes = json.loads(resp)
@@ -1030,6 +1231,7 @@ class DoorbellHub:
             ) from err
 
     async def async_call_status(self) -> None:
+        _LOGGER.info("Requesting call status from %s", self.config.name)
         err_to_raise: Exception | None = None
         try:
             resp = await self.async_isapi("GET", "/ISAPI/VideoIntercom/callStatus?format=json")
@@ -1091,12 +1293,16 @@ class DoorbellHub:
         return data
 
     async def async_set_backlight_mode(self, mode: str) -> None:
+        _LOGGER.info("Setting backlight mode for %s to %s", self.config.name, mode)
         body = json.dumps({"backlightMode": mode, "customBacklightTime": {}})
         await self.async_isapi("PUT", "/ISAPI/VideoIntercom/SubModuleBacklight?format=json", body)
         self.backlight_mode = mode
         self.notify_entities()
 
     async def async_set_motion_detection(self, enabled: bool) -> None:
+        _LOGGER.info(
+            "Setting motion detection for %s to %s", self.config.name, "ON" if enabled else "OFF"
+        )
         await self._runtime.async_call(
             "set_motion_detection", {"entry_id": self.entry_id, "enabled": enabled}
         )
@@ -1104,6 +1310,7 @@ class DoorbellHub:
         self.notify_entities()
 
     async def async_set_motion_sensitivity(self, level: int) -> None:
+        _LOGGER.info("Setting motion sensitivity for %s to %d", self.config.name, level)
         await self._runtime.async_call(
             "set_motion_sensitivity", {"entry_id": self.entry_id, "level": level}
         )
@@ -1111,6 +1318,8 @@ class DoorbellHub:
         self.notify_entities()
 
     async def async_set_volume(self, tag: str, level: int) -> None:
+        label = "Audio output volume" if tag == "volume" else "Talk volume"
+        _LOGGER.info("Setting %s for %s to %d", label, self.config.name, level)
         args: dict[str, Any] = {"entry_id": self.entry_id}
         if tag == "volume":
             args["volume"] = level
@@ -1122,12 +1331,14 @@ class DoorbellHub:
         self.notify_entities()
 
     async def async_set_scene(self, scene: str) -> None:
+        _LOGGER.info("Setting scene for %s to %s", self.config.name, scene)
         body = f"<SceneNowMode><nowMode>{scene}</nowMode></SceneNowMode>"
         await self.async_isapi("PUT", "/ISAPI/VideoIntercom/scene/nowMode", body)
         self.scene_state = scene
         self.notify_entities()
 
     async def async_set_alarm_control(self, cmd: str) -> None:
+        _LOGGER.info("Setting alarm control for %s to %s", self.config.name, cmd)
         body = f"<AlarmControlByPhoneCfg><commandType>{cmd}</commandType></AlarmControlByPhoneCfg>"
         await self.async_isapi("PUT", "/ISAPI/SecurityCP/AlarmControlByPhone", body)
         self.alarm_state = cmd
@@ -1136,6 +1347,7 @@ class DoorbellHub:
     async def async_send_notice(
         self, text: Optional[str] = None, image_path: Optional[str] = None
     ) -> None:
+        _LOGGER.info("Sending notice to %s", self.config.name)
         final_text = self.notice_text if text is None else text
         final_image = (self.notice_image if image_path is None else image_path) or ""
         image_b64: Optional[str] = None
@@ -1165,9 +1377,11 @@ class DoorbellHub:
         )
 
     async def async_call_on(self) -> None:
+        _LOGGER.info("Starting intercom call to %s", self.config.name)
         await self._runtime.async_call("send_call_to_device", {"entry_id": self.entry_id})
 
     async def async_call_off(self) -> None:
+        _LOGGER.info("Stopping intercom call on %s", self.config.name)
         await self._runtime.async_call("stop_voice_talk", {"entry_id": self.entry_id})
         await asyncio.sleep(1)
         await self._runtime.async_call("stop_call_to_device", {"entry_id": self.entry_id})
@@ -1179,11 +1393,13 @@ class DoorbellHub:
             raise HomeAssistantError(
                 f"No broadcast audio path configured for {self.config.name}"
             )
+        _LOGGER.info("Starting audio broadcast on %s (%s)", self.config.name, path)
         await self._runtime.async_call(
             "start_voice_forwarding", {"entry_id": self.entry_id, "audio_file_path": path}
         )
 
     async def async_broadcast_off(self) -> None:
+        _LOGGER.info("Stopping audio broadcast on %s", self.config.name)
         await self._runtime.async_call("stop_voice_talk", {"entry_id": self.entry_id})
 
     async def async_call_isapi_command(self, text_string: str) -> str:
@@ -1200,6 +1416,7 @@ class DoorbellHub:
                 "Invalid ISAPI input: expected format 'METHOD URL [BODY]'"
             ) from err
         body = request_body[0] if request_body else ""
+        _LOGGER.info("Sending ISAPI command to %s: %s %s", self.config.name, http_method, url)
         try:
             response = await self.async_isapi(http_method, url, body)
         except Exception as err:

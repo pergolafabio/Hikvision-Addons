@@ -55,8 +55,9 @@ DEFAULT_SDK_LOG_LEVEL = "NONE"
 MOTION_CLEAR_SECONDS = 15
 RING_RESET_SECONDS = 60
 
-# HA event bus name for device triggers / automations
+# HA event bus names for device triggers / automations & Activity (Logbook)
 EVENT_HIKVISION_DOORBELL = f"{DOMAIN}_event"
+EVENT_HIKVISION_DOORBELL_ACTIVITY = f"{DOMAIN}_activity"
 
 # Services
 SERVICE_SEND_NOTICE = "send_notice"
@@ -215,12 +216,20 @@ EVENT_ENTITIES: dict[str, tuple[str, Optional[str], list[str]]] = {
     "video_intercom_alarm": (
         "Video intercom alarm",
         None,
-        [metadata["name"] for metadata in DEVICE_TRIGGERS_DEFINITIONS.values()],
+        [
+            *[metadata["name"] for metadata in DEVICE_TRIGGERS_DEFINITIONS.values()],
+            "door open by external force",
+        ],
     ),
     "video_intercom_event": (
         "Video intercom event",
         None,
-        [metadata["name"] for metadata in DEVICE_TRIGGERS_DEFINITIONS_EVENT.values()],
+        [
+            "Door unlocked",
+            "illegal_card_swiping_event",
+            "magnetic door status",
+            *[metadata["name"] for metadata in DEVICE_TRIGGERS_DEFINITIONS_EVENT.values()],
+        ],
     ),
     "acs_alarm": (
         "Access control alarm",

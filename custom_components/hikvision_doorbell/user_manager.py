@@ -104,12 +104,14 @@ class UserManager:
         users_supported: bool = True,
         passwords_supported: bool = True,
         on_update: Optional[Callable[[], None]] = None,
+        on_error: Optional[Callable[[str], None]] = None,
     ) -> None:
         self._doorbell = doorbell
         self._lock = threading.Lock()
         self.users_supported = users_supported
         self.passwords_supported = passwords_supported
         self._on_update = on_update
+        self._on_error = on_error
 
         # User management state
         self.form: dict[str, str] = {
@@ -342,6 +344,8 @@ class UserManager:
             self.users_last_result = f"Error: {err}"
             if raise_on_error:
                 raise
+            if self._on_error is not None:
+                self._on_error(f"User management error: {err}")
         finally:
             self._lock.release()
             self._notify()
@@ -362,6 +366,8 @@ class UserManager:
             self.passwords_last_result = f"Error: {err}"
             if raise_on_error:
                 raise
+            if self._on_error is not None:
+                self._on_error(f"Password management error: {err}")
         finally:
             self._lock.release()
             self._notify()
@@ -762,6 +768,12 @@ class UserManager:
                 for name, value in configured.items()
             ],
         }
+        _LOGGER.info(
+            "Refreshed door passwords on %s: %d configured (%s)",
+            self._doorbell._config.name,
+            len(configured_labels),
+            ", ".join(configured_labels) or "none",
+        )
         return f"{len(configured_labels)} door password slots configured"
 
     def _load_password_slot(self, option: str) -> str:
@@ -867,6 +879,7 @@ class UserManager:
                 }
             },
         )
+        _LOGGER.info("%s on %s", action_summary, self._doorbell._config.name)
         self.password_form["new_password"] = ""
         self._refresh_password_status()
 
@@ -902,6 +915,7 @@ class UserManager:
                 }
             },
         )
+        _LOGGER.info("Deleted door password '%s' on %s", label, self._doorbell._config.name)
         self.password_type = ""
         self._clear_password_form()
         self._refresh_password_status()

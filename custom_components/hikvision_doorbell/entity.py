@@ -72,23 +72,25 @@ class HikvisionDoorbellEntity(Entity):
         self.async_write_ha_state()
 
     async def _async_run_action(self, coro: Awaitable[_T]) -> _T:
-        """Run an async entity action and surface any failure to the HA UI."""
+        """Run an async entity action and surface any failure to the HA UI and Activity."""
         try:
             return await coro
-        except HomeAssistantError:
+        except HomeAssistantError as err:
+            self._hub.log_activity("error", str(err))
             raise
         except Exception as err:
-            raise HomeAssistantError(
-                f"{self._attr_name} failed on {self._hub.config.name}: {format_sdk_error(err)}"
-            ) from err
+            msg = f"{self._attr_name} failed on {self._hub.config.name}: {format_sdk_error(err)}"
+            self._hub.log_activity("error", msg)
+            raise HomeAssistantError(msg) from err
 
     def _run_sync_action(self, fn: Callable[..., _T], *args: Any) -> _T:
-        """Run a sync entity action and surface any failure to the HA UI."""
+        """Run a sync entity action and surface any failure to the HA UI and Activity."""
         try:
             return fn(*args)
-        except HomeAssistantError:
+        except HomeAssistantError as err:
+            self._hub.log_activity("error", str(err))
             raise
         except Exception as err:
-            raise HomeAssistantError(
-                f"{self._attr_name} failed on {self._hub.config.name}: {format_sdk_error(err)}"
-            ) from err
+            msg = f"{self._attr_name} failed on {self._hub.config.name}: {format_sdk_error(err)}"
+            self._hub.log_activity("error", msg)
+            raise HomeAssistantError(msg) from err

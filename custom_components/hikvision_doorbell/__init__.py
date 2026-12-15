@@ -126,10 +126,13 @@ def _register_services(hass: HomeAssistant, runtime: SDKRuntime) -> None:
         hub = _resolve_hub(runtime, call.data.get("doorbell"))
         try:
             await hub.async_send_notice(call.data.get("text"), call.data.get("image_path"))
-        except HomeAssistantError:
+        except HomeAssistantError as err:
+            hub.log_activity("error", str(err))
             raise
         except Exception as err:
-            raise HomeAssistantError(f"Failed to send notice: {err}") from err
+            msg = f"Failed to send notice: {err}"
+            hub.log_activity("error", msg)
+            raise HomeAssistantError(msg) from err
 
     async def handle_call_isapi(call: ServiceCall) -> ServiceResponse:
         hub = _resolve_hub(runtime, call.data.get("doorbell"))
@@ -139,10 +142,13 @@ def _register_services(hass: HomeAssistant, runtime: SDKRuntime) -> None:
         cmd = f"{method} {url} {body}".strip()
         try:
             response = await hub.async_call_isapi_command(cmd)
-        except HomeAssistantError:
+        except HomeAssistantError as err:
+            hub.log_activity("error", str(err))
             raise
         except Exception as err:
-            raise HomeAssistantError(f"ISAPI request failed: {err}") from err
+            msg = f"ISAPI request failed: {err}"
+            hub.log_activity("error", msg)
+            raise HomeAssistantError(msg) from err
         return {"response": response}
 
     async def handle_call_signal(call: ServiceCall) -> None:
@@ -153,51 +159,66 @@ def _register_services(hass: HomeAssistant, runtime: SDKRuntime) -> None:
         isapi_cmd, sdk_code = _CALL_SIGNAL_MAP[cmd]
         try:
             await hub.async_call_signal(isapi_cmd, sdk_code)
-        except HomeAssistantError:
+        except HomeAssistantError as err:
+            hub.log_activity("error", str(err))
             raise
         except Exception as err:
-            raise HomeAssistantError(f"Failed to send call signal '{cmd}': {err}") from err
+            msg = f"Failed to send call signal '{cmd}': {err}"
+            hub.log_activity("error", msg)
+            raise HomeAssistantError(msg) from err
 
     async def handle_broadcast_audio(call: ServiceCall) -> None:
         hub = _resolve_hub(runtime, call.data.get("doorbell"))
         try:
             await hub.async_broadcast_on(call.data.get("audio_path"))
-        except HomeAssistantError:
+        except HomeAssistantError as err:
+            hub.log_activity("error", str(err))
             raise
         except Exception as err:
-            raise HomeAssistantError(f"Failed to broadcast audio: {err}") from err
+            msg = f"Failed to broadcast audio: {err}"
+            hub.log_activity("error", msg)
+            raise HomeAssistantError(msg) from err
 
     async def handle_stop_broadcast(call: ServiceCall) -> None:
         hub = _resolve_hub(runtime, call.data.get("doorbell"))
         try:
             await hub.async_broadcast_off()
-        except HomeAssistantError:
+        except HomeAssistantError as err:
+            hub.log_activity("error", str(err))
             raise
         except Exception as err:
-            raise HomeAssistantError(f"Failed to stop broadcast: {err}") from err
+            msg = f"Failed to stop broadcast: {err}"
+            hub.log_activity("error", msg)
+            raise HomeAssistantError(msg) from err
 
     async def handle_take_snapshot(call: ServiceCall) -> None:
         hub = _resolve_hub(runtime, call.data.get("doorbell"))
         try:
             data = await hub.async_take_snapshot()
-        except HomeAssistantError:
+        except HomeAssistantError as err:
+            hub.log_activity("error", str(err))
             raise
         except Exception as err:
-            raise HomeAssistantError(
-                f"Failed to capture snapshot from {hub.config.name}: {err}"
-            ) from err
+            msg = f"Failed to capture snapshot from {hub.config.name}: {err}"
+            hub.log_activity("error", msg)
+            raise HomeAssistantError(msg) from err
         if not data:
-            raise HomeAssistantError(f"Failed to capture snapshot from {hub.config.name}")
+            msg = f"Failed to capture snapshot from {hub.config.name}"
+            hub.log_activity("error", msg)
+            raise HomeAssistantError(msg)
 
     async def handle_unlock_door(call: ServiceCall) -> None:
         hub = _resolve_hub(runtime, call.data.get("doorbell"))
         door_id = int(call.data.get("door_id", 1)) - 1
         try:
             await hub.async_unlock_door(door_id)
-        except HomeAssistantError:
+        except HomeAssistantError as err:
+            hub.log_activity("error", str(err))
             raise
         except Exception as err:
-            raise HomeAssistantError(f"Failed to unlock door {door_id + 1}: {err}") from err
+            msg = f"Failed to unlock door {door_id + 1}: {err}"
+            hub.log_activity("error", msg)
+            raise HomeAssistantError(msg) from err
 
     hass.services.async_register(
         DOMAIN,
@@ -320,6 +341,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HikvisionConfigEntry) ->
         hw_version=hub.hw_version,
     )
     hub.parent_device_id = parent_device.id
+    hub.log_activity("info", f"Connected ({hub.device_type}, {hub.model or hub.config.ip})")
 
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     _register_services(hass, runtime)
