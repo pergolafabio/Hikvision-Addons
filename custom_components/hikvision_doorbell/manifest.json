@@ -2,6 +2,11 @@
   "domain": "hikvision_doorbell",
   "name": "Hikvision Doorbell",
   "after_dependencies": ["go2rtc"],
+  "categories": [
+    "security_safety.doorbells_intercoms",
+    "security_safety.cameras",
+    "security_safety.locks_access"
+  ],
   "codeowners": ["@pergolafabio"],
   "config_flow": true,
   "documentation": "https://github.com/pergolafabio/hikvision-doorbell",
