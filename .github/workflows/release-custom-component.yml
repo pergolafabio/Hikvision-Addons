@@ -98,7 +98,7 @@ jobs:
             -x "*/__pycache__/*" "*.pyc"
 
           FLAGS=()
-          if [[ "$VERSION" == *"alpha"* || "$VERSION" == *"beta"* || "$VERSION" == *"rc"* ]]; then
+          if [[ "$VERSION" == *"alpha"* || "$VERSION" == *"beta"* || "$VERSION" == *"rc"* || "$VERSION" =~ [0-9](a|b)[0-9]+$ ]]; then
             FLAGS+=(--prerelease)
           fi
 
