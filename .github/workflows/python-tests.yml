@@ -63,8 +63,6 @@ jobs:
         with:
           context: ./hikvision-doorbell
           file: ./hikvision-doorbell/Dockerfile
-          build-args: |
-            BUILD_ARCH=amd64
           push: false
           outputs: |
             type=docker,dest=/tmp/image.tar
@@ -93,8 +91,6 @@ jobs:
         with:
           context: ./hikvision-doorbell
           file: ./hikvision-doorbell/Dockerfile
-          build-args: |
-            BUILD_ARCH=aarch64
           push: false
           outputs: |
             type=docker,dest=/tmp/image.tar
@@ -128,9 +124,8 @@ jobs:
       - name: Test image
         env:
           SYSTEM__LOG_LEVEL: DEBUG
-          SYSTEM__SDK_LOG_LEVEL: DEBUG
         run: |
-          echo -n "" | docker run -i -e SYSTEM__LOG_LEVEL -e SYSTEM__SDK_LOG_LEVEL hikvision-doorbell:latest
+          echo -n "" | docker run -i -e SYSTEM__LOG_LEVEL hikvision-doorbell:latest
 
   test-image-aarch64:
     runs-on: ubuntu-latest
@@ -160,7 +155,6 @@ jobs:
 
           env: |
             SYSTEM__LOG_LEVEL: DEBUG
-            SYSTEM__SDK_LOG_LEVEL: DEBUG
           
           install: |
               # Setup Docker APT repository
@@ -186,5 +180,5 @@ jobs:
             docker image ls -a
             echo "Loaded image.tar"
 
-            echo -n "" | docker run -i -e SYSTEM__LOG_LEVEL -e SYSTEM__SDK_LOG_LEVEL hikvision-doorbell:latest
+            echo -n "" | docker run -i -e SYSTEM__LOG_LEVEL hikvision-doorbell:latest
 

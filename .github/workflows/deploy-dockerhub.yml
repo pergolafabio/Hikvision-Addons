@@ -63,8 +63,6 @@ jobs:
         with:
           context: ./hikvision-doorbell
           file: ./hikvision-doorbell/Dockerfile
-          build-args: |
-            BUILD_ARCH=amd64
           push: true
           platforms: linux/amd64
           tags: ${{ steps.meta.outputs.tags }}
@@ -118,8 +116,6 @@ jobs:
         with:
           context: ./hikvision-doorbell
           file: ./hikvision-doorbell/Dockerfile
-          build-args: |
-            BUILD_ARCH=aarch64
           push: true
           platforms: linux/aarch64
           tags: ${{ steps.meta.outputs.tags }}

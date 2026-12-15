@@ -27,5 +27,5 @@
 - PUT /ISAPI/VideoIntercom/RemoteControl/adb?format=json {"Adb":{"command":"stop"}}
 ```
 
-And a lot more can be found on the SDK documentation online
+And a lot more can be found in Hikvision's ISAPI documentation online
 

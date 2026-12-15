@@ -12,8 +12,8 @@ from pytest_mock import MockerFixture
 import isapi
 from config import AppConfig
 from doorbell import Doorbell
-from isapi import IsapiClient, IsapiError
-from sdk.utils import SDKError
+from errors import DeviceError
+from isapi import IsapiClient
 
 
 class FakeLink:
@@ -22,11 +22,10 @@ class FakeLink:
     made: list["FakeLink"] = []
     answer: object = "<ok/>"
 
-    def __init__(self, session, endpoint, username, password, *, trusted):
+    def __init__(self, session, endpoint, username, password):
         self.session = session
         self.endpoint = endpoint
         self.account = (username, password)
-        self.trusted = trusted
         self.calls: list[tuple] = []
         self.closed = False
         FakeLink.made.append(self)
@@ -101,10 +100,10 @@ def test_body(client: IsapiClient, link, body, sent, content_type):
     (DeviceRejected("Device Error", 500, "deviceError", status_code=3), 29),
     (NotIsapi(), 11),
 ])
-def test_errors_have_the_numbers_of_the_sdk(client: IsapiClient, link, raised, code):
+def test_errors_have_the_numbers_of_hikvision(client: IsapiClient, link, raised, code):
     link.answer = raised
 
-    with pytest.raises(SDKError) as err:
+    with pytest.raises(DeviceError) as err:
         client.call("GET", "/ISAPI/X")
 
     assert err.value.args[:2] == ("Error while calling ISAPI /ISAPI/X", code)
@@ -114,7 +113,7 @@ def test_errors_have_the_numbers_of_the_sdk(client: IsapiClient, link, raised, c
 def test_says_the_detail_of_the_device(client: IsapiClient, link):
     link.answer = DeviceRejected("Invalid Content", 400, "badParameters")
 
-    with pytest.raises(IsapiError, match="DeviceRejected: Invalid Content badParameters"):
+    with pytest.raises(DeviceError, match="DeviceRejected: Invalid Content badParameters"):
         client.call("GET", "/ISAPI/X")
 
 
@@ -122,7 +121,7 @@ def test_a_caller_never_waits_forever(client: IsapiClient, link, monkeypatch: py
     link.answer = None
     monkeypatch.setattr(isapi, "CALL_WITHIN", 0.05)
 
-    with pytest.raises(IsapiError) as err:
+    with pytest.raises(DeviceError) as err:
         client.call("GET", "/ISAPI/X")
 
     assert err.value.args[1] == 10
@@ -177,37 +176,21 @@ def test_secrets_stay_out_of_the_log(link, mocker: MockerFixture):
 
 class TestDoorbell:
     @pytest.fixture
-    def make_doorbell(self, mocker: MockerFixture):
-        def make(**options) -> Doorbell:
-            config = AppConfig.Doorbell(name="test", ip="192.0.2.10", username="admin", password="password", **options)
-            doorbell = Doorbell(0, config, mocker.Mock())
-            doorbell.user_id = 0
-            return doorbell
+    def doorbell(self) -> Doorbell:
+        config = AppConfig.Doorbell(name="test", ip="192.0.2.10", username="admin", password="password")
+        return Doorbell(0, config)
 
-        return make
-
-    def test_through_aiohikvision_when_asked(self, make_doorbell, link):
-        doorbell = make_doorbell(aiohikvision=True)
-
+    def test_session_of_a_doorbell(self, doorbell, link):
         assert doorbell._call_isapi("GET", "/ISAPI/X") == "<ok/>"
-        doorbell._sdk.NET_DVR_STDXMLConfig.assert_not_called()
 
         doorbell.logout()
         assert link.made[0].closed
-        doorbell._sdk.NET_DVR_Logout_V30.assert_called_with(0)
 
-    def test_through_the_sdk_by_default(self, make_doorbell, link):
-        doorbell = make_doorbell()
-
-        assert doorbell._call_isapi("GET", "/ISAPI/X") == ""
-        doorbell._sdk.NET_DVR_STDXMLConfig.assert_called_once()
-        assert link.made == []
-
-    def test_reboot_without_an_answer_is_no_error(self, make_doorbell, link):
+    def test_reboot_without_an_answer_is_no_error(self, doorbell, link):
         link.answer = caused_by(TimeoutError())
-        make_doorbell(aiohikvision=True).reboot_device()
+        doorbell.reboot_device()
 
-    def test_reboot_refused_is_an_error(self, make_doorbell, link):
+    def test_reboot_refused_is_an_error(self, doorbell, link):
         link.answer = Unsupported("notSupport")
-        with pytest.raises(SDKError):
-            make_doorbell(aiohikvision=True).reboot_device()
+        with pytest.raises(DeviceError):
+            doorbell.reboot_device()

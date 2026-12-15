@@ -51,11 +51,7 @@ configuration:
       online_sensor:
         name: Online State Sensor
         description: >-
-          (optional) Create an MQTT sensor that reports the doorbell online/offline state using SDK connection events. Disabled by default.
-      aiohikvision:
-        name: Use aiohikvision
-        description: >-
-          (optional) Send the ISAPI requests with the aiohikvision library, over the same port, instead of with the Hikvision SDK. Events and calls still use the SDK. Disabled by default.
+          (optional) Create an MQTT sensor that reports the doorbell online/offline state using its connection events. Disabled by default.
       call_state_poll:
         name: Call State Poll Interval
         description: >-
@@ -75,10 +71,6 @@ configuration:
     fields:
       log_level:
         name: Log Level
-        description: >-
-          NONE|ERROR|INFO|DEBUG.
-      sdk_log_level:
-        name: SDK Log Level
         description: >-
           NONE|ERROR|INFO|DEBUG.
 # Translation for the 'mqtt' section

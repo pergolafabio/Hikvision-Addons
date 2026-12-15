@@ -1,6 +1,5 @@
 import asyncio
 import os
-from ctypes import c_void_p
 from typing import Any, Optional, TypedDict, cast
 from config import AppConfig
 from doorbell import DeviceType, Doorbell, Registry, sanitize_doorbell_name
@@ -12,18 +11,10 @@ from ha_mqtt_discoverable.utils import clean_string
 from ha_mqtt_discoverable.sensors import BinarySensor, BinarySensorInfo, SensorInfo, Sensor, SwitchInfo, Switch, DeviceTrigger, DeviceTriggerInfo
 from loguru import logger
 # from home_assistant import sanitize_doorbell_name
-from sdk.hcnetsdk import (NET_DVR_ALARMER,
-                          NET_DVR_ALARMINFO_V30,
-                          NET_DVR_VIDEO_INTERCOM_ALARM,
-                          NET_DVR_VIDEO_INTERCOM_EVENT,
-                          NET_DVR_ALARM_ISAPI_INFO,
-                          NET_DVR_ACS_ALARM_INFO,
-                          VIDEO_INTERCOM_ALARM_ALARMTYPE_DOOR_NOT_OPEN,
-                          VIDEO_INTERCOM_EVENT_EVENTTYPE_UNLOCK_LOG,
-                          VideoInterComAlarmType,
-                          VideoInterComEventType,
-                          UnlockType)
-from sdk.acsalarminfo import (AcsAlarmInfoMajor, AcsAlarmInfoMajorAlarm, AcsAlarmInfoMajorException, AcsAlarmInfoMajorOperation, AcsAlarmInfoMajorEvent)
+from aiohikvision.sdk.alarm_frames import AccessRecord, DeviceAlarm, DocumentAlarm, IntercomNotice, IntercomRecord, PortAlarm
+from acsalarminfo import (AcsAlarmInfoMajor, AcsAlarmInfoMajorAlarm, AcsAlarmInfoMajorException, AcsAlarmInfoMajorOperation, AcsAlarmInfoMajorEvent)
+from alarm_types import UnlockType, VideoInterComAlarmType, VideoInterComEventType
+import alarms
 from typing_extensions import override
 import xml.etree.ElementTree as ET
 import json
@@ -31,17 +22,21 @@ import datetime
 import time
 import threading
 
-from sdk.utils import SDKError, redact_card_numbers
+from errors import DeviceError
+from redaction import redact_card_numbers
 
 _current_mqtt_handler = None
 _MAX_ACTIVITY_STATE_LEN = 255
 
+CARD_USER_ID = 0
+"""The `card_user_id` attribute of an unlock: the devices never say whose card it is, it has always been 0"""
 
-def format_sdk_error(err: Exception) -> str:
-    """Format SDKError/Exception into a concise single-line string without raw tuple repr."""
-    if isinstance(err, SDKError) and len(err.args) >= 3:
+
+def format_error(err: Exception) -> str:
+    """Format DeviceError/Exception into a concise single-line string without raw tuple repr."""
+    if isinstance(err, DeviceError) and len(err.args) >= 3:
         return f"error {err.args[1]}: {err.args[2]}"
-    if isinstance(err, SDKError) and len(err.args) == 2:
+    if isinstance(err, DeviceError) and len(err.args) == 2:
         return f"error {err.args[1]}"
     return str(err) or type(err).__name__
 
@@ -247,7 +242,7 @@ def extract_device_info(doorbell: Doorbell) -> DeviceInfo:
     """Build and instance of DeviceInfo from the ISAPI /deviceinfo endpoint, if available, otherwise skip populating additional fields"""
     try:
         device_info = doorbell.get_device_info()
-    except SDKError:
+    except DeviceError:
         # Cannot get device info using ISAPI, fallback to empty `device_info` XML element
         device_info = ET.Element("")
 
@@ -263,7 +258,7 @@ def extract_device_info(doorbell: Doorbell) -> DeviceInfo:
     # Define the device struct
     return DeviceInfo(
         name=doorbell._config.name,
-        identifiers=doorbell._device_info.serialNumber(),
+        identifiers=doorbell.serial_identifier,
         manufacturer="Hikvision",
         model=parsed_device_info["model"],
         sw_version=parsed_device_info["firmware"],
@@ -468,12 +463,12 @@ class MQTTHandler(EventHandler):
                                 logger.warning("Unexpected ISAPI response from {}: {}", d._config.name, response)
                             poll_error_logged = False
                                 
-                        except (SDKError, json.JSONDecodeError) as err:
+                        except (DeviceError, json.JSONDecodeError) as err:
                             logger.error("Communication error with {}: {}", d._config.name, err)
                             if not poll_error_logged:
                                 poll_error_logged = True
                                 if hasattr(self, "record_activity"):
-                                    self.record_activity(d, f"Warning: Error polling call state ({format_sdk_error(err)})", level="warning")
+                                    self.record_activity(d, f"Warning: Error polling call state ({format_error(err)})", level="warning")
                         except Exception as e:
                             logger.exception("Unexpected error in polling loop: {}", e)
                             if not poll_error_logged:
@@ -609,7 +604,7 @@ class MQTTHandler(EventHandler):
         return self._call_state_versions.get(doorbell, 0)
 
     async def _publish_call_snapshot(self, doorbell: Doorbell):
-        """Shared snapshot path for a new SDK or polled incoming call."""
+        """Shared snapshot path for a new incoming call, from an event or polled."""
         try:
             from mqtt_input import get_mqtt_input
             snapshot_path = doorbell.take_snapshot()
@@ -628,7 +623,7 @@ class MQTTHandler(EventHandler):
         except Exception as err:
             logger.error("Failed to take auto-snapshot: {}", err)
             if hasattr(self, "record_activity"):
-                self.record_activity(doorbell, f"Error: Auto-snapshot failed ({format_sdk_error(err)})", level="error")
+                self.record_activity(doorbell, f"Error: Auto-snapshot failed ({format_error(err)})", level="error")
 
     def com_switch_callback(self, client, user_data: tuple[Doorbell, int], message: MQTTMessage):
         doorbell, com_id = user_data
@@ -642,9 +637,9 @@ class MQTTHandler(EventHandler):
                 case "OFF":
                     doorbell.lock_com(com_id)
 
-        except SDKError as e:
+        except DeviceError as e:
             logger.error("Failed to control COM {}, doorbell {}: {}",com_id,doorbell._config.name,e)
-            self.record_activity(doorbell, f"Error: Failed to control COM {com_id + 1} ({format_sdk_error(e)})", level="error")
+            self.record_activity(doorbell, f"Error: Failed to control COM {com_id + 1} ({format_error(e)})", level="error")
         except Exception as e:
             logger.error("Unexpected error controlling COM {}, doorbell {}",com_id,doorbell._config.name)
             self.record_activity(doorbell, f"Error: Failed to control COM {com_id + 1} ({e})", level="error")
@@ -663,22 +658,15 @@ class MQTTHandler(EventHandler):
                         attributes = {"last_unlocked": last_unlocked}
                         door_switch.set_attributes(attributes)
 
-                except SDKError as e:
+                except DeviceError as e:
                     logger.error("Failed to unlock door {}, doorbell {}: {}",door_id,doorbell._config.name, e)
-                    self.record_activity(doorbell, f"Error: Failed to unlock Door {door_id + 1} ({format_sdk_error(e)})", level="error")
+                    self.record_activity(doorbell, f"Error: Failed to unlock Door {door_id + 1} ({format_error(e)})", level="error")
                 except Exception as e:
                     logger.error("Unexpected error controlling the doorbell {}",doorbell._config.name)
                     self.record_activity(doorbell, f"Error: Failed to unlock Door {door_id + 1} ({e})", level="error")
                 
     @override
-    async def motion_detection(
-            self,
-            doorbell: Doorbell,
-            command: int,
-            device: NET_DVR_ALARMER,
-            alarm_info: NET_DVR_ALARMINFO_V30,
-            buffer_length,
-            user_pointer: c_void_p):
+    async def motion_detection(self, doorbell: Doorbell, alarm: DeviceAlarm):
         now = datetime.datetime.now()
         attributes = {'motion_detected': now.strftime("%Y-%m-%d %H:%M:%S")}
         motion_sensor = self._sensors.get(doorbell, {}).get('motion')
@@ -702,21 +690,14 @@ class MQTTHandler(EventHandler):
         self.handle_device_trigger(doorbell, metadata, "motion_detection")
 
     @override
-    async def acs_alarm(
-            self,
-            doorbell: Doorbell,
-            command: int,
-            device: NET_DVR_ALARMER,
-            alarm_info: NET_DVR_ACS_ALARM_INFO,
-            buffer_length,
-            user_pointer: c_void_p):
+    async def acs_alarm(self, doorbell: Doorbell, alarm: AccessRecord):
         
         # Extract the type of alarm as a Python enum
         try:
-            major = alarm_info.dwMajor
-            minor = alarm_info.dwMinor
-            door_id = alarm_info.struAcsEventInfo.dwDoorNo
-            employee_id = alarm_info.struAcsEventInfo.dwEmployeeNo
+            major = alarm.major
+            minor = alarm.minor
+            door_id = alarm.door or 0
+            employee_id = alarms.employee_id(alarm.employee)
             logger.debug("Access control event occured, trying to find the event for Major: {} : Minor: {}", major, minor)
             major_alarm = AcsAlarmInfoMajor(major)
             match major:
@@ -737,7 +718,7 @@ class MQTTHandler(EventHandler):
 
             match minor_alarm.name:
                 case "MINOR_LEGAL_CARD_PASS":
-                    card_no = bytes(alarm_info.struAcsEventInfo.byCardNo).split(b'\0', 1)[0].decode('utf-8', errors='ignore')
+                    card_no = alarm.card
                     privacy = doorbell._config.privacy_mode is True
                     if privacy:
                         logger.debug("Legal card pass on door {}", door_id)
@@ -786,18 +767,11 @@ class MQTTHandler(EventHandler):
             return
 
     @override
-    async def isapi_alarm(
-            self,
-            doorbell: Doorbell,
-            command: int,
-            device: NET_DVR_ALARMER,
-            alarm_info: NET_DVR_ALARM_ISAPI_INFO,
-            buffer_length,
-            user_pointer: c_void_p):
+    async def isapi_alarm(self, doorbell: Doorbell, alarm: DocumentAlarm):
         
-        if alarm_info.dwAlarmDataLen > 0:
-            alarmData = alarm_info.pAlarmData.decode('utf-8', errors='ignore')
-            data_type = "JSON" if alarm_info.byDataType == 1 else "XML"
+        alarmData = alarms.document_text(alarm)
+        if alarmData:
+            data_type = "JSON" if isinstance(alarm.event.document, dict) else "XML"
             logged_data = redact_card_numbers(alarmData) if doorbell._config.privacy_mode is True else alarmData
             logger.info(f"Isapi alarm ({data_type}) from {doorbell._config.name}: with Alarm Data: {logged_data}") 
             extra: list[str] = []
@@ -820,19 +794,12 @@ class MQTTHandler(EventHandler):
             
         else:
             # Handle empty data scenarios
-            logger.warning(f"Isapi alarm received from {doorbell._config.name} but dwAlarmDataLen is 0")
+            logger.warning(f"Isapi alarm received from {doorbell._config.name} without any data")
 
     @override
-    async def video_intercom_event(
-            self,
-            doorbell: Doorbell,
-            command: int,
-            device: NET_DVR_ALARMER,
-            alarm_info: NET_DVR_VIDEO_INTERCOM_EVENT,
-            buffer_length,
-            user_pointer: c_void_p):
+    async def video_intercom_event(self, doorbell: Doorbell, event: IntercomRecord):
 
-        async def update_door_entities(door_id: str, control_source: str, control_source_decoded: str, unlock_name: str, card_user_id: int, user_name: Optional[str] = None):
+        async def update_door_entities(door_id: str, control_source: str, control_source_decoded: str, unlock_name: str, user_name: Optional[str] = None):
             """
             Helper function to update the sensor and device trigger of a given door
             """
@@ -844,7 +811,7 @@ class MQTTHandler(EventHandler):
             last_unlocked = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             attributes: dict[str, Any] = {
                 'unlock_type': unlock_name,
-                'card_user_id': card_user_id,
+                'card_user_id': CARD_USER_ID,
                 'last_unlocked': last_unlocked,
             }
             if not privacy:
@@ -872,23 +839,23 @@ class MQTTHandler(EventHandler):
             
         # Extract the type of event as a Python enum
         try:
-            event_type = VideoInterComEventType(alarm_info.byEventType)
+            event_type = VideoInterComEventType(event.code)
         except ValueError:
-            logger.warning("Received unknown Event type: {}", alarm_info.byEventType)
+            logger.warning("Received unknown Event type: {}", event.code)
             return
         
-        picture = getattr(alarm_info, 'picture', None)
-        if isinstance(picture, bytes) and doorbell._config.event_snapshot is True:
+        picture = event.picture
+        if picture is not None and doorbell._config.event_snapshot is True:
             logger.debug("Event picture of {} bytes received for event {} on {}", len(picture), event_type.name.lower(), doorbell._config.name)
             self._publish_event_picture(doorbell, picture)
 
         match event_type:
             case VideoInterComEventType.UNLOCK_LOG:
-                door_id = alarm_info.uEventInfo.struUnlockRecord.wLockID
-                control_source = alarm_info.uEventInfo.struUnlockRecord.controlSource()
-                control_source_decoded = alarm_info.uEventInfo.struUnlockRecord.controlSource_decoded()
-                unlock_type = alarm_info.uEventInfo.struUnlockRecord.byUnlockType
-                card_user_id = alarm_info.uEventInfo.struUnlockRecord.dwCardUserID
+                # aiohikvision counts the doors from 1, the entities from 0
+                door_id = (event.door or 1) - 1
+                control_source = alarms.control_source(event.source)
+                control_source_decoded = event.source.strip()
+                unlock_type = event.method or 0
 
                 try:
                     unlock_name = UnlockType(unlock_type).name
@@ -906,12 +873,11 @@ class MQTTHandler(EventHandler):
                         employee_no = control_source_decoded
                 user_name = doorbell.get_user_name(employee_no) if employee_no else None
 
-                # card_number = alarm_info.uEventInfo.struAuthInfo.cardNo()
                 # Name of the entity inside the dict array containing all the sensors
                 entity_id = f'door_{door_id}'
                 # Extract the sensor entity from the dict and cast to know type
                 door_sensor = cast(Switch, self._sensors[doorbell].get(entity_id))
-                # If the SDK returns a lock ID that is not starting from 0, 
+                # If the device gives a lock ID that is not starting from 0, 
                 # we don't know what switch to update in HA -> trigger both of them
                 # Make sure the switch is back in "OFF" position in case it was trigger by the switch
                 if not door_sensor:
@@ -919,12 +885,12 @@ class MQTTHandler(EventHandler):
                     # logger.debug("Changing switches back to OFF position")
                     num_doors = doorbell.get_num_outputs()
                     for door_id in range(num_doors):
-                        await update_door_entities(door_id, control_source, control_source_decoded, unlock_name, card_user_id, user_name)
+                        await update_door_entities(door_id, control_source, control_source_decoded, unlock_name, user_name)
                     return
-                await update_door_entities(door_id, control_source, control_source_decoded, unlock_name, card_user_id, user_name)
+                await update_door_entities(door_id, control_source, control_source_decoded, unlock_name, user_name)
 
             case VideoInterComEventType.ILLEGAL_CARD_SWIPING_EVENT:
-                control_source = alarm_info.uEventInfo.struUnlockRecord.controlSource()
+                control_source = alarms.illegal_card_source(event.source)
                 privacy = doorbell._config.privacy_mode is True
                 attributes = {} if privacy else {
                     'control_source': control_source,
@@ -939,7 +905,7 @@ class MQTTHandler(EventHandler):
                 self.handle_device_trigger(doorbell, trigger, "video_intercom_event")
 
             case VideoInterComEventType.MAGNETIC_DOOR_STATUS:
-                door_id = alarm_info.uEventInfo.struUnlockRecord.wLockID
+                door_id = (event.door or 1) - 1
                 logger.info("Magnetic door event detected on door {}", door_id + 1)
                 attributes = {
                     'door_id': door_id + 1,
@@ -965,40 +931,28 @@ class MQTTHandler(EventHandler):
             mqtt_input.publish_image(doorbell, picture)
 
     @override
-    async def video_intercom_alarm(
-            self,
-            doorbell: Doorbell,
-            command: int,
-            device: NET_DVR_ALARMER,
-            alarm_info: NET_DVR_VIDEO_INTERCOM_ALARM,
-            buffer_length,
-            user_pointer: c_void_p):
+    async def video_intercom_alarm(self, doorbell: Doorbell, alarm: IntercomNotice):
         
         # if not doorbell._type is DeviceType.INDOOR:
         call_sensor = cast(Sensor, self._sensors[doorbell]['call'])
 
         # Extract the type of alarm as a Python enum
         try:
-            alarm_type = VideoInterComAlarmType(alarm_info.byAlarmType)
+            alarm_type = VideoInterComAlarmType(alarm.code)
         except ValueError:
-            logger.warning("Received unknown alarm type: {}", alarm_info.byAlarmType)
+            logger.warning("Received unknown alarm type: {}", alarm.code)
             return
         
         match alarm_type:
             case VideoInterComAlarmType.DOORBELL_RINGING:
-                try:
-                    raw_bytes = bytes(alarm_info.byDevNumber)
-                    dev_number = raw_bytes.split(b'\x00')[0].decode('utf-8')
-                except (UnicodeDecodeError, AttributeError, ValueError) as e:
-                    dev_number = "unknown_device"
-                    logger.error(f"Error decoding device numbers: {e}")
+                dev_number = alarm.station
                 logger.info("Doorbell ringing, button press from button: {}, updating sensor", dev_number)
                 logger.debug("Doorbell updating sensor {}", call_sensor)
                 attributes = {
                     'device_number': dev_number,   
                 }
                 call_sensor.set_attributes(attributes)
-                ring_msg = f"Doorbell ringing (device {dev_number})" if dev_number and dev_number != "unknown_device" else "Doorbell ringing"
+                ring_msg = f"Doorbell ringing (device {dev_number})" if dev_number else "Doorbell ringing"
                 self.record_activity(doorbell, ring_msg, level="info", details=attributes)
                 state_version = self._set_call_state(doorbell, 'ringing')
 
@@ -1017,9 +971,8 @@ class MQTTHandler(EventHandler):
                 # Put sensor back to idle
                 self._set_call_state(doorbell, 'idle')
             case VideoInterComAlarmType.ZONE_ALARM:
-                #zone_name = str(alarm_info.uAlarmInfo.struZoneAlarm.byZoneName,'UTF-8')
-                zone_type_id = alarm_info.uAlarmInfo.struZoneAlarm.byZoneType
-                zone_number = alarm_info.uAlarmInfo.struZoneAlarm.dwZonendex
+                zone_type_id = alarm.zone_type or 0
+                zone_number = (alarm.zone or 1) - 1
                 match zone_type_id:
                     case 0:
                         zone_type= "Panic button"
@@ -1044,12 +997,12 @@ class MQTTHandler(EventHandler):
                 self.handle_device_trigger(doorbell, trigger, "video_intercom_alarm")
             case VideoInterComAlarmType.DOOR_NOT_OPEN | VideoInterComAlarmType.DOOR_NOT_CLOSED:
                 # Get information about the door that caused this alarm
-                door_id = alarm_info.wLockID
-                logger.info("Alarm {} detected on door {}", alarm_info.uAlarmInfo, door_id)
+                door_id = (alarm.door or 1) - 1
+                logger.info("Alarm {} detected on door {}", alarm_type.name.lower(), door_id + 1)
                 
                 # Create the key to extract the entity from the `sensors` dict, depending on the alarm type
                 # use `subtype` to display doors starting from index 1 in the UI
-                if alarm_info.byAlarmType == VIDEO_INTERCOM_ALARM_ALARMTYPE_DOOR_NOT_OPEN:
+                if alarm_type is VideoInterComAlarmType.DOOR_NOT_OPEN:
                     trigger = DeviceTriggerMetadata(name=f"door_not_open_{door_id}", type="not open", subtype=f"Door {door_id+1}")
                     self.record_activity(doorbell, f"Door {door_id + 1} alarm: not open", level="warning")
                 else:
@@ -1060,7 +1013,7 @@ class MQTTHandler(EventHandler):
                 
             case VideoInterComAlarmType.DOOR_OPEN_BY_EXTERNAL_FORCE:
                 # Get information about the door that caused this alarm
-                door_id = alarm_info.wLockID
+                door_id = (alarm.door or 1) - 1
                 logger.info("External force detected on door {}", door_id + 1)
                 attributes = {
                     'door_id': door_id + 1,
@@ -1081,14 +1034,7 @@ class MQTTHandler(EventHandler):
                 self.handle_device_trigger(doorbell, meta, "video_intercom_alarm")
 
     @override
-    async def unhandled_event(
-            self,
-            doorbell: Doorbell,
-            command: int,
-            device: NET_DVR_ALARMER,
-            alarm_info_pointer,
-            buffer_length,
-            user_pointer: c_void_p):
+    async def unhandled_event(self, doorbell: Doorbell, alarm: PortAlarm):
         logger.warning("Unknown event from {}", doorbell._config.name)
 
     def handle_device_trigger(self, doorbell: Doorbell, trigger: DeviceTriggerMetadata, category: Optional[str] = None):

@@ -1,6 +1,8 @@
 # Development guide
 
-The current setup only works for x86/x64 system due to the HikVision SDK native libraries used, and has been tested on a Linux OS (Linux Mint).
+The current setup has been tested on a Linux OS (Linux Mint). There are no native libraries to install: it works on any architecture that runs Python.
+
+The doorbells are reached with [aiohikvision](https://github.com/webysther/aio-hikvision), over their port 8000: `src/intercom.py` talks to one, `src/event.py` hands its alarms to the event handlers, and `src/alarms.py` writes their values as the automations of the users know them.
 
 ## Requirements
 

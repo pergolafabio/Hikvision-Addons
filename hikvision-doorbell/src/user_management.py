@@ -17,7 +17,7 @@ from paho.mqtt.client import MQTT_ERR_SUCCESS, MQTTMessage
 
 from doorbell import Doorbell, sanitize_doorbell_name
 from mqtt import _register_reconnect_handler, get_mqtt_settings
-from sdk.utils import SDKError
+from errors import DeviceError
 
 URL_PASSWORD_STATUS = "/ISAPI/VideoIntercom/PrivilegePasswordStatus"
 URL_PASSWORD_CAPABILITIES = "/ISAPI/VideoIntercom/PrivilegePasswordCfg/capabilities?format=json"
@@ -279,7 +279,7 @@ class UserManager:
         try:
             response = doorbell._call_isapi("GET", URL_CAPABILITIES)
             data = json.loads(response) if response and response.strip() else {}
-        except (SDKError, ValueError) as err:
+        except (DeviceError, ValueError) as err:
             logger.info("User management is not available on {}: {}", doorbell._config.name, err)
             return False
         supported = bool(data) and data.get("statusCode", 1) == 1
@@ -293,7 +293,7 @@ class UserManager:
         try:
             response = doorbell._call_isapi("GET", URL_PASSWORD_STATUS)
             root = ET.fromstring(response) if response and response.strip() else None
-        except (SDKError, ET.ParseError) as err:
+        except (DeviceError, ET.ParseError) as err:
             logger.info("Door password management is not available on {}: {}", doorbell._config.name, err)
             return False
         if root is None:
@@ -523,7 +523,7 @@ class UserManager:
                     message = result or "OK"
                     logger.info("User management on {}: {}", self._doorbell._config.name, message)
                     self._set_result(message, sensor)
-                except (SDKError, UserManagementError, ValueError) as err:
+                except (DeviceError, UserManagementError, ValueError) as err:
                     logger.error("User management error on {}: {}", self._doorbell._config.name, err)
                     self._set_result(f"Error: {err}", sensor)
                 except Exception as err:
@@ -601,7 +601,7 @@ class UserManager:
         """Show which door password slots are configured; password values are not returned by the device"""
         try:
             root = ET.fromstring(self._doorbell._call_isapi("GET", URL_PASSWORD_STATUS))
-        except (SDKError, ET.ParseError) as err:
+        except (DeviceError, ET.ParseError) as err:
             logger.warning("Unable to read the door password status of {}: {}", self._doorbell._config.name, err)
             raise UserManagementError("Unable to read door password status") from err
         configured = {}

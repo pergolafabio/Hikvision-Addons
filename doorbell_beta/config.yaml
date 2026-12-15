@@ -29,10 +29,8 @@ options:
       privacy_mode: false
       scenes: false
       online_sensor: false
-      aiohikvision: false
   system:
     log_level: INFO
-    sdk_log_level: NONE
   mqtt: {}
 
 # Schema for the options above
@@ -49,13 +47,11 @@ schema:
       privacy_mode: "bool?"
       scenes: "bool?"
       online_sensor: "bool?"
-      aiohikvision: "bool?"
       call_state_poll: "int?"
       scene_state_poll: "int?"
       alarm_state_poll: "int?"
   system:
     log_level: match(^ERROR|WARNING|INFO|DEBUG$)
-    sdk_log_level: match(^NONE|ERROR|INFO|DEBUG$)?
   mqtt:
     host: "str?"
     port: "int?"

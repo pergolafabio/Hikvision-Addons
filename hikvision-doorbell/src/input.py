@@ -6,7 +6,7 @@ from typing import Callable
 from loguru import logger
 
 from doorbell import Doorbell, Registry
-from sdk.utils import SDKError
+from errors import DeviceError
 from mqtt_input import get_mqtt_input
 
 
@@ -41,7 +41,7 @@ class InputReader():
             logger.debug("Received: {}", command_sanitized)
             try:
                 self.execute_command(command_sanitized)
-            except SDKError as e:
+            except DeviceError as e:
                 logger.error(f"Command failed: {e.args}")
 
     def _send_callsignal(self, doorbell: Doorbell, command: str):

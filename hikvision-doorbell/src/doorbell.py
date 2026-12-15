@@ -1,21 +1,21 @@
-from ctypes import CDLL, CFUNCTYPE, POINTER, byref, memset, memmove, c_byte, c_char, c_char_p, c_ulong, c_int, c_uint, c_void_p, c_long, create_string_buffer, pointer, sizeof, cast
 from enum import IntEnum
 import re
 import unicodedata
 import json
 import os
 import stat
+import threading
 import requests
 from requests.auth import HTTPDigestAuth
-from datetime import datetime, time
+from datetime import datetime
 import time
 from typing import Any, Callable, Optional
 from loguru import logger
 from config import AppConfig
-from isapi import IsapiClient
-from sdk.hcnetsdk import BOOL, BYTE, DWORD, NET_DVR_VIDEO_INTERCOM_RELATEDEV_CFG, NET_DVR_CALL_STATUS, NET_DVR_JPEGPARA, NET_DVR_VIDEO_CALL_COND, NET_DVR_CLIENTINFO, NET_DVR_VIDEO_CALL_PARAM, NET_DVR_CONTROL_GATEWAY, NET_DVR_DEVICEINFO_V30, NET_DVR_SETUPALARM_PARAM_V50, NET_DVR_VIDEO_INTERCOM_DEVICEID_CFG,  DeviceAbilityType
-from sdk.utils import SDKError, call_ISAPI
-from sdk.hcnetsdk import NET_DVR_NOTICE_DATA, NET_DVR_SEND_NOTICE_DATA, NET_DVR_TIME_EX, MAX_NOTICE_IMAGE_BYTES
+from aiohikvision.sdk.alarm_frames import PortAlarm
+from intercom import IntercomClient
+from alarms import serial_identifier
+from errors import DeviceError, ErrorNumber
 import xml.etree.ElementTree as ET
 
 class DeviceType(IntEnum):
@@ -39,8 +39,11 @@ class DeviceType(IntEnum):
     HD = 31
     AccessControlTerminal = 861
 
-import re
-import unicodedata
+# The largest JPEG an indoor station takes in a notice
+MAX_NOTICE_IMAGE_BYTES = 512 * 1024
+
+# What the two codecs of a device are called by ffmpeg
+FFMPEG_CODECS = {"G.711ulaw": "pcm_mulaw", "G.711alaw": "pcm_alaw"}
 
 def sanitize_doorbell_name(doorbell_name: str) -> str:
     if not doorbell_name:
@@ -55,34 +58,30 @@ class Doorbell():
     """A doorbell device.
 
     This object manages a connection with the Hikvision door station.
-    Call `authenticate` to login in the device, then `setup_alarm` to configure the doorbell to stream back events.
+    Call `authenticate` to login in the device, then `listen` to receive its events.
 
     Call `logout` when you want to stop receiving events.
     """
-    user_id: int
-    '''Provided by the SDK after login'''
+    _client: Optional[IntercomClient] = None
+    '''The connection to the device; None only when the doorbell could not be created'''
     _id: int
     '''Used internally to distinguish between multiple doorbells'''
     _type: DeviceType
-    _device_info: NET_DVR_DEVICEINFO_V30
-    '''Populated after authenticate method is invoked'''
+    serial_identifier: str
+    '''The serial number as the MQTT identifiers have it. Populated after authenticate method is invoked'''
     _previouse_audio_out_volume: str
     '''Used to unmute the doorbell by changing the audio out volume from 0 to the previouse value '''
 
-    def __init__(self, id: int, config: AppConfig.Doorbell, sdk: CDLL):
+    def __init__(self, id: int, config: AppConfig.Doorbell):
         """
         Parameters:
             id: ID used internally to reference to this doorbell
         """
         logger.debug("Setting up doorbell: {}", config.name)
-        self._sdk = sdk
         self._config = config
         self._id = id
         self._previouse_audio_out_volume = "5"
-        self._isapi: Optional[IsapiClient] = None
-        if getattr(config, "aiohikvision", False):
-            self._isapi = IsapiClient(config.ip, config.port or 8000, config.username, config.password,
-                                      redact_cards=bool(getattr(config, "privacy_mode", False)))
+        self._client = self._make_client(config.ip)
 
         '''
         # Add these for SIP chime functionality
@@ -91,59 +90,39 @@ class Doorbell():
         self.sip_sock.bind(("", 0)) # Bind to OS-assigned port
         '''
         
+    def _make_client(self, ip: str) -> IntercomClient:
+        """Return a connection to a device that has the account of this one"""
+        return IntercomClient(ip, self._config.port or 8000, self._config.username, self._config.password,
+                              redact_cards=bool(getattr(self._config, "privacy_mode", False)))
+
     def authenticate(self):
         '''Authenticate with the remote doorbell'''
         logger.debug("Logging into doorbell")
-        self._device_info = NET_DVR_DEVICEINFO_V30()
-        self.user_id = self._sdk.NET_DVR_Login_V30(
-            bytes(self._config.ip, 'utf8'),
-            self._config.port,
-            bytes(self._config.username, 'utf8'),
-            bytes(self._config.password, 'utf8'),
-            self._device_info
-        )
-        if self.user_id < 0:
-            raise SDKError(self._sdk, f"Error while logging into {self._config.name}")
+        identity = self._client.identity()
+        if identity is None:
+            raise RuntimeError(f"{self._config.name} did not say what device it is")
+        self.serial_identifier = serial_identifier(identity.serial)
 
         try:
-            self._type = DeviceType(self._device_info.wDevType)
+            self._type = DeviceType(identity.type_number)
         except KeyError:
-            logger.warning("Unknown device type: {}", self._device_info.wDevType)
+            logger.warning("Unknown device type: {}", identity.type_number)
 
-        logger.debug("Login returned user ID: {}", self.user_id)
-        logger.debug("Doorbell serial number: {}, device type: {}",
-                     self._device_info.serialNumber(), self._type.name)
+        logger.debug("Doorbell serial number: {}, device type: {}", self.serial_identifier, self._type.name)
         logger.info("Connected to doorbell: {} type: {}", self._config.name, self._type.name)
 
-    def setup_alarm(self):
-        '''Receive events from the doorbell. authenticate() must be called first.'''
+    def listen(self, on_alarm: Callable[[PortAlarm], None], on_connection: Callable[[bool], None]):
+        """Receive events from the doorbell. authenticate() must be called first.
 
-        alarm_param = NET_DVR_SETUPALARM_PARAM_V50()
-        alarm_param.dwSize = sizeof(NET_DVR_SETUPALARM_PARAM_V50)
-        alarm_param.byLevel = 1
-        alarm_param.byAlarmInfoType = 1
-        alarm_param.byFaceAlarmDetection = 1
-        alarm_param.byDeployType = 1
-        # This flips bit 1 to 0, telling the doorbell NOT to send the backlog.
-        alarm_param.bySupport = alarm_param.bySupport & ~0x02
-
-        logger.debug("Arming the device via SDK")
-        alarm_handle = self._sdk.NET_DVR_SetupAlarmChan_V50(
-            self.user_id, alarm_param, None, 0)
-        if alarm_handle < 0:
-            raise SDKError(self._sdk, f"Error while listening to events in {self._config.name}")
-
-    def close_isapi(self):
-        """End the session of the ISAPI requests on the device, when they do not go through the SDK"""
-        isapi = getattr(self, "_isapi", None)
-        if isapi is not None:
-            isapi.close()
+        See `IntercomClient.listen`: both are called in another thread.
+        """
+        logger.debug("Listening to the events of {}", self._config.name)
+        self._client.listen(on_alarm, on_connection)
 
     def logout(self):
-        self.close_isapi()
-        logout_result = self._sdk.NET_DVR_Logout_V30(self.user_id)
-        if not logout_result:
-            logger.debug("SDK logout result {}", logout_result)
+        """Stop the events and end the session on the device"""
+        if self._client is not None:
+            self._client.close()
 
     def unlock_com(self, com_id: int):
 
@@ -153,11 +132,7 @@ class Doorbell():
                 "switch": "open"
             }
         }
-        try:
-            self._call_isapi("PUT", url, json.dumps(requestBody))
-        except SDKError as err:
-            # If error code is 10 (NET_DVR_NETWORK_RECV_TIMEOUT) suppress it,
-            raise err
+        self._call_isapi("PUT", url, json.dumps(requestBody))
         logger.info(" Com {} unlocked by ISAPI", com_id +1)
 
     def lock_com(self, com_id: int):
@@ -168,146 +143,40 @@ class Doorbell():
                 "switch": "close"
             }
         }
-        try:
-            self._call_isapi("PUT", url, json.dumps(requestBody))
-        except SDKError as err:
-            # If error code is 10 (NET_DVR_NETWORK_RECV_TIMEOUT) suppress it,
-            raise err
+        self._call_isapi("PUT", url, json.dumps(requestBody))
         logger.info(" Com {} locked by ISAPI", com_id +1)
 
     def unlock_door(self, lock_id: int):
-        if not self._type is DeviceType.INDOOR:
-            """ Unlock the specified door using the SKD NET_DVR_RemoteControl.
-            If that fails, fallback to ISAPI `/ISAPI/AccessControl/RemoteControl/door/`.
-
-            See #83
-            """
-            gw = NET_DVR_CONTROL_GATEWAY()
-            gw.dwSize = sizeof(NET_DVR_CONTROL_GATEWAY)
-            gw.dwGatewayIndex = 1
-            gw.byCommand = 1  # opening command
-            gw.byLockType = 0  # this is normal lock not smart lock
-            gw.wLockID = lock_id  # door ID
-            gw.byControlSrc = (c_byte * 32)(*[97, 98, 99, 100])  # anything will do but can't be empty
-            gw.byControlType = 1
-
-            result = self._sdk.NET_DVR_RemoteControl(self.user_id, 16009, byref(gw), gw.dwSize)
-            if not result:
-                # SDK failed, try via ISAPI
-                url = "/ISAPI/AccessControl/RemoteControl/door/" + str(lock_id+1)
-                requestBody = "<RemoteControlDoor><cmd>open</cmd></RemoteControlDoor>"
-
-                logger.debug("NET_DVR_RemoteControl failed with code {}, trying ISAPI", self._sdk.NET_DVR_GetLastError())
-                self._call_isapi("PUT", url, requestBody)
+        if self._type is not DeviceType.INDOOR:
+            # See #83
+            try:
+                self._client.open_door(lock_id)
+            except DeviceError as err:
+                logger.debug("Opening the door failed: {}, trying ISAPI", err)
+                self._call_isapi("PUT", f"/ISAPI/AccessControl/RemoteControl/door/{lock_id+1}",
+                                 "<RemoteControlDoor><cmd>open</cmd></RemoteControlDoor>")
         else:
                 # ISAPI command for indoor
             url = "/ISAPI/AccessControl/RemoteControl/door/" + str(lock_id+1)
             requestBody = "<RemoteControlDoor><channelNo>1</channelNo><cmd>open</cmd><controlType>monitor</controlType></RemoteControlDoor>"
 
-            logger.debug("NET_DVR_RemoteControl failed with code {}, trying ISAPI", self._sdk.NET_DVR_GetLastError())
+            logger.debug("Opening door {} of the indoor station via ISAPI", lock_id + 1)
             self._call_isapi("PUT", url, requestBody)
 
-        logger.info(" Door {} unlocked by SDK", lock_id + 1)
+        logger.info(" Door {} unlocked", lock_id + 1)
 
     def get_outdoor_ip(self) -> Optional[str]:
-            """
-            Retrieves the IP address of the linked Main Door Station.
-            Command: 16006 (NET_DVR_GET_VIDEO_INTERCOM_RELATEDEV_CFG)
-            """
-
-            # 1. Initialize the structure
-            config_struct = NET_DVR_VIDEO_INTERCOM_RELATEDEV_CFG()
-            config_struct.dwSize = sizeof(NET_DVR_VIDEO_INTERCOM_RELATEDEV_CFG)
-            lp_returned = c_ulong(0)
-            
-            # Command 16006: Related Device Config
-            # Channel 0xFFFFFFFF: Required for this command
-            result = self._sdk.NET_DVR_GetDVRConfig(
-                self.user_id,
-                16006, 
-                0xFFFFFFFF,
-                byref(config_struct),
-                sizeof(config_struct),
-                byref(lp_returned)
-            )
-
-            if not result:
-                error_code = self._sdk.NET_DVR_GetLastError()
-                logger.error("Failed to get intercom config. Error: {}", error_code)
-                return None
-
-            if config_struct.dwNum == 0:
-                logger.warning("No related devices found for {}", self._config.name)
-                return None
-
-            # For an Indoor Station, we usually want the 'struOutdoorUnit' (Main Door Station)
-            try:
-                # Access the first linked device in the union
-                raw_ip = config_struct.struuRelatedDev[0].struIndoorUnit.struOutdoorUnit.sIpV4
-                ip_address = raw_ip.decode('ascii').strip('\x00')
-                
-                if not ip_address:
-                    # Fallback: check the OutdoorUnit view of the union
-                    raw_ip = config_struct.struuRelatedDev[0].struOutdoorUnit.struMainOutdoorUnit.sIpV4
-                    ip_address = raw_ip.decode('ascii').strip('\x00')
-
-                if ip_address:
-                    logger.info("Found linked Door Station IP: {}", ip_address)
-                    return ip_address
-                
-                return None
-            except Exception as e:
-                logger.error("Error parsing IP from related device union: {}", e)
-                return None
-    '''
-    def get_intercom_sip_id(self) -> Optional[str]:
-            """
-            Retrieves the Video Intercom Device ID configuration and 
-            generates the SIP number for Indoor Stations.
-            """
-            config_struct = NET_DVR_VIDEO_INTERCOM_DEVICEID_CFG()
-            config_struct.dwSize = sizeof(config_struct)
-            lp_returned = c_ulong(0)
-
-            result = self._sdk.NET_DVR_GetDVRConfig(
-                self.user_id,
-                16001,
-                0,
-                byref(config_struct),
-                sizeof(config_struct),
-                byref(lp_returned)
-            )
-
-            if not result:
-                logger.error("Failed to get Video Intercom Device ID. Error: {}", self._sdk.NET_DVR_GetLastError())
-                return None
-
-            # Ensure we are only processing Indoor Stations (Type 3)
-            if config_struct.byUnitType != 3:
-                logger.warning("Device is not an Indoor Station (Type: {})", config_struct.byUnitType)
-                return None
-
-            unit = config_struct.uVideoIntercomUnit.struIndoorUnit
-            dev_idx = unit.wDevIndex
-
-            # Generate SIP number based on device_index rules
-            if dev_idx == 0:
-                sip_number = "10010110001"
-            else:
-                # Generates format like 10000000001, 10000000002, etc.
-                sip_number = f"1000000000{dev_idx}"
-
-            data = {
-                "type": "Indoor",
-                "floor": unit.wFloorNumber,
-                "room": unit.wRoomNumber,
-                "device_index": dev_idx,
-                "sip_number": sip_number
-            }
-
-            logger.debug("Indoor Station Data: {}", data)
-            return sip_number
-    '''
+        """Retrieve the IP address of the linked Main Door Station"""
+        try:
+            ip_address = self._client.linked_door_station()
+        except DeviceError as err:
+            logger.error("Failed to get intercom config. Error: {}", err)
+            return None
+        if ip_address is None:
+            logger.warning("No related devices found for {}", self._config.name)
+            return None
+        logger.info("Found linked Door Station IP: {}", ip_address)
+        return ip_address
 
     def take_snapshot(self):
 
@@ -357,93 +226,27 @@ class Doorbell():
             return filename
         # --- ISAPI HTTP BLOCK END ---
 
-        target_user_id = self.user_id
-        temp_user_id = -1
+        return self._take_snapshot_on_port_8000(target_ip)
 
+    def _take_snapshot_on_port_8000(self, target_ip: Optional[str]) -> Optional[str]:
+        """Take the snapshot through port 8000; `target_ip` is the station that has the camera"""
+        if not target_ip:
+            logger.error("Could not find linked outdoor IP for {}", self._config.name)
+            return None
+        is_linked_station = target_ip != self._config.ip
+        camera = self._make_client(target_ip) if is_linked_station else self._client
         try:
-            # Step 1: Handle Indoor logic by logging into the linked Outdoor station
-            if self._type == DeviceType.INDOOR:
-                logger.info("Indoor station detected, fetching linked Outdoor IP for snapshot...")
-                outdoor_ip = self.get_outdoor_ip()
-                
-                if not outdoor_ip:
-                    logger.error("Could not find linked outdoor IP for {}", self._config.name)
-                    return None
-                
-                # Create a temporary session for the outdoor station
-                device_info = NET_DVR_DEVICEINFO_V30()
-                temp_user_id = self._sdk.NET_DVR_Login_V30(
-                    bytes(outdoor_ip, 'utf8'),
-                    self._config.port,
-                    bytes(self._config.username, 'utf8'),
-                    bytes(self._config.password, 'utf8'),
-                    device_info
-                )
-
-                if temp_user_id < 0:
-                    logger.error("Failed to login to linked Outdoor station at {} Error {}", outdoor_ip, self._sdk.NET_DVR_GetLastError())
-                    return None
-                
-                target_user_id = temp_user_id
-                logger.debug("Temporary session established (ID: {}) for IP: {}", target_user_id, outdoor_ip)
-            else:
-                logger.debug("Direct snapshot for device type: {}", self._type.name)
-
-            # Step 2: Capture Logic
-            priority_channels = [1, 101]
-            param_combinations = [
-                (0xFF, 2, 2*1024*1024), # Try Max resolution first with a 2MB buffer
-                (16, 2, 1024*1024)    # Fallback to 720p if Max fails
-            ]
-
-            
-            filename = None
-            for channel in priority_channels:
-                if filename: 
-                    break
-
-                # NET_DVR_JPEGPARA Capture if ISAPI fails
-                for pic_size, quality, buffer_size in param_combinations:
-                    try:
-                        logger.debug("Trying parameters {} on channel {}", (pic_size, quality, buffer_size), channel)
-                        jpeg_para = NET_DVR_JPEGPARA()
-                        jpeg_para.wPicSize = pic_size
-                        jpeg_para.wPicQuality = quality
-                        buffer = create_string_buffer(buffer_size)
-                        size = c_ulong(0)
-                        
-                        result = self._sdk.NET_DVR_CaptureJPEGPicture_NEW(
-                            target_user_id, 
-                            channel,
-                            byref(jpeg_para),
-                            buffer,
-                            buffer_size,
-                            byref(size)
-                        )
-                        
-                        if result and size.value > 100:
-                            image_data = buffer.raw[:size.value]
-                            if image_data.startswith(b'\xff\xd8'):
-                                filename = self._save_snapshot_result(image_data)
-                                break 
-                    except Exception as e:
-                        logger.debug("Capture attempt failed on channel {}: {}", channel, e)
-                    if filename: break
-
-            if filename:
-                # Notify MQTT input to update image (if MQTT is set up)
-                self._notify_snapshot_update(filename)
-
-            return filename
-            
-        except Exception as e:
-            logger.error("Exception in take_snapshot: {}", e)
+            picture = camera.picture()
+        except DeviceError as err:
+            logger.error("Failed to take a snapshot of {}: {}", self._config.name, err)
             return None
         finally:
-            # Step 3: Cleanup temporary session if it was created
-            if temp_user_id >= 0:
-                logger.debug("Logging out of temporary session {}", temp_user_id)
-                self._sdk.NET_DVR_Logout_V30(temp_user_id)
+            if is_linked_station:
+                camera.close()
+        filename = self._save_snapshot_result(picture)
+        if filename:
+            self._notify_snapshot_update(filename)
+        return filename
 
     def _notify_snapshot_update(self, filename: str):
         """Notify that a new snapshot was taken"""
@@ -470,245 +273,35 @@ class Doorbell():
             logger.error(f"Failed to save snapshot: {e}")
 
     def callsignal(self, cmd_type: int):
-        """ Answer the specified door using the NET_DVR_VIDEO_CALL_PARAM.
+        """ Send a signal about the call the device is in.
             command type: 0- Request call, 1- cancel call, 2- answer the call, 3- refuse the call, 4- called timeout, 5- end the call, 6- the device is busy, 7- the device is busy. 
         """
-        gw = NET_DVR_VIDEO_CALL_PARAM()
-        gw.dwSize = sizeof(NET_DVR_VIDEO_CALL_PARAM)
-        gw.dwCmdType = cmd_type
-        #gw.wUnitNumber = 1
-        gw.byRes = (c_byte * 115)()
-
-        result = self._sdk.NET_DVR_SetDVRConfig(self.user_id, 16036, 1, byref(gw),255)
-        if not result:
-            raise SDKError(self._sdk, "Error while calling NET_DVR_VIDEO_CALL_PARAM")
-        logger.info("Callsignal {} sended with SDK", cmd_type)
-
-    def video_call_signal_process(self,dwDataType,pRecvDataBuffer,dwBufSize,pUserData):
-
-        # STATUS
-        if dwDataType == 0:
-            if pRecvDataBuffer:
-                try:
-                    status = cast(pRecvDataBuffer,POINTER(DWORD)).contents.value
-                    logger.info("STATUS VALUE: {}", status)
-                except Exception as e:
-                    logger.error("Error reading status: {}", e)
-            else:
-                logger.warning("STATUS: pRecvDataBuffer is NULL")
-
-        # DATA
-        elif dwDataType == 2:
-            if pRecvDataBuffer:
-                try:
-                    # Try to cast to our structure
-                    param = cast(pRecvDataBuffer, POINTER(NET_DVR_VIDEO_CALL_PARAM)).contents
-
-                    messages = {
-                        1: "Call cancelled",
-                        3: "Call refused",
-                        4: "Ring timeout",
-                        6: "Other party busy",
-                    }
-
-                    if param.dwCmdType == 0:
-                        logger.debug("*** THIS IS THE RING SIGNAL ***")
-                    elif param.dwCmdType == 2:
-                        logger.debug("Call answered signal received. Checking for custom call label audio...")
-                        time.sleep(0.5)
-                        self.start_voice_talk()
-                        '''
-                        # Read from the doorbell object
-                        audio_path = getattr(self, '_custom_call_label', None)
-                        
-                        if audio_path and str(audio_path).strip():
-                            clean_path = str(audio_path).strip()
-                            logger.info("Using custom call label audio path: {}", clean_path)
-                            self.start_voice_talk(audio_file_path=clean_path)
-                        else:
-                            logger.info("No custom call label text found. Just starting audio playback.")
-                            self.start_voice_talk()
-                        '''
-                    elif param.dwCmdType == 5:
-                        logger.debug("Call ended signal received.")
-                        time.sleep(1)
-                        self.stop_voice_talk()
-                        time.sleep(1)
-                        self.stop_call_to_device()
-                    elif param.dwCmdType in messages:
-                        logger.debug(messages[param.dwCmdType])
-                        self.stop_call_to_device()
-                    else:
-                        logger.debug("Unknown CMD: {}", param.dwCmdType)
-                        
-                except Exception as e:
-                    logger.error("Error parsing DATA structure: {}", e)
-                    # Try to read raw bytes to see what we got
-                    try:
-                        if dwBufSize > 0 and dwBufSize <= 1024:
-                            raw = bytearray(dwBufSize)
-                            memmove(raw, pRecvDataBuffer, dwBufSize)
-                            logger.debug("Raw bytes (first 4 bytes as DWORD): {}", int.from_bytes(raw[:4], 'little') if len(raw) >= 4 else "too short")
-                    except Exception as e2:
-                        logger.error("Could not read raw bytes: {}", e2)
-            else:
-                logger.warning("DATA: pRecvDataBuffer is NULL")
-        else:
-            logger.debug("Unknown dwDataType: {} (not 0 or 2)", dwDataType)
+        self._client.send_call_signal(cmd_type)
+        logger.info("Callsignal {} sent", cmd_type)
 
     def send_call_to_device(self,floor=1,room=1,building=1,unit=1,dev_index=0):
 
-        try:
-            if hasattr(self, 'config_handle'):
-                logger.debug("cleaning up call sessions")
-                self._sdk.NET_DVR_StopRemoteConfig(self.config_handle)
-                self.config_handle = -1
-                time.sleep(1)
-        except:
-            pass
-
-        if not hasattr(self, "video_call_callback"):
-
-            self.VIDEO_CALL_CALLBACK = CFUNCTYPE(None,DWORD,c_void_p,DWORD,c_void_p)
-            self.video_call_callback = self.VIDEO_CALL_CALLBACK(self.video_call_signal_process)
-
-        self.call_cond = NET_DVR_VIDEO_CALL_COND()
-        memset(byref(self.call_cond),0,sizeof(self.call_cond))
-        self.call_cond.dwSize = sizeof(self.call_cond)
-
-        # Set byRequestType explicitly for extension
-        # 0 = client initiates call, 1 = device initiates call
-        # self.call_cond.byRequestType = 1
-
-        # StartRemoteConfig
-        self.config_handle = self._sdk.NET_DVR_StartRemoteConfig(self.user_id,16032,byref(self.call_cond),sizeof(self.call_cond),self.video_call_callback,None )
-
-        if self.config_handle < 0:
-
-            err = self._sdk.NET_DVR_GetLastError()
-            raise SDKError(self._sdk, f"StartRemoteConfig failed: {err}")
-
-        logger.debug("Call remote config started with handle: {}".format(self.config_handle))
-
-        # ADD THIS DELAY - like waiting for user to click "Inquest"
-        logger.debug("Waiting 1 seconds before sending call...")
-        time.sleep(1) 
-
-        # parameter
-        self.call_param = NET_DVR_VIDEO_CALL_PARAM()
-        memset(byref(self.call_param),0,sizeof(self.call_param))
-        self.call_param.dwSize = sizeof(self.call_param)
-        self.call_param.dwCmdType = 0
-        self.call_param.wPeriod = 0
-        self.call_param.wBuildingNumber = building
-        self.call_param.wUnitNumber = unit
-        self.call_param.wFloorNumber = floor
-        self.call_param.wRoomNumber = room
-        self.call_param.wDevIndex = dev_index
-        self.call_param.byUnitType = 0
-
-        logger.info("Sending call building={} unit={} floor={} room={}",building,unit,floor,room )
-
-        result = self._sdk.NET_DVR_SendRemoteConfig(self.config_handle,0,byref(self.call_param),sizeof(self.call_param))
-
-        if not result:
-
-            err = self._sdk.NET_DVR_GetLastError()
-            logger.error("SendRemoteConfig failed error={}", err)
-
-            self._sdk.NET_DVR_StopRemoteConfig(self.config_handle)
-            self.config_handle = -1
-
-            raise SDKError(self._sdk,f"SendRemoteConfig failed: {err}")
-
+        logger.info("Sending call building={} unit={} floor={} room={}", building, unit, floor, room)
+        self._client.ring(building=building, unit=unit, floor=floor, room=room, dev_index=dev_index)
         return True
-    
+
     def stop_call_to_device(self):
+        return self._client.stop_ring()
 
-        if self.config_handle < 0:
+    def start_voice_forwarding(self, audio_file_path=None) -> bool:
+        """Open the voice of the device, and play a file in the background when there is one"""
+        try:
+            codec = self._client.open_voice()
+        except DeviceError as err:
+            logger.error("The voice of {} did not open: {}", self._config.name, err)
             return False
-
-        self.call_param.dwCmdType = 1
-        result = self._sdk.NET_DVR_SendRemoteConfig(self.config_handle, 0,byref(self.call_param),sizeof(self.call_param))
-        logger.debug("NET_DVR_StopRemoteConfig command sent result={}", result)
-        self._sdk.NET_DVR_StopRemoteConfig(self.config_handle)
-        self.config_handle = -1
-        return result
-
-    def start_video_preview(self):
-        if not hasattr(self, "real_play_handle") or self.real_play_handle < 0:
-            # NET_DVR_CLIENTINFO structure configuration
-            # In a headless Python add-on, hPlayWnd is typically None (0) because there is no local window handle
-            stru_client_info = NET_DVR_CLIENTINFO()
-            memset(byref(stru_client_info), 0, sizeof(stru_client_info))
-            stru_client_info.hPlayWnd = 0  # No window handle needed for headless streaming/transcoding
-            stru_client_info.lChannel = 1  # Intercom main channel
-            stru_client_info.lLinkMode = 0 # 0: Main stream, 1: Sub stream
-            stru_client_info.sMultiCastIP = None
-
-            self.real_play_handle = self._sdk.NET_DVR_RealPlay_V30(
-                self.user_id, byref(stru_client_info), None, None, True
-            )
-            
-            if self.real_play_handle == -1:
-                err = self._sdk.NET_DVR_GetLastError()
-                logger.error("NET_DVR_RealPlay_V30 failed: {}", err)
-            else:
-                logger.info("NET_DVR_RealPlay_V30 succeeded, handle: {}", self.real_play_handle)
-
-    def stop_video_preview(self):
-        if hasattr(self, "real_play_handle") and self.real_play_handle >= 0:
-            self._sdk.NET_DVR_StopRealPlay(self.real_play_handle)
-            self.real_play_handle = -1
-            logger.info("Video preview stopped.")
-
-    def start_voice_talk(self,audio_file_path=None):
-        if not hasattr(self, "voice_talk_handle") or self.voice_talk_handle < 0:
-            self.voice_talk_handle = self._sdk.NET_DVR_StartVoiceCom_V30(
-                self.user_id, 1, 0, None, None
-            )
-            if self.voice_talk_handle == -1:
-                err = self._sdk.NET_DVR_GetLastError()
-                logger.error("NET_DVR_StartVoiceCom_V30 failed: {}", err)
-            else:
-                logger.info("NET_DVR_StartVoiceCom_V30 succeeded, handle: {}", self.voice_talk_handle)
-                # Start video right along with voice for a full video call , removed for now since it may not be needed and can cause issues with some devices
-                # self.start_video_preview()
-
-                # If an audio file is provided, start streaming it in a background thread
-                if audio_file_path:
-                    import threading
-                    threading.Thread(
-                        target=self._stream_audio_file, 
-                        args=(audio_file_path,), 
-                        daemon=True
-                    ).start()
-
-    def start_voice_forwarding(self, audio_file_path=None):
-        if not hasattr(self, "voice_talk_handle") or self.voice_talk_handle < 0:
-            self.voice_talk_handle = self._sdk.NET_DVR_StartVoiceCom_MR_V30(
-                self.user_id, 1, None, None
-            )
-
-            if self.voice_talk_handle == -1:
-                err = self._sdk.NET_DVR_GetLastError()
-                logger.error("NET_DVR_StartVoiceCom_MR_V30 failed: {}", err)
-                return False
-
-            logger.info("NET_DVR_StartVoiceCom_MR_V30 succeeded, handle: {}", self.voice_talk_handle)
-
-            if audio_file_path:
-                import threading
-                threading.Thread(
-                    target=self._stream_audio_file,
-                    args=(audio_file_path,),
-                    daemon=True
-                ).start()
-
+        logger.info("Voice of {} open, codec {}", self._config.name, codec)
+        if audio_file_path:
+            threading.Thread(target=self._stream_audio_file, args=(audio_file_path, codec), daemon=True).start()
         return True
-    
-    def _stream_audio_file(self, file_path_or_url):
-            import time, os, io, tempfile, requests
+
+    def _stream_audio_file(self, file_path_or_url, codec="G.711ulaw"):
+            import io, tempfile
             from pydub import AudioSegment
 
             target_path = file_path_or_url
@@ -739,51 +332,20 @@ class Doorbell():
                     return
                 
 
-                logger.info("Converting audio for Hikvision G711 μ-law: {}", target_path)
+                logger.info("Converting audio for Hikvision {}: {}", codec, target_path)
 
                 audio = AudioSegment.from_file(target_path)
                 audio = audio.set_frame_rate(8000).set_channels(1).set_sample_width(2)
 
                 wav_buffer = io.BytesIO()
-                audio.export(wav_buffer, format="wav", codec="pcm_mulaw", parameters=["-ar", "8000", "-ac", "1"])
+                audio.export(wav_buffer, format="wav", codec=FFMPEG_CODECS[codec], parameters=["-ar", "8000", "-ac", "1"])
                 raw_data = wav_buffer.getvalue()[44:]
 
                 logger.info("Audio converted: {} Hz, {} channel, {} bytes", 8000, 1, len(raw_data))
 
-                frame_size = 160
-                frame_time = 0.020
-                time.sleep(0.5)
-                next_send = time.perf_counter()
-
-                for offset in range(0, len(raw_data), frame_size):
-                    if not hasattr(self, "voice_talk_handle") or self.voice_talk_handle < 0:
-                        logger.warning("Voice handle closed during streaming")
-                        break
-
-                    frame = raw_data[offset:offset + frame_size]
-                    if len(frame) != frame_size:
-                        break
-
-                    buf = create_string_buffer(frame, frame_size)
-                    result = self._sdk.NET_DVR_VoiceComSendData(self.voice_talk_handle, byref(buf), frame_size)
-
-                    if not result:
-                        err = self._sdk.NET_DVR_GetLastError()
-                        logger.error("NET_DVR_VoiceComSendData failed: {}", err)
-                        break
-
-                    next_send += frame_time
-                    delay = next_send - time.perf_counter()
-                    if delay > 0:
-                        time.sleep(delay)
-                    else:
-                        next_send = time.perf_counter()
-
-                logger.info("Audio streaming completed")
-                time.sleep(0.2)
-                if hasattr(self, "voice_talk_handle") and self.voice_talk_handle >= 0:
-                    self.stop_voice_talk()
-            except requests.RequestException as e:
+                self._play(raw_data)
+            except Exception as e:
+                # Whatever went wrong, the device must not be left with its voice open
                 self.stop_voice_talk()
                 logger.error(f"Exception during audio streaming: {e}")
 
@@ -794,14 +356,21 @@ class Doorbell():
                     except Exception:
                         pass
 
+    def _play(self, sound: bytes):
+        """Play sound through the open voice of the device, then close it"""
+        try:
+            time.sleep(0.5)
+            self._client.play(sound)
+            logger.info("Audio streaming completed")
+            time.sleep(0.2)
+        except DeviceError as err:
+            logger.error("Audio streaming failed: {}", err)
+        finally:
+            self.stop_voice_talk()
+
     def stop_voice_talk(self):
-        if hasattr(self, "voice_talk_handle") and self.voice_talk_handle >= 0:
-            self._sdk.NET_DVR_StopVoiceCom(self.voice_talk_handle)
-            self.voice_talk_handle = -1
+        if self._client.close_voice():
             logger.info("Voice intercom stopped.")
-        
-        # Stop video preview when the call ends
-        #self.stop_video_preview()
 
     '''
     def _send_sip_packet(self, data: str):
@@ -848,12 +417,34 @@ class Doorbell():
         self._send_sip_packet(cancel_packet)
     '''
         
+    def _load_notice_image(self, image: str) -> bytes:
+        """Read the JPEG of a notice from a local path or an HTTP(S) URL"""
+        if image.lower().startswith(("https://", "http://")):
+            try:
+                with requests.get(image, stream=True, timeout=(5, 10)) as response:
+                    response.raise_for_status()
+                    data = bytearray()
+                    for chunk in response.iter_content(chunk_size=8192):
+                        if len(data) + len(chunk) > MAX_NOTICE_IMAGE_BYTES:
+                            raise ValueError("Notice JPEG exceeds 512 KiB")
+                        data.extend(chunk)
+                    data = bytes(data)
+            except requests.RequestException:
+                raise ValueError("Unable to fetch notice JPEG over HTTP(S)") from None
+        else:
+            flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+            with os.fdopen(os.open(image, flags), "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ValueError("Notice JPEG must be a regular file")
+                data = stream.read(MAX_NOTICE_IMAGE_BYTES + 1)
+        if len(data) > MAX_NOTICE_IMAGE_BYTES or not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
+            raise ValueError("Notice image must be a JPEG of at most 512 KiB")
+        return data
+
     def send_notice(self, text: str, image: str = ""):
         """Send custom text and one optional JPEG from a local path or HTTP(S) URL."""
         if self._type is not DeviceType.INDOOR:
             raise ValueError("Notices require an indoor station")
-        if type(self.user_id) is not int or not 0 <= self.user_id <= 2147483647:
-            raise ValueError("Notices require a valid SDK login")
         if not isinstance(text, str) or not text.strip():
             raise ValueError("Notice text is required")
         title, separator, detail = text.partition("|")
@@ -872,59 +463,23 @@ class Doorbell():
         if not isinstance(image, str) or "\0" in image:
             raise ValueError("Notice JPEG path or URL is invalid")
 
+        picture = self._load_notice_image(image) if image else None
         now = datetime.now()
-        notice = NET_DVR_NOTICE_DATA()
-        notice.dwSize = sizeof(notice)
-        notice.struTime = NET_DVR_TIME_EX(now.year, now.month, now.day, now.hour, now.minute, now.second, 0)
-        for field, value in (
-            ("byNoticeNumber", now.strftime("ha-%Y%m%d%H%M%S%f").encode("ascii")),
-            ("byNoticeTheme", theme),
-            ("byNoticeDetail", body),
-        ):
-            memmove(byref(notice, getattr(NET_DVR_NOTICE_DATA, field).offset), value, len(value))
-        notice.byLevel = 4  # Normal notice, rather than an alarm notice (3).
-        image_buffer = None
-        if image:
-            if image.lower().startswith(("https://", "http://")):
-                try:
-                    with requests.get(image, stream=True, timeout=(5, 10)) as response:
-                        response.raise_for_status()
-                        data = bytearray()
-                        for chunk in response.iter_content(chunk_size=8192):
-                            if len(data) + len(chunk) > MAX_NOTICE_IMAGE_BYTES:
-                                raise ValueError("Notice JPEG exceeds 512 KiB")
-                            data.extend(chunk)
-                        data = bytes(data)
-                except requests.RequestException:
-                    raise ValueError("Unable to fetch notice JPEG over HTTP(S)") from None
-            else:
-                flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-                with os.fdopen(os.open(image, flags), "rb") as stream:
-                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                        raise ValueError("Notice JPEG must be a regular file")
-                    data = stream.read(MAX_NOTICE_IMAGE_BYTES + 1)
-            if len(data) > MAX_NOTICE_IMAGE_BYTES or not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
-                raise ValueError("Notice image must be a JPEG of at most 512 KiB")
-            image_buffer = create_string_buffer(data, len(data))
-            notice.byPicNum = 1
-            notice.struNoticePic[0].pPicData = cast(image_buffer, c_void_p).value
-            notice.struNoticePic[0].dwPicDataLen = len(data)
-        if not self._sdk.NET_DVR_RemoteControl(self.user_id, NET_DVR_SEND_NOTICE_DATA, byref(notice), sizeof(notice)):
-            raise SDKError(self._sdk, "NET_DVR_SEND_NOTICE_DATA failed")
+        number = now.strftime("ha-%Y%m%d%H%M%S%f")
+        self._client.notify(title, text, number=number, at=now, picture=picture)
 
     def reboot_device(self):
-        # We know that the SDK gives error when rebooting since it cannot contact the device, raising error code 10
+        # The device stops answering while it reboots, which is error code 10
         try:
             self._call_isapi("PUT", "/ISAPI/System/reboot")
-        except SDKError as err:
-            # If error code is 10 (NET_DVR_NETWORK_RECV_TIMEOUT) suppress it,
+        except DeviceError as err:
             error_code = err.args[1]
-            if error_code != 10:
+            if error_code != ErrorNumber.NO_ANSWER:
                 # It is another kind of error, thrown it
                 raise err
 
     def _call_isapi(self, http_method: str, url: str, requestBody: str = "") -> str:
-        """Call the ISAPI endpoints using aiohikvision, or the SDK when the `aiohikvision` option is off.
+        """Call the ISAPI endpoints of the device.
  
         Args:
             http_method: HTTP method to use (e.g. GET, POST, PUT)
@@ -934,20 +489,7 @@ class Doorbell():
             str: The response message as a string
         """
 
-        if self._isapi is not None:
-            return self._isapi.call(http_method, url, requestBody)
-
-        # Delegate actual call to helper function
-        output = call_ISAPI(self._sdk, self.user_id, http_method, url, requestBody,
-                            redact_cards=bool(getattr(self._config, "privacy_mode", False)))
-        outputBuffer = output.lpOutBuffer
-
-        output_char_p = cast(outputBuffer, c_char_p)
-
-        # If there is no response in output (it may have errored out) return empty string
-        response_body = output_char_p.value.decode("utf-8", errors="replace") if output_char_p.value else ""
-
-        return response_body
+        return self._client.call(http_method, url, requestBody)
 
     def get_num_outputs_indoor(self) -> int:
         """
@@ -998,7 +540,7 @@ class Doorbell():
         Use the following methods, and return the first one that succeeds:
         
         - Manual configuration by the user
-        - SDK NET_DVR_GetDeviceAbility
+        - The abilities of the device
         - /ISAPI/System/IO/outputs
         - /ISAPI/AccessControl/RemoteControl/door/capabilities
 
@@ -1011,29 +553,11 @@ class Doorbell():
                 return self._config.output_relays
             raise RuntimeError("No user configuration specified")
 
-        def sdk_device_ability() -> int:
-            """Use SDK method GetDeviceAbility"""
-            output_buffer = (c_char * 4096)()
-            result = self._sdk.NET_DVR_GetDeviceAbility(
-                self.user_id,
-                DeviceAbilityType.IP_VIEW_DEV_ABILITY,
-                None,
-                0,
-                output_buffer,
-                len(output_buffer)
-            )
-            if not result:
-                raise SDKError(self._sdk, "Error while getting device ability")
-            response_xml = output_buffer.value.decode('utf-8', errors='replace')
-            logger.debug("Response url for sdk_device_ability: {}", response_xml)
-
-            # Parse the XML response
-            response = ET.fromstring(response_xml)
-            # Use XPath to find a node named `IOOutNo` having attribute `@max`
-            ioout_element = response.find(".//IOOutNo[@max]")
-            if ioout_element is None:
-                raise RuntimeError('Cannot find `IOOutNo` node in XML response')
-            return int(ioout_element.attrib['max'])
+        def device_ability() -> int:
+            outputs = self._client.count_outputs()
+            if outputs is None:
+                raise RuntimeError("The device does not say how many outputs it has")
+            return outputs
 
         def isapi_io_outputs() -> int:
             io_outputs_xml = self._call_isapi("GET", "/ISAPI/System/IO/outputs")
@@ -1066,7 +590,7 @@ class Doorbell():
             return int(electro_lock_xml_element.text)
 
         # Define the list of available endpoints to try
-        available_endpoints: list[Callable] = [user_config, sdk_device_ability, isapi_io_outputs, isapi_remote_control, isapi_device_info]
+        available_endpoints: list[Callable] = [user_config, device_ability, isapi_io_outputs, isapi_remote_control, isapi_device_info]
         for endpoint in available_endpoints:
             # Invoke the endpoint, if it errors out try another one
             try:
@@ -1129,7 +653,7 @@ class Doorbell():
         try:
             response = self._call_isapi("POST", "/ISAPI/AccessControl/UserInfo/Search?format=json", request_body)
             users = json.loads(response)["UserInfoSearch"].get("UserInfo", [])
-        except (SDKError, ValueError, KeyError) as err:
+        except (DeviceError, ValueError, KeyError) as err:
             logger.debug("Unable to look up user {}: {}", employee_no, err)
             return None
         return users[0].get("name") if users else None
@@ -1145,7 +669,7 @@ class Doorbell():
         try:
             response = self._call_isapi("POST", "/ISAPI/AccessControl/CardInfo/Search?format=json", request_body)
             cards = json.loads(response)["CardInfoSearch"].get("CardInfo", [])
-        except (SDKError, ValueError, KeyError) as err:
+        except (DeviceError, ValueError, KeyError) as err:
             if getattr(self._config, "privacy_mode", False):
                 logger.debug("Unable to look up card: {}", err)
             else:
@@ -1165,10 +689,10 @@ class Doorbell():
         try:
             xml_string = self._call_isapi("GET", "/ISAPI/System/Audio/AudioOut/channels/1/capabilities")
             root = ET.fromstring(xml_string)
-        except (SDKError, ET.ParseError):
+        except (DeviceError, ET.ParseError):
             try:
                 root = self.get_audio_out_settings()
-            except (SDKError, ET.ParseError) as err:
+            except (DeviceError, ET.ParseError) as err:
                 logger.debug("Audio output settings not available on {}: {}", self._config.name, err)
                 return None
 
@@ -1192,7 +716,7 @@ class Doorbell():
             talk_el = current_settings.find('.//{*}talkVolume')
             if talk_el is not None and talk_el.text and talk_el.text.strip().isdigit():
                 current_talk = int(talk_el.text.strip())
-        except (SDKError, ET.ParseError):
+        except (DeviceError, ET.ParseError):
             pass
 
         new_volume = current_volume if volume is None else int(volume)
@@ -1213,7 +737,7 @@ class Doorbell():
         try:
             xml_string = self._call_isapi("GET", url)
             root = ET.fromstring(xml_string)
-        except (SDKError, ET.ParseError) as err:
+        except (DeviceError, ET.ParseError) as err:
             logger.debug("Motion detection settings not available on {}: {}", self._config.name, err)
             return None
         enabled_el = root.find("{*}enabled")
@@ -1234,7 +758,7 @@ class Doorbell():
                         min_val = int(cap_sens.attrib["min"])
                     if cap_sens.attrib.get("max", "").isdigit():
                         max_val = int(cap_sens.attrib["max"])
-            except (SDKError, ET.ParseError):
+            except (DeviceError, ET.ParseError):
                 pass
             result["sensitivity"] = level
             result["sensitivity_min"] = min_val
@@ -1299,7 +823,7 @@ class Doorbell():
                 self._previouse_audio_out_volume = int(currentVolume.text)
                 logger.debug("Current volume found: {}", self._previouse_audio_out_volume)
 
-        except SDKError:
+        except DeviceError:
             # Cannot get current audio out settings use default values
             talkVolume = "7"
             self._previouse_audio_out_volume = "7"
@@ -1322,7 +846,7 @@ class Doorbell():
             else:
                 talkVolume = currentTalkVolume.text
                 logger.debug("Current talk volume found: {}", talkVolume)
-        except SDKError:
+        except DeviceError:
             # Cannot get current audio out settings use default values
             talkVolume = "7"
 
@@ -1337,28 +861,13 @@ class Doorbell():
 
     def get_call_status(self) -> int:
         """Get the current status of the call."""
-        call_status = NET_DVR_CALL_STATUS()
-        call_status.dwSize = sizeof(call_status)
-        call_status.byRes = (c_byte * 127)()
-
-        ip_status_list = (BYTE * 1)()
-        result = self._sdk.NET_DVR_GetDeviceStatus(self.user_id, 16034, 1, None, 0, ip_status_list, byref(call_status), call_status.dwSize)
-
-        if not result:
-            raise SDKError(self._sdk, "Error while calling GetDeviceStatus")
-
-        return call_status.byCallStatus
+        return self._client.call_status()
 
     def __del__(self):
         self.logout()
 
 
 class Registry(dict[int, Doorbell]):
-
-    def getBySerialNumber(self, serial: str) -> Optional[Doorbell]:
-        for _, doorbell in self.items():
-            if serial in doorbell._device_info.serialNumber():
-                return doorbell
 
     def getFirstIndoor(self) -> Optional[Doorbell]:
         """Return the first indoor unit, if found in the registry"""

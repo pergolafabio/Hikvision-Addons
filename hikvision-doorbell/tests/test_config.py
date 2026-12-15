@@ -1,5 +1,4 @@
 from config import AppConfig, LogLevel
-from sdk.utils import SDKLogLevel
 import pytest
 import os
 from pydantic import ValidationError
@@ -9,19 +8,23 @@ def test_AppConfig():
     AppConfig.default_files = []
     config = AppConfig(
         doorbells=[],
-        system={"log_level": "WARNING", "sdk_log_level": "NONE"}  # Provide system
+        system={"log_level": "WARNING"}  # Provide system
     )
     assert config.doorbells == []
     assert config.system.log_level == LogLevel.WARNING
-    assert config.system.sdk_log_level == SDKLogLevel.NONE
 
 def test_online_sensor_is_disabled_by_default():
     doorbell = AppConfig.Doorbell(name="test", ip="localhost", username="admin", password="password")
     assert doorbell.online_sensor is False
 
-def test_aiohikvision_is_disabled_by_default():
-    doorbell = AppConfig.Doorbell(name="test", ip="localhost", username="admin", password="password")
-    assert doorbell.aiohikvision is False
+def test_options_of_before_are_ignored():
+    """A configuration written for an older version still loads"""
+    config = AppConfig(
+        doorbells=[{"name": "test", "ip": "localhost", "username": "admin", "password": "password", "aiohikvision": False}],
+        system={"log_level": "WARNING", "sdk_log_level": "NONE"},
+    )
+    assert config.doorbells[0].name == "test"
+    assert not hasattr(config.doorbells[0], "aiohikvision")
 
 @pytest.fixture(autouse=True)
 def setup_test_env(monkeypatch):
