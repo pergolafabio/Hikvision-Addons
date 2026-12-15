@@ -1,5 +1,17 @@
 # Changelog (Custom Component)
 
+## 2026.12.0-beta.2 - 2026-12-15
+
+### Added
+
+- Show action button results directly in Home Assistant **Activity (Logbook)** (`Call status`, `Caller info`, `ISAPI request` response summary respecting `privacy_mode`, `Take Snapshot` size, `Call signal`, `Reboot`, indoor `Scene` / `Alarm` / `Notice` / `Intercom call` / `Audio broadcast`)
+- Added official Home Assistant Marketplace `categories` (`security_safety.doorbells_intercoms`, `security_safety.cameras`, `security_safety.locks_access`) in `manifest.json`
+
+### Fixed
+
+- Cleaned up SDK error formatting in **Activity** and UI error notifications for `Call signal`, `Caller info`, and `Call status` (removed raw Python tuple representation)
+- Removed invalid `response` key from `services.yaml` to pass `hassfest` validation
+
 ## 2026.12.0-beta.1 - 2026-12-15
 
 ### Added

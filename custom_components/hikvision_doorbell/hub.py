@@ -69,6 +69,29 @@ class WorkerSDKError(RuntimeError):
     """Error returned by the isolated HCNetSDK worker process."""
 
 
+def _format_worker_error(err: Exception) -> str:
+    """Format WorkerSDKError/RuntimeError without raw Python tuple repr."""
+    if isinstance(err, WorkerSDKError) and len(err.args) >= 3:
+        return f"error {err.args[1]}: {err.args[2]}"
+    if isinstance(err, WorkerSDKError) and len(err.args) == 2:
+        return f"error {err.args[1]}"
+    return str(err) or type(err).__name__
+
+
+def _summarize_dict(data: Any, max_len: int = 160) -> str:
+    """Format a JSON dict/value into a compact single-line Activity summary."""
+    if isinstance(data, dict):
+        if len(data) == 1:
+            inner = next(iter(data.values()))
+            if isinstance(inner, dict):
+                data = inner
+        parts = [f"{k}={v}" for k, v in data.items() if v not in ("", None, [], {})]
+        text = ", ".join(parts) if parts else "empty"
+    else:
+        text = " ".join(str(data).split())
+    return text if len(text) <= max_len else f"{text[: max_len - 1]}…"
+
+
 def signal_hub_update(entry_id: str) -> str:
     """Dispatcher signal sent when a doorbell hub's state changes."""
     return f"{DOMAIN}_update_{entry_id}"
@@ -537,14 +560,16 @@ class DoorbellHub:
             async_dispatcher_send, self.hass, signal_hub_update(self.entry_id)
         )
 
-    def log_activity(self, level: str, message: str) -> None:
-        """Record an error, warning, or connection lifecycle entry in HA Activity."""
+    def log_activity(self, level: str, message: str, *, icon: Optional[str] = None) -> None:
+        """Record an error, warning, action result, or connection lifecycle entry in HA Activity."""
         bus_data: dict[str, Any] = {
             "doorbell": self.config.name,
             "serial_number": self.serial_number,
             "level": level,
             "message": message,
         }
+        if icon:
+            bus_data["icon"] = icon
         if self.parent_device_id:
             bus_data[ATTR_DEVICE_ID] = self.parent_device_id
         self.hass.loop.call_soon_threadsafe(
@@ -1192,6 +1217,7 @@ class DoorbellHub:
     async def async_reboot(self) -> None:
         _LOGGER.info("Received reboot command for %s", self.config.name)
         await self._runtime.async_call("reboot", {"entry_id": self.entry_id})
+        self.log_activity("info", "Reboot command sent", icon="mdi:restart")
 
     async def async_call_signal(self, cmd_type: str, sdk_fallback: int) -> None:
         _LOGGER.info("Received %s command for doorbell: %s", cmd_type, self.config.name)
@@ -1209,10 +1235,12 @@ class DoorbellHub:
                     "callsignal", {"entry_id": self.entry_id, "cmd_type": sdk_fallback}
                 )
             else:
-                _LOGGER.error("Call signal '%s' rejected by %s: %s", cmd_type, self.config.name, err)
+                detail = _format_worker_error(err)
+                _LOGGER.error("Call signal '%s' rejected by %s: %s", cmd_type, self.config.name, detail)
                 raise HomeAssistantError(
-                    f"Call signal '{cmd_type}' rejected by {self.config.name}: {err}"
+                    f"Call signal '{cmd_type}' rejected by {self.config.name} ({detail})"
                 ) from err
+        self.log_activity("info", f"Call signal '{cmd_type}' sent", icon="mdi:phone")
 
     async def async_caller_info(self) -> None:
         _LOGGER.info("Requesting caller info from %s", self.config.name)
@@ -1220,14 +1248,17 @@ class DoorbellHub:
             resp = await self.async_isapi("GET", "/ISAPI/VideoIntercom/callerInfo?format=json")
             self.caller_info_attributes = json.loads(resp)
             self.notify_entities()
+            summary = _summarize_dict(self.caller_info_attributes)
+            self.log_activity("info", f"Caller info: {summary}", icon="mdi:phone-incoming")
         except WorkerSDKError as err:
             code = err.args[1] if len(err.args) > 1 else err
             self.caller_info_attributes = {
                 "CallerInfo": f"Error while getting caller info with error code: {code}"
             }
             self.notify_entities()
+            detail = _format_worker_error(err)
             raise HomeAssistantError(
-                f"Failed to get caller info from {self.config.name}: {err}"
+                f"Failed to get caller info from {self.config.name} ({detail})"
             ) from err
 
     async def async_call_status(self) -> None:
@@ -1254,9 +1285,12 @@ class DoorbellHub:
                 self.call_attributes = data
         self.notify_entities()
         if err_to_raise is not None:
+            detail = _format_worker_error(err_to_raise)
             raise HomeAssistantError(
-                f"Failed to get call status from {self.config.name}: {err_to_raise}"
+                f"Failed to get call status from {self.config.name} ({detail})"
             ) from err_to_raise
+        summary = state if state else _summarize_dict(data)
+        self.log_activity("info", f"Call status: {summary}", icon="mdi:phone-check")
 
     def _fetch_http_snapshot(self) -> Optional[bytes]:
         target_ip = self.outdoor_ip or self.config.ip
@@ -1290,6 +1324,8 @@ class DoorbellHub:
                 data = base64.b64decode(img_b64)
         if data:
             self._update_snapshot_bytes(data)
+            size_kb = max(1, round(len(data) / 1024))
+            self.log_activity("info", f"Snapshot captured ({size_kb} KB)", icon="mdi:camera")
         return data
 
     async def async_set_backlight_mode(self, mode: str) -> None:
@@ -1336,6 +1372,7 @@ class DoorbellHub:
         await self.async_isapi("PUT", "/ISAPI/VideoIntercom/scene/nowMode", body)
         self.scene_state = scene
         self.notify_entities()
+        self.log_activity("info", f"Scene set to {scene}", icon="mdi:shield")
 
     async def async_set_alarm_control(self, cmd: str) -> None:
         _LOGGER.info("Setting alarm control for %s to %s", self.config.name, cmd)
@@ -1343,6 +1380,7 @@ class DoorbellHub:
         await self.async_isapi("PUT", "/ISAPI/SecurityCP/AlarmControlByPhone", body)
         self.alarm_state = cmd
         self.notify_entities()
+        self.log_activity("info", f"Alarm control set to {cmd}", icon="mdi:alarm-check")
 
     async def async_send_notice(
         self, text: Optional[str] = None, image_path: Optional[str] = None
@@ -1375,16 +1413,24 @@ class DoorbellHub:
                 "image_b64": image_b64,
             },
         )
+        preview = final_text.strip()
+        if preview:
+            short = preview if len(preview) <= 80 else f"{preview[:79]}…"
+            self.log_activity("info", f"Notice sent: {short}", icon="mdi:message-text")
+        else:
+            self.log_activity("info", "Notice sent", icon="mdi:message-text")
 
     async def async_call_on(self) -> None:
         _LOGGER.info("Starting intercom call to %s", self.config.name)
         await self._runtime.async_call("send_call_to_device", {"entry_id": self.entry_id})
+        self.log_activity("info", "Intercom call started", icon="mdi:phone-in-talk")
 
     async def async_call_off(self) -> None:
         _LOGGER.info("Stopping intercom call on %s", self.config.name)
         await self._runtime.async_call("stop_voice_talk", {"entry_id": self.entry_id})
         await asyncio.sleep(1)
         await self._runtime.async_call("stop_call_to_device", {"entry_id": self.entry_id})
+        self.log_activity("info", "Intercom call stopped", icon="mdi:phone-hangup")
 
     async def async_broadcast_on(self, audio_path: Optional[str] = None) -> None:
         path = audio_path or self.broadcast_audio_path
@@ -1397,10 +1443,12 @@ class DoorbellHub:
         await self._runtime.async_call(
             "start_voice_forwarding", {"entry_id": self.entry_id, "audio_file_path": path}
         )
+        self.log_activity("info", f"Audio broadcast started ({path})", icon="mdi:bullhorn")
 
     async def async_broadcast_off(self) -> None:
         _LOGGER.info("Stopping audio broadcast on %s", self.config.name)
         await self._runtime.async_call("stop_voice_talk", {"entry_id": self.entry_id})
+        self.log_activity("info", "Audio broadcast stopped", icon="mdi:bullhorn-off")
 
     async def async_call_isapi_command(self, text_string: str) -> str:
         self.isapi_request = text_string
@@ -1427,4 +1475,12 @@ class DoorbellHub:
         _LOGGER.info("ISAPI response from %s (%s %s): %s", self.config.name, http_method, url, logged)
         self.isapi_attributes = {"request": text_string, "response": response}
         self.notify_entities()
+        compact = " ".join(logged.split())
+        if len(compact) > 160:
+            compact = f"{compact[:159]}…"
+        self.log_activity(
+            "info",
+            f"ISAPI {http_method} {url}: {compact or 'OK'}",
+            icon="mdi:api",
+        )
         return response

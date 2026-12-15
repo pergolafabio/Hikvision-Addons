@@ -215,15 +215,17 @@ def async_describe_events(
         level = str(data.get("level") or "info").lower()
         raw_message = str(data.get("message") or "").strip()
 
+        custom_icon = data.get("icon")
         if level == "error":
-            icon = "mdi:alert-circle"
+            icon = str(custom_icon or "mdi:alert-circle")
             message = (
                 raw_message
                 if raw_message.lower().startswith(("error", "failed"))
                 else f"Error: {raw_message}"
             )
         elif level == "warning":
-            icon = "mdi:lan-disconnect" if "offline" in raw_message.lower() else "mdi:alert"
+            default_icon = "mdi:lan-disconnect" if "offline" in raw_message.lower() else "mdi:alert"
+            icon = str(custom_icon or default_icon)
             message = (
                 raw_message
                 if raw_message.lower().startswith(("warning", "device went offline"))
@@ -231,10 +233,12 @@ def async_describe_events(
             )
         else:
             lower = raw_message.lower()
-            if "connected" in lower or "online" in lower:
-                icon = "mdi:lan-connect"
-            else:
-                icon = "mdi:information-outline"
+            default_icon = (
+                "mdi:lan-connect"
+                if ("connected" in lower or "online" in lower)
+                else "mdi:information-outline"
+            )
+            icon = str(custom_icon or default_icon)
             message = raw_message
 
         return {
