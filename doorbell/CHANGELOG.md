@@ -1,5 +1,43 @@
 # Changelog
 
+## 3.0.38 - 2026-12-15
+
+### Added
+
+- Added `Last activity` diagnostic sensor (`sensor.<doorbell>_last_activity`, `entity_category: diagnostic`, `force_update: true`) so detailed events, button results, warnings, and errors appear directly in Home Assistant's **Device → Activity** timeline (door unlocks with method/user/source respecting `privacy_mode`, intercom/ACS/ISAPI alarms with decoded zone types, rings, motion, `Call status`, `Caller info`, `ISAPI request` response summary, `Take Snapshot`, `Reboot`, indoor scenes/notices/broadcasts, online/offline transitions, and SDK/command errors)
+
+## 3.0.37 - 2026-12-13
+
+### Added
+
+- New optional `event_snapshot` doorbell config option (enabled by default) to publish pictures attached to unlock/authentication events (`video_intercom_event`) to the `Latest snapshot` image entity; `snapshot` (ring events) is also enabled by default now
+- New optional `privacy_mode` doorbell config option (disabled by default to avoid breaking existing automations) that omits NFC card/badge numbers from MQTT access/unlock events, `Users - Count` / `Users - Last result` attributes, and logs while still resolving user names internally (#413). Note: previously recorded card numbers may remain in Home Assistant's Recorder database and backups
+- Added `Audio output volume` and `Talk volume` slider entities (`number`) for indoor and outdoor stations supporting `/ISAPI/System/Audio/AudioOut/channels/1`, reading live levels and min/max range from the device on startup
+- Added `Motion` binary sensor (`binary_sensor.<doorbell>_motion`, `device_class: motion`) for outdoor stations, turning `ON` when motion is detected and automatically clearing back to `OFF` after 15 seconds of inactivity
+- Added `Motion detection` enable/disable switch and `Motion sensitivity` slider (`number`) for supported outdoor stations, reading live values on startup via `/ISAPI/System/Video/inputs/channels/1/motionDetection`
+- Outdoor `Backlight Mode` select entity now reads the live mode from the door station on startup via `GET /ISAPI/VideoIntercom/SubModuleBacklight?format=json` instead of starting as `unknown`
+- Added stdin commands `setVolume`, `setTalkVolume`, `motionOn`, `motionOff`, and `motionSensitivity`
+- Log the response of custom `ISAPI request` text commands at `INFO` level
+
+### Breaking Changes
+
+- Removed `Mute audio output` and `Unmute audio output` MQTT button entities (automatically removed from MQTT discovery); use the new `Audio output volume` slider (`0` to mute) instead
+
+## 3.0.36 - 2026-12-12
+
+### Added
+
+- User and door-password management for supported outdoor stations, grouped into separate linked `<doorbell> Users` and `<doorbell> Passwords` child devices (only created when supported by the device):
+  - **Users:** select an existing user or `New user` (auto-assigns the next employee number), edit name, multiple comma-separated badge numbers, `Always valid` switch and native Home Assistant `datetime` pickers (`Valid from` / `Valid until`), save, delete, and refresh. `Users - Count` lists all users and `Users - Last result` records the last action and changes in its diagnostic attributes
+  - **Passwords:** manage public door password slots (`Public 1`–`Public 16`) with automatic next-slot assignment, 4–6 digit validation, Lock 1 / Lock 2 selection, remarks, save, delete, and refresh. `Passwords - Door password status` shows configured slots and `Passwords - Last result` records the last action in its diagnostic attributes. Password values are never published or logged
+- Event entities: `Ring` (doorbell) and one for each category of events (video intercom alarm, video intercom event, access control alarm, ISAPI alarm, motion detection), fired together with the device triggers
+
+### Fix
+
+- Replayed event entities after an add-on restart now set `replayed: true` instead of `restored: true` (keeping `original_time`), because `restored` is a reserved Home Assistant attribute that caused HA to warn *"This entity is no longer being provided by the mqtt integration"* (#409). Update any automation conditions checking `restored` to check `replayed` instead
+- No MQTT connection when `ssl` is enabled on the plain-text port 1883, it is now ignored with a warning (#406)
+- ISAPI requests with non-ASCII characters (e.g. umlauts) or spaces in the body failed (#407)
+
 ## 3.0.35 - 2026-11-25
 
 ### Change

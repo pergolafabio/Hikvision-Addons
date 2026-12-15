@@ -107,7 +107,13 @@ def shutdownSDK(sdk: CDLL):
     sdk.NET_DVR_Cleanup()
 
 
-def call_ISAPI(sdk: CDLL, user_id: int, http_method: str, url: str, requestBody: str = "") -> NET_DVR_XML_CONFIG_OUTPUT:
+def redact_card_numbers(text: str) -> str:
+    """Redact JSON `cardNo` values from log output when privacy mode is enabled"""
+    return re.sub(r'("cardNo"\s*:\s*")(?:[^"\\]|\\.)*', r'\1***', text, flags=re.IGNORECASE)
+
+
+def call_ISAPI(sdk: CDLL, user_id: int, http_method: str, url: str, requestBody: str = "",
+               redact_cards: bool = False) -> NET_DVR_XML_CONFIG_OUTPUT:
     """Call the specified ISAPI endpoint using the SDK.
 
     Args:
@@ -125,6 +131,8 @@ def call_ISAPI(sdk: CDLL, user_id: int, http_method: str, url: str, requestBody:
 
     logged_body = re.sub(r'("(?:newPassword|password)"\s*:\s*")(?:[^"\\]|\\.)*',
                          r'\1***', requestBody, flags=re.IGNORECASE)
+    if redact_cards:
+        logged_body = redact_card_numbers(logged_body)
     logger.debug("Call ISAPI request method url body: {} {} {} ", http_method, url, logged_body)
 
     # Input information
@@ -171,7 +179,10 @@ def call_ISAPI(sdk: CDLL, user_id: int, http_method: str, url: str, requestBody:
         logger.debug("Response status: {}", responseStatusBuffer.value.decode("utf-8", errors="replace"))
         raise SDKError(sdk, f"Error while calling ISAPI {url}")
 
-    logger.debug("Response output: {}", outputBuffer.value.decode("utf-8", errors="replace"))
+    response_output = outputBuffer.value.decode("utf-8", errors="replace")
+    if redact_cards:
+        response_output = redact_card_numbers(response_output)
+    logger.debug("Response output: {}", response_output)
 
     return outputStruct
 

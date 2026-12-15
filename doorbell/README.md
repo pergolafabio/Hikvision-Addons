@@ -29,7 +29,10 @@ You feedback is very welcome! If you have any doubt, would like to report an iss
 - **Manage users & badges** on supported outdoor stations (create, edit, and delete users, assign multiple badges, choose Lock 1 or Lock 2, and set validity date/time ranges)
 - **Manage public door passwords** on supported outdoor stations (`Public 1`–`Public 16`, Lock 1 or Lock 2, and remarks)
 - **Send notices** (text and optional JPEG image) to indoor stations
-- **Latest snapshot** image entity on incoming calls and unlock/authentication events
+- **Audio output & talk volume** sliders for indoor and outdoor stations (synced with live levels on startup)
+- **Motion detection** binary sensor, enable/disable switch, and sensitivity slider for outdoor stations
+- **Latest snapshot** image entity on incoming calls (`snapshot`) and unlock/authentication events (`event_snapshot`)
+- Optional **privacy mode** to omit NFC card/badge numbers from MQTT events, entity attributes, and logs while still resolving user names
 - **Reboot** the door station and send custom **ISAPI requests**
 - Remote scenes / alarm / zone support such as **atHome**/**goOut**/**goToBed**/**custom** on indoor stations
 - Control the **backlight** of your outdoor station

@@ -1,5 +1,38 @@
 # Changelog
 
+## 3.0.0-beta.180 - 2026-12-15
+
+### Added
+
+- Added `Last activity` diagnostic sensor (`sensor.<doorbell>_last_activity`, `entity_category: diagnostic`, `force_update: true`) so detailed events, button results, warnings, and errors appear directly in Home Assistant's **Device → Activity** timeline (door unlocks with method/user/source respecting `privacy_mode`, intercom/ACS/ISAPI alarms with decoded zone types, rings, motion, `Call status`, `Caller info`, `ISAPI request` response summary, `Take Snapshot`, `Reboot`, indoor scenes/notices/broadcasts, online/offline transitions, and SDK/command errors)
+
+## 3.0.0-beta.179 - 2026-12-13
+
+### Fix
+
+- Added `snapshot: true`, `event_snapshot: true`, and `privacy_mode: false` to default `options` in `config.yaml` so fresh installs show the default toggles accurately in the Home Assistant UI
+
+## 3.0.0-beta.178 - 2026-12-13
+
+### Added
+
+- Added `Motion` binary sensor (`binary_sensor.<doorbell>_motion`, `device_class: motion`) for outdoor stations, turning `ON` when motion is detected and automatically clearing back to `OFF` after 15 seconds of inactivity
+
+## 3.0.0-beta.177 - 2026-12-13
+
+### Added
+
+- New optional `event_snapshot` doorbell config option (enabled by default) to publish pictures attached to unlock/authentication events (`video_intercom_event`) to the `Latest snapshot` image entity; `snapshot` (ring events) is also enabled by default now
+- New optional `privacy_mode` doorbell config option (disabled by default to avoid breaking existing automations) that omits NFC card/badge numbers from MQTT access/unlock events, `Users - Count` / `Users - Last result` attributes, and logs while still resolving user names internally (#413). Note: previously recorded card numbers may remain in Home Assistant's Recorder database and backups
+- Added `Audio output volume` and `Talk volume` slider entities (`number`) for indoor and outdoor stations supporting `/ISAPI/System/Audio/AudioOut/channels/1`, reading live levels and min/max range from the device on startup
+- Added `Motion detection` enable/disable switch and `Motion sensitivity` slider (`number`) for supported outdoor stations, reading live values on startup via `/ISAPI/System/Video/inputs/channels/1/motionDetection`
+- Outdoor `Backlight Mode` select entity now reads the live mode from the door station on startup via `GET /ISAPI/VideoIntercom/SubModuleBacklight?format=json` instead of starting as `unknown`
+- Log the response of custom `ISAPI request` text commands at `INFO` level
+
+### Breaking Changes
+
+- Removed `Mute audio output` and `Unmute audio output` button entities (automatically removed from MQTT discovery); use the new `Audio output volume` slider (`0` to mute) instead
+
 ## 3.0.0-beta.176 - 2026-12-11
 
 ### Fix

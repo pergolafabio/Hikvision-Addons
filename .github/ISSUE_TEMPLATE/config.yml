@@ -1,4 +1,4 @@
-blank_issues_enabled: false
+blank_issues_enabled: true
 contact_links:
   - name: I have a question or need support
     url: https://community.home-assistant.io/t/hikvision-doorbell-videointercom-integration/532796

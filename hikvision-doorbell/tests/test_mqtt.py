@@ -45,6 +45,7 @@ def handler(mocked_doorbell: Doorbell, mocker: MockerFixture) -> MQTTHandler:
     # Mock the client and the sensors so no MQTT connection is made
     mocker.patch("mqtt.get_shared_client", return_value=Client())
     mocker.patch("mqtt.Sensor")
+    mocker.patch("mqtt.BinarySensor")
     mocker.patch("mqtt.Switch")
     mocker.patch("mqtt.DeviceTrigger")
     mocker.patch("mqtt.Event", side_effect=lambda *args, **kwargs: mocker.Mock())
@@ -61,6 +62,7 @@ def test_online_sensor_is_created_when_enabled(mocked_doorbell: Doorbell, mocker
     mocker.patch('mqtt.extract_device_info', return_value=DeviceInfo(name="Outdoor unit", identifiers="id"))
     mocker.patch("mqtt.get_shared_client", return_value=Client())
     mocker.patch("mqtt.Sensor")
+    mocker.patch("mqtt.BinarySensor")
     mocker.patch("mqtt.Switch")
     mocker.patch("mqtt.DeviceTrigger")
     mocker.patch("mqtt.Event", side_effect=lambda *args, **kwargs: mocker.Mock())
@@ -90,6 +92,7 @@ async def test_init(mocked_doorbell, mocker: MockerFixture):
     # Mock the sensors so no MQTT connection is made
     mocker.patch("mqtt.BinarySensor")
     mocker.patch("mqtt.Sensor")
+    mocker.patch("mqtt.BinarySensor")
     mocker.patch("mqtt.Switch")
 
     handler = MQTTHandler(mqtt_config, registry)
@@ -458,3 +461,156 @@ def test_event_entity_keeps_the_other_persistent_values(mocker: MockerFixture, p
     saved = json.loads(persistent_data_file.read_text())["Outdoor unit"]
     assert saved["broadcast_audio_path"] == "/media/a.wav"
     assert saved["last_events"]["id-test_event"]["event_type"] == "ring"
+
+
+def test_video_intercom_event_picture_respects_event_snapshot_option(
+        mocker: MockerFixture, mocked_doorbell: Doorbell, handler: MQTTHandler):
+    publish = mocker.patch.object(handler, "_publish_event_picture")
+    alarm_info = mocker.Mock()
+    alarm_info.byEventType = 2  # AUTHENTICATION_LOG
+    alarm_info.picture = b"\xff\xd8\xff"
+
+    mocked_doorbell._config.event_snapshot = False
+    asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, mocker.Mock(), alarm_info, 0, None))
+    publish.assert_not_called()
+
+    mocked_doorbell._config.event_snapshot = True
+    asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, mocker.Mock(), alarm_info, 0, None))
+    publish.assert_called_once_with(mocked_doorbell, b"\xff\xd8\xff")
+
+
+def test_privacy_mode_omits_card_numbers_in_events_and_resolves_name(
+        mocker: MockerFixture, mocked_doorbell: Doorbell, handler: MQTTHandler):
+    mocked_doorbell._config.privacy_mode = True
+    mocked_doorbell.get_card_employee_no.return_value = "6"
+    mocked_doorbell.get_user_name.return_value = "Fabio"
+    mocker.patch("mqtt.asyncio.sleep", new=mocker.AsyncMock())
+
+    # ACS legal card pass omits card_no
+    acs_alarm = mocker.Mock()
+    acs_alarm.dwMajor = AcsAlarmInfoMajor.MAJOR_EVENT.value
+    acs_alarm.dwMinor = AcsAlarmInfoMajorEvent.MINOR_LEGAL_CARD_PASS.value
+    acs_alarm.struAcsEventInfo.dwDoorNo = 1
+    acs_alarm.struAcsEventInfo.dwEmployeeNo = 6
+    acs_alarm.struAcsEventInfo.byCardNo = b"987654321\x00"
+    handle_trigger = mocker.patch.object(handler, "handle_device_trigger")
+    asyncio.run(handler.acs_alarm(mocked_doorbell, 0, mocker.Mock(), acs_alarm, 0, None))
+    acs_payload = handle_trigger.call_args.args[1]["payload"]
+    assert "card_no" not in acs_payload and acs_payload["event"] == "legal_card_pass"
+
+    # Video intercom unlock omits control_source and number, keeps resolved name
+    door_switch = mocker.Mock()
+    handler._sensors[mocked_doorbell]["door_0"] = door_switch
+    unlock = mocker.Mock()
+    from sdk.hcnetsdk import UnlockType, VideoInterComEventType
+    unlock.byEventType = VideoInterComEventType.UNLOCK_LOG.value
+    unlock.picture = None
+    unlock.uEventInfo.struUnlockRecord.wLockID = 0
+    unlock.uEventInfo.struUnlockRecord.controlSource.return_value = "987654321"
+    unlock.uEventInfo.struUnlockRecord.controlSource_decoded.return_value = "987654321"
+    unlock.uEventInfo.struUnlockRecord.byUnlockType = UnlockType.CARD.value
+    unlock.uEventInfo.struUnlockRecord.dwCardUserID = 6
+    asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, mocker.Mock(), unlock, 0, None))
+    attrs = door_switch.set_attributes.call_args.args[0]
+    assert "control_source" not in attrs and "number" not in attrs
+    assert attrs["name"] == "Fabio"
+
+    # Illegal card swiping omits control_source
+    illegal = mocker.Mock()
+    illegal.byEventType = VideoInterComEventType.ILLEGAL_CARD_SWIPING_EVENT.value
+    illegal.picture = None
+    illegal.uEventInfo.struUnlockRecord.controlSource.return_value = "111222333"
+    handle_trigger.reset_mock()
+    asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, mocker.Mock(), illegal, 0, None))
+    assert handle_trigger.call_args.args[1]["payload"] == {}
+
+
+def test_outdoor_motion_binary_sensor_turns_on_and_clears(
+        mocker: MockerFixture, mocked_doorbell: Doorbell, handler: MQTTHandler):
+    motion_sensor = handler._sensors[mocked_doorbell]["motion"]
+    motion_sensor.off.assert_called_once()
+    motion_sensor.off.reset_mock()
+
+    mocker.patch("mqtt.MOTION_CLEAR_SECONDS", 0)
+    mocker.patch.object(handler, "handle_device_trigger")
+
+    async def run():
+        await handler.motion_detection(mocked_doorbell, 0, mocker.Mock(), mocker.Mock(), 0, None)
+        motion_sensor.on.assert_called_once()
+        await handler._motion_clear_tasks[mocked_doorbell]
+        motion_sensor.off.assert_called_once()
+
+    asyncio.run(run())
+
+
+def test_last_activity_sensor_created_with_diagnostic_and_force_update(
+        mocked_doorbell: Doorbell, mocker: MockerFixture):
+    registry = Registry()
+    registry[0] = mocked_doorbell
+    mocker.patch("mqtt.extract_device_info", return_value=DeviceInfo(name="Outdoor unit", identifiers="id", model="DS-KD8003"))
+    mocker.patch("mqtt.get_shared_client", return_value=Client())
+    sensor_cls = mocker.patch("mqtt.Sensor", side_effect=lambda *args, **kwargs: mocker.Mock())
+    mocker.patch("mqtt.BinarySensor")
+    mocker.patch("mqtt.Switch")
+    mocker.patch("mqtt.DeviceTrigger")
+    mocker.patch("mqtt.Event", side_effect=lambda *args, **kwargs: mocker.Mock())
+
+    handler = MQTTHandler(AppConfig.MQTT(host="localhost"), registry)
+
+    assert "last_activity" in handler._sensors[mocked_doorbell]
+    activity_settings = [
+        call.args[0]
+        for call in sensor_cls.call_args_list
+        if call.args[0].entity.name == "Last activity"
+    ]
+    assert len(activity_settings) == 1
+    entity = activity_settings[0].entity
+    assert entity.entity_category == "diagnostic"
+    assert entity.force_update is True
+    assert handler._sensors[mocked_doorbell]["last_activity"].set_state.call_args.args == (
+        "Connected (OUTDOOR, DS-KD8003)",
+    )
+
+
+def test_last_activity_records_unlock_privacy_and_truncation(
+        mocked_doorbell: Doorbell, mocker: MockerFixture, handler: MQTTHandler):
+    activity_sensor = mocker.Mock()
+    handler._sensors[mocked_doorbell]["last_activity"] = activity_sensor
+
+    # Long message is safely capped to 255 characters while full text is stored in attributes
+    long_msg = "A" * 300
+    handler.record_activity(mocked_doorbell, long_msg, level="warning")
+    state_arg = activity_sensor.set_state.call_args.args[0]
+    attrs_arg = activity_sensor.set_attributes.call_args.args[0]
+    assert len(state_arg) == 255 and state_arg.endswith("…")
+    assert attrs_arg["message"] == long_msg
+    assert attrs_arg["level"] == "warning"
+
+    # Unlock with privacy_mode=True omits badge number in Last activity
+    mocked_doorbell._config.privacy_mode = True
+    mocked_doorbell.get_card_employee_no.return_value = "1"
+    mocked_doorbell.get_user_name.return_value = "Fabio"
+    handler._sensors[mocked_doorbell]["door_0"] = mocker.Mock()
+    mocker.patch.object(handler, "handle_device_trigger")
+    mocker.patch("mqtt.asyncio.sleep", return_value=None)
+
+    unlock = mocker.Mock()
+    from sdk.hcnetsdk import VideoInterComEventType
+    unlock.byEventType = VideoInterComEventType.UNLOCK_LOG.value
+    unlock.picture = None
+    unlock.uEventInfo.struUnlockRecord.wLockID = 0
+    unlock.uEventInfo.struUnlockRecord.controlSource.return_value = "987654321"
+    unlock.uEventInfo.struUnlockRecord.controlSource_decoded.return_value = "987654321"
+    unlock.uEventInfo.struUnlockRecord.byUnlockType = UnlockType.CARD.value
+    unlock.uEventInfo.struUnlockRecord.dwCardUserID = 1
+    asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, mocker.Mock(), unlock, 0, None))
+    assert activity_sensor.set_state.call_args.args == ("Door 1 unlocked via CARD by Fabio",)
+
+    # Unlock with privacy_mode=False includes decoded source
+    mocked_doorbell._config.privacy_mode = False
+    unlock.uEventInfo.struUnlockRecord.controlSource.return_value = "112117981081059900"
+    unlock.uEventInfo.struUnlockRecord.controlSource_decoded.return_value = "public"
+    unlock.uEventInfo.struUnlockRecord.byUnlockType = UnlockType.PASSWORD.value
+    mocked_doorbell.get_user_name.return_value = None
+    asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, mocker.Mock(), unlock, 0, None))
+    assert activity_sensor.set_state.call_args.args == ("Door 1 unlocked via PASSWORD (public)",)

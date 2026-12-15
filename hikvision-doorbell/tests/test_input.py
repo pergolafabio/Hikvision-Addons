@@ -108,3 +108,25 @@ def test_stdin_notice_without_a_valid_device_does_not_send(command, mocker):
 def test_stdin_notice_before_inputs_are_ready_does_not_crash(mocker):
     mocker.patch("input.get_mqtt_input", return_value=None)
     InputReader(Mock()).execute_command("sendNotice indoor")
+
+
+def test_volume_and_motion_stdin_commands(mocker: MockerFixture):
+    mocked_registry = mocker.patch('doorbell.Registry', autospec=True)
+    mocker.patch('input.get_mqtt_input', return_value=None)
+    reader = InputReader(mocked_registry)
+    mocked_doorbell = mocked_registry.getByName('front_door')
+
+    reader.execute_command("setVolume front_door 4")
+    mocked_doorbell.set_audio_out_volume.assert_called_with(volume=4)
+
+    reader.execute_command("setTalkVolume front_door 8")
+    mocked_doorbell.set_audio_out_volume.assert_called_with(talk_volume=8)
+
+    reader.execute_command("motionOn front_door")
+    mocked_doorbell.set_motion_detection.assert_called_with(True)
+
+    reader.execute_command("motionOff front_door")
+    mocked_doorbell.set_motion_detection.assert_called_with(False)
+
+    reader.execute_command("motionSensitivity front_door 3")
+    mocked_doorbell.set_motion_sensitivity.assert_called_with(3)

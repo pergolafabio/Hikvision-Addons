@@ -1,0 +1,57 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect Hikvision Doorbell / Indoor Station",
+        "description": "Enter your Hikvision intercom credentials (SDK port 8000).",
+        "data": {
+          "name": "Device name",
+          "ip": "IP address",
+          "port": "SDK port",
+          "username": "Username",
+          "password": "Password"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure Hikvision Doorbell / Indoor Station",
+        "description": "Update connection details for your Hikvision device.",
+        "data": {
+          "name": "Device name",
+          "ip": "IP address",
+          "port": "SDK port",
+          "username": "Username",
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect or authenticate with the device via Hikvision SDK.",
+      "sdk_error": "Failed to load the Hikvision SDK shared libraries.",
+      "unknown": "Unexpected error occurred."
+    },
+    "abort": {
+      "already_configured": "This Hikvision device is already configured.",
+      "reconfigure_successful": "Device connection settings updated.",
+      "unique_id_mismatch": "The new address belongs to a different Hikvision device."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Hikvision Doorbell Options",
+        "data": {
+          "output_relays": "Override number of door relays (optional)",
+          "snapshot": "Auto-snapshot on ring",
+          "event_snapshot": "Publish snapshot on unlock/authentication events",
+          "privacy_mode": "Privacy mode (omit badge/card numbers from states & logs)",
+          "scenes": "Enable indoor station scenes & alarm controls",
+          "online_sensor": "Enable online state sensor (SDK exception callback)",
+          "call_state_poll": "Call state polling interval in seconds (optional)",
+          "scene_state_poll": "Scene state polling interval (seconds)",
+          "alarm_state_poll": "Alarm state polling interval (seconds)",
+          "sdk_log_level": "Hikvision SDK log level"
+        }
+      }
+    }
+  }
+}

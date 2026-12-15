@@ -1,0 +1,268 @@
+"""Camera platform for Hikvision Doorbell with native HA 2026.11+ two-way audio via go2rtc + ISAPI."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+from urllib.parse import quote
+
+from homeassistant.components.camera import (
+    Camera,
+    CameraEntityFeature,
+    WebRTCAnswer,
+    WebRTCCandidate,
+    WebRTCError,
+    WebRTCMessage,
+    WebRTCSendMessage,
+)
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+
+try:
+    from webrtc_models import RTCIceCandidateInit
+except ImportError:
+    RTCIceCandidateInit = Any  # type: ignore[assignment,misc]
+
+try:
+    from homeassistant.components.camera import CameraEntityCapabilities
+except ImportError:  # Home Assistant < 2026.11
+    CameraEntityCapabilities = None  # type: ignore[assignment,misc]
+
+from . import HikvisionConfigEntry
+from .entity import HikvisionDoorbellEntity
+from .hub import DoorbellHub
+from .isapi_audio import IsapiBackchannelBridge
+
+_LOGGER = logging.getLogger(__name__)
+
+PARALLEL_UPDATES = 1
+
+
+class HikvisionDoorbellCamera(HikvisionDoorbellEntity, Camera):
+    """Hikvision outdoor doorbell camera with RTSP video + ISAPI two-way audio via HA's go2rtc."""
+
+    _attr_supported_features = CameraEntityFeature.STREAM
+    _attr_use_stream_for_stills = False
+
+    def __init__(self, hub: DoorbellHub) -> None:
+        Camera.__init__(self)
+        HikvisionDoorbellEntity.__init__(self, hub, "camera", "Camera")
+        if CameraEntityCapabilities is not None:
+            self._attr_camera_entity_capabilities = CameraEntityCapabilities(
+                two_way_audio=True
+            )
+        self._webrtc_sessions: dict[str, Any] = {}
+        self._pending_candidates: dict[str, list[RTCIceCandidateInit]] = {}
+        self._audio_bridge: IsapiBackchannelBridge | None = None
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Clean up local RTSP->ISAPI two-way audio bridge on unload."""
+        await super().async_will_remove_from_hass()
+        if self._audio_bridge is not None:
+            await self._audio_bridge.async_stop()
+            self._audio_bridge = None
+
+    @property
+    def _stream_identifier(self) -> str:
+        safe_serial = "".join(
+            ch if ch.isalnum() or ch == "_" else "_"
+            for ch in self._hub.serial_number.lower()
+        )
+        return f"hikvision_doorbell_{safe_serial}"
+
+    def _encoded_credentials(self) -> tuple[str, str]:
+        user = quote(self._hub.config.username, safe="")
+        pwd = quote(self._hub.config.password, safe="")
+        return user, pwd
+
+    @property
+    def _rtsp_url(self) -> str:
+        user, pwd = self._encoded_credentials()
+        return f"rtsp://{user}:{pwd}@{self._hub.config.ip}:554/Streaming/Channels/101"
+
+    @property
+    def _isapi_audio_url(self) -> str:
+        user, pwd = self._encoded_credentials()
+        return f"isapi://{user}:{pwd}@{self._hub.config.ip}:80/"
+
+    async def stream_source(self) -> str | None:
+        """Return the RTSP stream URL (used as fallback if go2rtc is unavailable)."""
+        return self._rtsp_url
+
+    async def async_camera_image(
+        self, width: int | None = None, height: int | None = None
+    ) -> bytes | None:
+        """Return a JPEG snapshot from the doorbell."""
+        if self._hub.latest_snapshot_bytes:
+            return self._hub.latest_snapshot_bytes
+        return await self._hub.async_take_snapshot()
+
+    def _get_go2rtc_provider(self) -> Any | None:
+        """Return Home Assistant's built-in go2rtc WebRTCProvider if loaded."""
+        for entry in self.hass.config_entries.async_entries("go2rtc"):
+            provider = getattr(entry, "runtime_data", None)
+            if (
+                provider is not None
+                and hasattr(provider, "_rest_client")
+                and hasattr(provider, "_url")
+                and hasattr(provider, "_session")
+            ):
+                return provider
+        return None
+
+    async def async_handle_async_webrtc_offer(
+        self,
+        offer_sdp: str,
+        session_id: str,
+        send_message: WebRTCSendMessage,
+    ) -> None:
+        """Handle WebRTC offer via HA's built-in go2rtc with RTSP + ISAPI two-way audio."""
+        provider = self._get_go2rtc_provider()
+        if provider is None:
+            # Fallback to Home Assistant's default WebRTC / stream handling (RTSP only)
+            self._pending_candidates.pop(session_id, None)
+            await super().async_handle_async_webrtc_offer(offer_sdp, session_id, send_message)
+            return
+
+        try:
+            from go2rtc_client.exceptions import Go2RtcClientError
+            from go2rtc_client.ws import (
+                Go2RtcWsClient,
+                ReceiveMessages,
+                WebRTCAnswer as Go2RtcAnswer,
+                WebRTCCandidate as Go2RtcCandidate,
+                WebRTCOffer as Go2RtcOffer,
+                WsError,
+            )
+        except ImportError:
+            self._pending_candidates.pop(session_id, None)
+            await super().async_handle_async_webrtc_offer(offer_sdp, session_id, send_message)
+            return
+
+        self._pending_candidates.setdefault(session_id, [])
+        stream_id = self._stream_identifier
+
+        # Detect whether the connected go2rtc instance has the `isapi` module enabled
+        # (HA's built-in go2rtc disables `isapi`, so we transparently bridge via local RTSP backchannel)
+        supports_isapi = False
+        try:
+            schemes = await provider._rest_client.schemes.list()
+            supports_isapi = "isapi" in schemes
+        except Exception as err:
+            _LOGGER.debug("Could not query go2rtc schemes (%r); assuming built-in go2rtc", err)
+
+        rtsp_no_backchannel = f"{self._rtsp_url}#backchannel=0"
+        if supports_isapi:
+            backchannel_url = self._isapi_audio_url
+        else:
+            if self._audio_bridge is None:
+                self._audio_bridge = IsapiBackchannelBridge(
+                    self._hub.config.ip,
+                    self._hub.config.username,
+                    self._hub.config.password,
+                )
+            await self._audio_bridge.async_start()
+            backchannel_url = self._audio_bridge.rtsp_url
+
+        candidate_source_sets = [
+            [
+                rtsp_no_backchannel,
+                backchannel_url,
+                f"ffmpeg:{stream_id}#audio=opus#query=log_level=debug",
+            ],
+            [
+                rtsp_no_backchannel,
+                backchannel_url,
+            ],
+            [
+                self._rtsp_url,
+                f"ffmpeg:{stream_id}#audio=opus#query=log_level=debug",
+            ],
+        ]
+
+        last_err: Exception | None = None
+        registered = False
+        for sources in candidate_source_sets:
+            try:
+                await provider._rest_client.streams.add(stream_id, sources)
+                registered = True
+                break
+            except (Go2RtcClientError, Exception) as err:
+                last_err = err
+                redacted = repr(err).replace(self._hub.config.password, "***")
+                _LOGGER.warning(
+                    "go2rtc streams.add failed for %s (%d sources): %s",
+                    self._hub.config.name,
+                    len(sources),
+                    redacted,
+                )
+
+        if not registered:
+            self._pending_candidates.pop(session_id, None)
+            redacted = str(last_err).replace(self._hub.config.password, "***") if last_err else "unknown error"
+            send_message(
+                WebRTCError(
+                    "go2rtc_webrtc_offer_failed",
+                    f"Unable to register Hikvision stream in go2rtc: {redacted}",
+                )
+            )
+            return
+
+        ws_client = Go2RtcWsClient(provider._session, provider._url, source=stream_id)
+        self._webrtc_sessions[session_id] = ws_client
+
+        @callback
+        def on_messages(message: ReceiveMessages) -> None:
+            value: WebRTCMessage
+            if isinstance(message, Go2RtcCandidate):
+                value = WebRTCCandidate(RTCIceCandidateInit(message.candidate))
+            elif isinstance(message, Go2RtcAnswer):
+                value = WebRTCAnswer(message.sdp)
+            elif isinstance(message, WsError):
+                value = WebRTCError("go2rtc_webrtc_offer_failed", message.error)
+            else:
+                return
+            send_message(value)
+
+        ws_client.subscribe(on_messages)
+        config = self.async_get_webrtc_client_configuration()
+        await ws_client.send(Go2RtcOffer(offer_sdp, config.configuration.ice_servers))
+        for pending in self._pending_candidates.pop(session_id, []):
+            await ws_client.send(Go2RtcCandidate(pending.candidate))
+
+    async def async_on_webrtc_candidate(
+        self, session_id: str, candidate: RTCIceCandidateInit
+    ) -> None:
+        """Forward (or buffer early) browser ICE candidates to go2rtc WebRTC session."""
+        ws_client = self._webrtc_sessions.get(session_id)
+        if ws_client is None:
+            if session_id in self._pending_candidates or self._get_go2rtc_provider() is not None:
+                self._pending_candidates.setdefault(session_id, []).append(candidate)
+                return
+            await super().async_on_webrtc_candidate(session_id, candidate)
+            return
+
+        from go2rtc_client.ws import WebRTCCandidate as Go2RtcCandidate
+
+        await ws_client.send(Go2RtcCandidate(candidate.candidate))
+
+    @callback
+    def close_webrtc_session(self, session_id: str) -> None:
+        """Close the go2rtc WebRTC session."""
+        self._pending_candidates.pop(session_id, None)
+        ws_client = self._webrtc_sessions.pop(session_id, None)
+        if ws_client is not None:
+            self.hass.async_create_task(ws_client.close())
+        else:
+            super().close_webrtc_session(session_id)
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: HikvisionConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+) -> None:
+    """Set up Hikvision Doorbell camera entity (outdoor stations)."""
+    hub: DoorbellHub = entry.runtime_data
+    if not hub.is_indoor:
+        async_add_entities([HikvisionDoorbellCamera(hub)])

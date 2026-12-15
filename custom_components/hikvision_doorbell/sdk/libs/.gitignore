@@ -1,0 +1,2 @@
+# Track Hikvision SDK shared libraries despite root *.so ignore rule
+!*.so

@@ -336,6 +336,11 @@ class EventManager:
                                 continue
                             online_sensor.set_state(new_state)
                             self._online_sensor_states[target_doorbell] = new_state
+                            if hasattr(handler, 'record_activity'):
+                                if new_state == "offline":
+                                    handler.record_activity(target_doorbell, "Device went offline", level="warning")
+                                else:
+                                    handler.record_activity(target_doorbell, "Device is back online", level="info")
                             logger.info(f"Successfully changed entity state for {target_doorbell._config.name} to {new_state}.")
                 except Exception as sensor_err:
                     logger.error(f"Failed to update entity state to {new_state}: {sensor_err}")

@@ -1,0 +1,208 @@
+# Syncs custom_components/hikvision_doorbell to the dedicated Marketplace repository
+# (pergolafabio/hikvision-doorbell) and publishes independent GitHub Releases there.
+#
+# Why a separate target repo? Home Assistant Marketplace rejects repositories that
+# contain repository.yaml (Apps/Add-ons repos). Keeping development here and syncing
+# only the custom component files keeps both the MQTT Apps repo and Marketplace working.
+#
+# Required Actions secret in Hikvision-Addons:
+#   CUSTOM_COMPONENT_SYNC_TOKEN - Fine-grained PAT on pergolafabio/hikvision-doorbell with:
+#     - Contents: Read and write
+#     - Workflows: Read and write
+
+name: Sync & Release Custom Component
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "custom_components/hikvision_doorbell/**"
+      - ".github/workflows/release-custom-component.yml"
+  workflow_dispatch:
+
+jobs:
+  sync-and-release:
+    name: Validate, Sync & Publish Custom Component Release
+    runs-on: ubuntu-latest
+    env:
+      TARGET_REPO: pergolafabio/hikvision-doorbell
+    steps:
+      - name: Checkout source repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Validate custom component syntax
+        run: |
+          pip install flake8
+          python3 -m py_compile custom_components/hikvision_doorbell/*.py custom_components/hikvision_doorbell/sdk/*.py
+          flake8 custom_components/hikvision_doorbell --count --select=E9,F63,F7,F82 --show-source --statistics
+
+      - name: Validate with hassfest
+        uses: home-assistant/actions/hassfest@master
+
+      - name: Sync custom component to Marketplace repo
+        env:
+          SYNC_TOKEN: ${{ secrets.CUSTOM_COMPONENT_SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${SYNC_TOKEN}" ]]; then
+            echo "::error::Missing CUSTOM_COMPONENT_SYNC_TOKEN secret. Create a PAT on ${TARGET_REPO} with Contents (Read & Write) and Workflows (Read & Write) and add it as an Actions secret in Hikvision-Addons."
+            exit 1
+          fi
+
+          SYNC_DIR="/tmp/hikvision-doorbell-sync"
+          rm -rf "$SYNC_DIR"
+
+          if git clone --branch main --single-branch "https://x-access-token:${SYNC_TOKEN}@github.com/${TARGET_REPO}.git" "$SYNC_DIR" 2>/dev/null; then
+            echo "Cloned existing main branch of ${TARGET_REPO}"
+          else
+            echo "Initializing new main branch for ${TARGET_REPO}"
+            rm -rf "$SYNC_DIR"
+            git init -b main "$SYNC_DIR"
+            git -C "$SYNC_DIR" remote add origin "https://x-access-token:${SYNC_TOKEN}@github.com/${TARGET_REPO}.git"
+          fi
+
+          # Remove old tracked files (keep .git)
+          find "$SYNC_DIR" -mindepth 1 -maxdepth 1 ! -name ".git" -exec rm -rf {} +
+
+          # Copy ONLY Marketplace-compatible files (never repository.yaml or add-on dirs)
+          mkdir -p "$SYNC_DIR/custom_components" "$SYNC_DIR/.github/workflows"
+          cp -a custom_components/hikvision_doorbell "$SYNC_DIR/custom_components/"
+          find "$SYNC_DIR/custom_components" -type d -name "__pycache__" -exec rm -rf {} +
+          find "$SYNC_DIR/custom_components" -type f -name "*.pyc" -delete
+
+          cp custom_components/hikvision_doorbell/README.md "$SYNC_DIR/README.md"
+          cp custom_components/hikvision_doorbell/CHANGELOG.md "$SYNC_DIR/CHANGELOG.md"
+          cp LICENSE "$SYNC_DIR/LICENSE"
+
+          cat <<'JSON' > "$SYNC_DIR/hacs.json"
+          {
+            "name": "Hikvision Doorbell",
+            "render_readme": true
+          }
+          JSON
+
+          cat <<'YAML' > "$SYNC_DIR/.github/workflows/hassfest.yaml"
+          name: Validate with hassfest
+
+          on:
+            push:
+            pull_request:
+            schedule:
+              - cron: "0 0 * * *"
+            workflow_dispatch:
+
+          permissions:
+            contents: read
+
+          jobs:
+            validate:
+              runs-on: ubuntu-latest
+              steps:
+                - name: Check out code
+                  uses: actions/checkout@v6
+
+                - name: Run hassfest validation
+                  uses: home-assistant/actions/hassfest@master
+          YAML
+
+          cat <<'YAML' > "$SYNC_DIR/.github/workflows/validate.yaml"
+          name: Validate Marketplace (HACS)
+
+          on:
+            push:
+            pull_request:
+            schedule:
+              - cron: "0 0 * * *"
+            workflow_dispatch:
+
+          permissions:
+            contents: read
+
+          jobs:
+            validate:
+              runs-on: ubuntu-latest
+              steps:
+                - name: Check out code
+                  uses: actions/checkout@v6
+
+                - name: HACS validation
+                  uses: hacs/action@main
+                  with:
+                    category: integration
+          YAML
+
+          git -C "$SYNC_DIR" config user.name "github-actions[bot]"
+          git -C "$SYNC_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$SYNC_DIR" add -A
+          if ! git -C "$SYNC_DIR" diff --cached --quiet; then
+            git -C "$SYNC_DIR" commit -m "Sync Hikvision Doorbell custom component (${GITHUB_SHA::7})"
+            if ! git -C "$SYNC_DIR" push -u origin main; then
+              echo "::error::Failed to push to ${TARGET_REPO}. Ensure CUSTOM_COMPONENT_SYNC_TOKEN has both 'Contents: Read and write' AND 'Workflows: Read and write' permissions."
+              exit 1
+            fi
+            echo "Pushed updated files to ${TARGET_REPO}"
+          else
+            echo "No file changes to sync to ${TARGET_REPO}"
+          fi
+
+      - name: Tag & Publish GitHub Release on Marketplace repo
+        env:
+          GH_TOKEN: ${{ secrets.CUSTOM_COMPONENT_SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          SYNC_DIR="/tmp/hikvision-doorbell-sync"
+          VERSION=$(python3 -c 'import json; print(json.load(open("custom_components/hikvision_doorbell/manifest.json"))["version"])')
+          if [[ -z "$VERSION" ]]; then
+            echo "Unable to parse version from manifest.json"
+            exit 1
+          fi
+          TAG="v$VERSION"
+
+          if gh release view "$TAG" --repo "$TARGET_REPO" >/dev/null 2>&1; then
+            echo "Release $TAG already exists on ${TARGET_REPO}, skipping."
+            exit 0
+          fi
+
+          if ! git -C "$SYNC_DIR" ls-remote --tags origin "refs/tags/$TAG" | grep -q "$TAG"; then
+            git -C "$SYNC_DIR" tag "$TAG"
+            git -C "$SYNC_DIR" push origin "$TAG"
+            echo "Created and pushed tag $TAG on ${TARGET_REPO}"
+          fi
+
+          python3 - "$VERSION" <<'EOF' > release_notes.md
+          import os, re, sys
+
+          version = sys.argv[1]
+          path = "custom_components/hikvision_doorbell/CHANGELOG.md"
+          if os.path.exists(path):
+              text = open(path, encoding="utf-8").read()
+              match = re.search(
+                  rf"^##\s+v?{re.escape(version)}\b[^\n]*\n(.*?)(?=^##\s|\Z)",
+                  text,
+                  flags=re.M | re.S,
+              )
+              print(match.group(1).strip() if match else f"Hikvision Doorbell v{version}")
+          else:
+              print(f"Hikvision Doorbell v{version}")
+          EOF
+
+          zip -r hikvision_doorbell.zip custom_components/hikvision_doorbell \
+            -x "*/__pycache__/*" "*.pyc"
+
+          FLAGS=()
+          if [[ "$VERSION" == *"alpha"* || "$VERSION" == *"beta"* || "$VERSION" == *"rc"* || "$VERSION" =~ [0-9](a|b)[0-9]+$ ]]; then
+            FLAGS+=(--prerelease)
+          fi
+
+          gh release create "$TAG" hikvision_doorbell.zip "${FLAGS[@]}" \
+            --repo "$TARGET_REPO" \
+            --title "Hikvision Doorbell $TAG" \
+            --notes-file release_notes.md

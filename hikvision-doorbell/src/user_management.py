@@ -364,10 +364,16 @@ class UserManager:
                 logger.warning("Unable to remove obsolete entity '{}' from MQTT discovery (MQTT result {})",
                                entity_name, result.rc)
 
+    def _privacy_mode(self) -> bool:
+        return getattr(self._doorbell._config, "privacy_mode", False) is True
+
     def _text_callback(self, key: str):
         def callback(client, user_data, message: MQTTMessage):
             value = message.payload.decode("utf-8").strip()
-            logger.info("User field '{}' updated to '{}' on {}", key, value, self._doorbell._config.name)
+            if key == "card_no" and self._privacy_mode():
+                logger.info("User field 'card_no' {} on {}", "updated" if value else "cleared", self._doorbell._config.name)
+            else:
+                logger.info("User field '{}' updated to '{}' on {}", key, value, self._doorbell._config.name)
             self._set_field(key, value)
         return callback
 
@@ -571,14 +577,24 @@ class UserManager:
         self._select._entity.options = options
         self._select.write_config()
         self._select.select_option(self._label(self._users[self._form["employee_no"]]) if self._form["employee_no"] in self._users else NEW_USER)
+        privacy = self._privacy_mode()
         self._users_sensor.set_state(len(self._users))
-        self._users_sensor.set_attributes({"users": [
-            {"employee_no": number, "name": user.get("name"), "badges": self._cards.get(number, []),
-             "lock": USER_LOCK_LABELS.get(str(self._user_door_no(user)), f"Lock {self._user_door_no(user)}"),
-             "always_valid": not bool((user.get("Valid") or {}).get("enable")),
-             "valid_from": format_time((user.get("Valid") or {}).get("beginTime")) if (user.get("Valid") or {}).get("enable") else "",
-             "valid_until": format_time((user.get("Valid") or {}).get("endTime")) if (user.get("Valid") or {}).get("enable") else ""}
-            for number, user in self._users.items()]})
+        user_entries = []
+        for number, user in self._users.items():
+            entry: dict[str, Any] = {
+                "employee_no": number,
+                "name": user.get("name"),
+                "lock": USER_LOCK_LABELS.get(str(self._user_door_no(user)), f"Lock {self._user_door_no(user)}"),
+                "always_valid": not bool((user.get("Valid") or {}).get("enable")),
+                "valid_from": format_time((user.get("Valid") or {}).get("beginTime")) if (user.get("Valid") or {}).get("enable") else "",
+                "valid_until": format_time((user.get("Valid") or {}).get("endTime")) if (user.get("Valid") or {}).get("enable") else "",
+            }
+            if privacy:
+                entry["badge_count"] = len(self._cards.get(number, []))
+            else:
+                entry["badges"] = self._cards.get(number, [])
+            user_entries.append(entry)
+        self._users_sensor.set_attributes({"users": user_entries})
         return f"{len(self._users)} users"
 
     def _refresh_password_status(self) -> str:
@@ -853,9 +869,10 @@ class UserManager:
         cards_to_add = [card for card in card_nos if card not in existing_cards]
         validity_text = "always valid" if self._always_valid else f"valid {format_time(begin)} to {format_time(end)}"
 
+        privacy = self._privacy_mode()
         changes: list[str] = []
         if existing_user is None:
-            badges_text = ", ".join(card_nos) if card_nos else "none"
+            badges_text = f"{len(card_nos)} badge(s)" if privacy else (", ".join(card_nos) if card_nos else "none")
             action_summary = f"Created user {employee_no} '{name}' ({lock_label}, {validity_text}, badges: {badges_text})"
             logger.info("Creating user {} '{}' on {} ({}, {}, badges: {})",
                         employee_no, name, self._doorbell._config.name, lock_label, validity_text, badges_text)
@@ -874,9 +891,9 @@ class UserManager:
             if validity_text != old_validity:
                 changes.append(f"{old_validity} -> {validity_text}")
             if cards_to_add:
-                changes.append(f"adding badges [{', '.join(cards_to_add)}]")
+                changes.append(f"adding {len(cards_to_add)} badge(s)" if privacy else f"adding badges [{', '.join(cards_to_add)}]")
             if cards_to_delete:
-                changes.append(f"removing badges [{', '.join(cards_to_delete)}]")
+                changes.append(f"removing {len(cards_to_delete)} badge(s)" if privacy else f"removing badges [{', '.join(cards_to_delete)}]")
             summary = ", ".join(changes) if changes else "no changes"
             action_summary = f"Updated user {employee_no} '{name}': {summary}"
             logger.info("Updating user {} '{}' on {}: {}", employee_no, name, self._doorbell._config.name, summary)
@@ -900,11 +917,18 @@ class UserManager:
         self._isapi("PUT", URL_USER_SETUP, {"UserInfo": user})
 
         if cards_to_delete:
-            logger.info("Removing badges {} from user {} '{}' on {}",
-                        ", ".join(cards_to_delete), employee_no, name, self._doorbell._config.name)
+            if privacy:
+                logger.info("Removing {} badge(s) from user {} '{}' on {}",
+                            len(cards_to_delete), employee_no, name, self._doorbell._config.name)
+            else:
+                logger.info("Removing badges {} from user {} '{}' on {}",
+                            ", ".join(cards_to_delete), employee_no, name, self._doorbell._config.name)
             self._isapi("PUT", URL_CARD_DELETE, {"CardInfoDelCond": {"CardNoList": [{"cardNo": card} for card in cards_to_delete]}})
         for card in cards_to_add:
-            logger.info("Adding badge {} to user {} '{}' on {}", card, employee_no, name, self._doorbell._config.name)
+            if privacy:
+                logger.info("Adding badge to user {} '{}' on {}", employee_no, name, self._doorbell._config.name)
+            else:
+                logger.info("Adding badge {} to user {} '{}' on {}", card, employee_no, name, self._doorbell._config.name)
             self._isapi("POST", URL_CARD_RECORD, {"CardInfo": {"employeeNo": employee_no, "cardNo": card, "cardType": "normalCard"}})
 
         self._refresh_users()
@@ -916,10 +940,13 @@ class UserManager:
                 "name": name,
                 "lock": lock_label,
                 "validity": validity_text,
-                "badges": card_nos,
                 "summary": action_summary,
                 "time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             }
+            if privacy:
+                attrs["badge_count"] = len(card_nos)
+            else:
+                attrs["badges"] = card_nos
             if changes:
                 attrs["changes"] = changes
             self._result_sensor.set_attributes(attrs)
@@ -929,9 +956,10 @@ class UserManager:
         employee_no = self._form["employee_no"]
         if employee_no not in self._users:
             raise UserManagementError(f"Unknown user '{employee_no}', pick it in the User select")
+        privacy = self._privacy_mode()
         user_name = str(self._users[employee_no].get("name", ""))
         existing_cards = self._cards.get(employee_no, [])
-        badges_text = ", ".join(existing_cards) if existing_cards else "none"
+        badges_text = f"{len(existing_cards)} badge(s)" if privacy else (", ".join(existing_cards) if existing_cards else "none")
         logger.info("Deleting user {} '{}' (badges: {}) on {}",
                     employee_no, user_name, badges_text, self._doorbell._config.name)
         # Remove the badges too, they would stay on the device without a user
@@ -942,12 +970,16 @@ class UserManager:
         self._clear_form()
         self._refresh_users()
         if self._result_sensor is not None:
-            self._result_sensor.set_attributes({
+            delete_attrs: dict[str, Any] = {
                 "action": "user_deleted",
                 "employee_no": employee_no,
                 "name": user_name,
-                "badges": existing_cards,
                 "summary": f"Deleted user {employee_no} '{user_name}' (badges: {badges_text})",
                 "time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            })
+            }
+            if privacy:
+                delete_attrs["badge_count"] = len(existing_cards)
+            else:
+                delete_attrs["badges"] = existing_cards
+            self._result_sensor.set_attributes(delete_attrs)
         return f"Deleted {employee_no} - {user_name}" if user_name else f"Deleted {employee_no}"

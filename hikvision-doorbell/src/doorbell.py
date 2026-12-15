@@ -9,7 +9,7 @@ import requests
 from requests.auth import HTTPDigestAuth
 from datetime import datetime, time
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 from loguru import logger
 from config import AppConfig
 from sdk.hcnetsdk import BOOL, BYTE, DWORD, NET_DVR_VIDEO_INTERCOM_RELATEDEV_CFG, NET_DVR_CALL_STATUS, NET_DVR_JPEGPARA, NET_DVR_VIDEO_CALL_COND, NET_DVR_CLIENTINFO, NET_DVR_VIDEO_CALL_PARAM, NET_DVR_CONTROL_GATEWAY, NET_DVR_DEVICEINFO_V30, NET_DVR_SETUPALARM_PARAM_V50, NET_DVR_VIDEO_INTERCOM_DEVICEID_CFG,  DeviceAbilityType
@@ -923,7 +923,8 @@ class Doorbell():
         """
 
         # Delegate actual call to helper function
-        output = call_ISAPI(self._sdk, self.user_id, http_method, url, requestBody)
+        output = call_ISAPI(self._sdk, self.user_id, http_method, url, requestBody,
+                            redact_cards=bool(getattr(self._config, "privacy_mode", False)))
         outputBuffer = output.lpOutBuffer
 
         output_char_p = cast(outputBuffer, c_char_p)
@@ -1130,7 +1131,10 @@ class Doorbell():
             response = self._call_isapi("POST", "/ISAPI/AccessControl/CardInfo/Search?format=json", request_body)
             cards = json.loads(response)["CardInfoSearch"].get("CardInfo", [])
         except (SDKError, ValueError, KeyError) as err:
-            logger.debug("Unable to look up card {}: {}", card_no, err)
+            if getattr(self._config, "privacy_mode", False):
+                logger.debug("Unable to look up card: {}", err)
+            else:
+                logger.debug("Unable to look up card {}: {}", card_no, err)
             return None
         return cards[0].get("employeeNo") if cards else None
 
@@ -1139,6 +1143,126 @@ class Doorbell():
         Return the parsed XML document"""
         xml_string = self._call_isapi("GET", "/ISAPI/System/Audio/AudioOut/channels/1")
         return ET.fromstring(xml_string)
+
+    def get_audio_out_capabilities(self) -> Optional[dict[str, dict[str, int]]]:
+        """Return min/max/current values for `volume` and `talkVolume` on channel 1, or None if unsupported."""
+        root = None
+        try:
+            xml_string = self._call_isapi("GET", "/ISAPI/System/Audio/AudioOut/channels/1/capabilities")
+            root = ET.fromstring(xml_string)
+        except (SDKError, ET.ParseError):
+            try:
+                root = self.get_audio_out_settings()
+            except (SDKError, ET.ParseError) as err:
+                logger.debug("Audio output settings not available on {}: {}", self._config.name, err)
+                return None
+
+        result: dict[str, dict[str, int]] = {}
+        for tag in ("volume", "talkVolume"):
+            elem = root.find(f".//{{*}}{tag}")
+            if elem is not None and elem.text and elem.text.strip().isdigit():
+                min_val = int(elem.attrib["min"]) if elem.attrib.get("min", "").isdigit() else 0
+                max_val = int(elem.attrib["max"]) if elem.attrib.get("max", "").isdigit() else 10
+                result[tag] = {"value": int(elem.text.strip()), "min": min_val, "max": max_val}
+        return result or None
+
+    def set_audio_out_volume(self, volume: Optional[int] = None, talk_volume: Optional[int] = None) -> tuple[int, int]:
+        """Update speaker output volume and/or talk volume via ISAPI, preserving the other value."""
+        current_volume, current_talk = 7, 7
+        try:
+            current_settings = self.get_audio_out_settings()
+            vol_el = current_settings.find('.//{*}volume')
+            if vol_el is not None and vol_el.text and vol_el.text.strip().isdigit():
+                current_volume = int(vol_el.text.strip())
+            talk_el = current_settings.find('.//{*}talkVolume')
+            if talk_el is not None and talk_el.text and talk_el.text.strip().isdigit():
+                current_talk = int(talk_el.text.strip())
+        except (SDKError, ET.ParseError):
+            pass
+
+        new_volume = current_volume if volume is None else int(volume)
+        new_talk = current_talk if talk_volume is None else int(talk_volume)
+        url = "/ISAPI/System/Audio/AudioOut/channels/1"
+        requestBody = (
+            "<AudioOut><id>1</id><AudioOutVolumelist><AudioOutVlome>"
+            "<type>audioOutput</type>"
+            f"<volume>{new_volume}</volume><talkVolume>{new_talk}</talkVolume>"
+            "</AudioOutVlome></AudioOutVolumelist></AudioOut>"
+        )
+        self._call_isapi("PUT", url, requestBody)
+        return new_volume, new_talk
+
+    def get_motion_detection_settings(self) -> Optional[dict[str, Any]]:
+        """Return motion detection enabled state and sensitivity (with min/max) on channel 1, or None if unsupported."""
+        url = "/ISAPI/System/Video/inputs/channels/1/motionDetection"
+        try:
+            xml_string = self._call_isapi("GET", url)
+            root = ET.fromstring(xml_string)
+        except (SDKError, ET.ParseError) as err:
+            logger.debug("Motion detection settings not available on {}: {}", self._config.name, err)
+            return None
+        enabled_el = root.find("{*}enabled")
+        if enabled_el is None or not enabled_el.text:
+            return None
+
+        result: dict[str, Any] = {"enabled": enabled_el.text.strip().lower() == "true"}
+        sens_el = root.find(".//{*}sensitivityLevel")
+        if sens_el is not None and sens_el.text and sens_el.text.strip().isdigit():
+            level = int(sens_el.text.strip())
+            min_val, max_val = 0, (100 if level > 6 else 6)
+            try:
+                cap_xml = self._call_isapi("GET", f"{url}/capabilities")
+                cap_root = ET.fromstring(cap_xml)
+                cap_sens = cap_root.find(".//{*}sensitivityLevel")
+                if cap_sens is not None:
+                    if cap_sens.attrib.get("min", "").isdigit():
+                        min_val = int(cap_sens.attrib["min"])
+                    if cap_sens.attrib.get("max", "").isdigit():
+                        max_val = int(cap_sens.attrib["max"])
+            except (SDKError, ET.ParseError):
+                pass
+            result["sensitivity"] = level
+            result["sensitivity_min"] = min_val
+            result["sensitivity_max"] = max_val
+        return result
+
+    def get_motion_detection(self) -> Optional[bool]:
+        """Return whether motion detection is enabled on channel 1, or None if unsupported."""
+        settings = self.get_motion_detection_settings()
+        return settings["enabled"] if settings is not None else None
+
+    def set_motion_detection(self, enabled: bool) -> bool:
+        """Enable or disable motion detection on channel 1 while preserving sensitivity and regions."""
+        url = "/ISAPI/System/Video/inputs/channels/1/motionDetection"
+        xml_string = self._call_isapi("GET", url)
+        value = "true" if enabled else "false"
+        updated_xml, count = re.subn(
+            r"(<enabled\b[^>]*>)(?:true|false)(</enabled>)",
+            rf"\g<1>{value}\g<2>",
+            xml_string,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+        if count == 0:
+            raise ValueError("Unable to find <enabled> tag in motionDetection XML")
+        self._call_isapi("PUT", url, updated_xml)
+        return enabled
+
+    def set_motion_sensitivity(self, level: int) -> int:
+        """Update motion detection sensitivityLevel on channel 1 while preserving enabled state and regions."""
+        url = "/ISAPI/System/Video/inputs/channels/1/motionDetection"
+        xml_string = self._call_isapi("GET", url)
+        updated_xml, count = re.subn(
+            r"(<sensitivityLevel\b[^>]*>)\d+(</sensitivityLevel>)",
+            rf"\g<1>{int(level)}\g<2>",
+            xml_string,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+        if count == 0:
+            raise ValueError("Unable to find <sensitivityLevel> tag in motionDetection XML")
+        self._call_isapi("PUT", url, updated_xml)
+        return int(level)
 
     def mute_audio_output(self):
         try:

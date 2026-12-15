@@ -1,6 +1,6 @@
 name: Hikvision Doorbell
 description: Connect your Hikvision doorbells to Home Assistant
-version: '3.0.35'
+version: '3.0.38'
 image: ghcr.io/pergolafabio/hikvision-doorbell
 slug: hikvision_doorbell
 url: https://github.com/pergolafabio/Hikvision-Addons/tree/main/doorbell
@@ -24,6 +24,9 @@ options:
       ip: ""
       username: admin
       password: ""
+      snapshot: true
+      event_snapshot: true
+      privacy_mode: false
       scenes: false
       online_sensor: false
   system:
@@ -41,6 +44,8 @@ schema:
       password: str
       output_relays: "int?"
       snapshot: "bool?"
+      event_snapshot: "bool?"
+      privacy_mode: "bool?"
       scenes: "bool?"
       online_sensor: "bool?"
       call_state_poll: "int?"
