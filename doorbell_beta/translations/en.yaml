@@ -55,7 +55,7 @@ configuration:
       aiohikvision:
         name: Use aiohikvision
         description: >-
-          (optional) Send the ISAPI requests with the aiohikvision library, over the same port, instead of with the Hikvision SDK. Events and calls still use the SDK. Disabled by default.
+          (optional) Talk to this doorbell with the aiohikvision library, over the same port, instead of with the Hikvision SDK - events, doors, calls, audio, snapshots and notices included. The access control events of face and card terminals (DS-K1T...) are not received this way yet. Disabled by default.
       call_state_poll:
         name: Call State Poll Interval
         description: >-

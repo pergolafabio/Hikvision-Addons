@@ -2,6 +2,8 @@
 
 The current setup only works for x86/x64 system due to the HikVision SDK native libraries used, and has been tested on a Linux OS (Linux Mint).
 
+A doorbell with the `aiohikvision` option on does not use the SDK: `src/intercom.py` talks to it, and `src/alarms.py` turns its alarms into the structures the event handlers get from the SDK. When every doorbell has the option on, the SDK is not loaded at all, so its libraries are not needed.
+
 ## Requirements
 
 - Python 3.13

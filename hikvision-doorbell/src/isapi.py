@@ -8,7 +8,7 @@ threads of the MQTT client. The requests run in an event loop of their own, in a
 import asyncio
 import sys
 import threading
-from typing import Any, Coroutine, Optional
+from typing import Any, Coroutine, Optional, TypeVar
 
 import aiohttp
 from aiohikvision import BadCredentials, DeviceRejected, Forbidden, HikvisionError, LockedOut, Unreachable, Unsupported
@@ -35,6 +35,8 @@ NET_DVR_USER_LOCKED = 153
 CALL_WITHIN = 60
 # Seconds to end the session on the device when closing
 CLOSE_WITHIN = 10
+
+T = TypeVar("T")
 
 _loop: Optional[asyncio.AbstractEventLoop] = None
 _loop_thread: Optional[threading.Thread] = None
@@ -89,7 +91,7 @@ def _background_loop() -> asyncio.AbstractEventLoop:
         return _loop
 
 
-def _wait_for(coroutine: Coroutine[Any, Any, Any], within: float) -> Any:
+def _wait_for(coroutine: Coroutine[Any, Any, T], within: Optional[float]) -> T:
     """Run a coroutine in the loop of the requests, and wait for its result."""
     future = asyncio.run_coroutine_threadsafe(coroutine, _background_loop())
     try:
@@ -118,13 +120,8 @@ class IsapiClient:
         """
         logger.debug("Call ISAPI through aiohikvision, request method url body: {} {} {}",
                      http_method, url, self._redacted(redact_passwords(request_body)))
-        message = f"Error while calling ISAPI {url}"
-        try:
-            response: str = _wait_for(self._request(http_method.upper(), url, request_body), CALL_WITHIN)
-        except HikvisionError as err:
-            raise IsapiError(message, sdk_error_code(err), describe(err)) from err
-        except TimeoutError as err:
-            raise IsapiError(message, NET_DVR_NETWORK_RECV_TIMEOUT, "no answer in time") from err
+        response = self._run(f"Error while calling ISAPI {url}",
+                             self._request(http_method.upper(), url, request_body), CALL_WITHIN)
         logger.debug("Response output: {}", self._redacted(response))
         return response
 
@@ -141,16 +138,29 @@ class IsapiClient:
         except (HikvisionError, TimeoutError) as err:
             logger.debug("The ISAPI session did not end cleanly: {}", err)
 
+    def _run(self, message: str, coroutine: Coroutine[Any, Any, T], within: Optional[float]) -> T:
+        """Run a coroutine and wait for its result; a failure is an IsapiError that starts with `message`."""
+        try:
+            return _wait_for(coroutine, within)
+        except HikvisionError as err:
+            raise IsapiError(message, sdk_error_code(err), describe(err)) from err
+        except TimeoutError as err:
+            raise IsapiError(message, NET_DVR_NETWORK_RECV_TIMEOUT, "no answer in time") from err
+
     def _redacted(self, text: str) -> str:
         return redact_card_numbers(text) if self._redact_cards else text
 
-    async def _request(self, http_method: str, url: str, request_body: str) -> str:
+    async def _linked(self) -> SdkLink:
+        """Return the link to the device, made the first time; its first command logs in."""
         if self._link is None:
             self._session = aiohttp.ClientSession()
-            # trusted: the SDK logged in with this account already
-            self._link = SdkLink(self._session, self._endpoint, self._username, self._password, trusted=True)
+            self._link = SdkLink(self._session, self._endpoint, self._username, self._password)
+        return self._link
+
+    async def _request(self, http_method: str, url: str, request_body: str) -> str:
+        link = await self._linked()
         is_json = request_body.lstrip().startswith(("{", "["))
-        reply = await self._link.call(
+        reply = await link.call(
             http_method,
             url,
             body=request_body or None,
