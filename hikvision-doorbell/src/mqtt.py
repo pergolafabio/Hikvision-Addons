@@ -320,7 +320,7 @@ DEVICE_TRIGGERS_DEFINITIONS_EVENT: dict[VideoInterComEventType, DeviceTriggerMet
 """Define the attributes of each DeviceTrigger entity, indexing them by the enum VideoInterComEventType"""
 
 EVENT_ENTITIES: dict[str, tuple[str, Optional[str], list[str]]] = {
-    "ring": ("Ring", "doorbell", ["ringing"]),
+    "ring": ("Ring", "doorbell", ["ring", "ringing"]),
     "video_intercom_alarm": ("Video intercom alarm", None, [metadata['name'] for metadata in DEVICE_TRIGGERS_DEFINITIONS.values()]),
     "video_intercom_event": ("Video intercom event", None, [metadata['name'] for metadata in DEVICE_TRIGGERS_DEFINITIONS_EVENT.values()]),
     "acs_alarm": ("Access control alarm", None, ["major_event minor_legal_card_pass", "major_event minor_face_verify_pass", "major_event minor_fingerprint_compare_pass"]),
@@ -428,6 +428,8 @@ class MQTTHandler(EventHandler):
                 # Keep the event types learned at runtime, otherwise the discovery config changes at every restart
                 known_types = list(event_types)
                 known_types += [t for t in _load_last_event(device.name, event_unique_id).get("event_types", []) if t not in known_types]
+                if device_class == "doorbell":
+                    known_types = [event_type for event_type in known_types if event_type in ("ring", "ringing")]
                 event_info = EventInfo(name=event_name, device=device, device_class=device_class, event_types=known_types,
                                        unique_id=event_unique_id)
                 event_entity = Event(Settings(mqtt=mqtt_settings, entity=event_info, manual_availability=True))

@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.0.39 - 2026-12-18
+
+### Fix
+
+- MQTT Ring event entity now advertises Home Assistant's standard `ring` event type while continuing to emit the existing `ringing` event
+
 ## 3.0.38 - 2026-12-15
 
 ### Added

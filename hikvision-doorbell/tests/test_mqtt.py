@@ -412,10 +412,10 @@ def test_every_event_entity_has_event_types():
 
 
 def test_event_entity_discovery_config(mocker: MockerFixture):
-    event, publish = _event_entity(mocker, ["ringing"])
+    event, publish = _event_entity(mocker, EVENT_ENTITIES["ring"][2])
     config = event.generate_config()
     assert event.config_topic == "homeassistant/event/Outdoor-unit/Test-event/config"
-    assert config["event_types"] == ["ringing"]
+    assert config["event_types"] == ["ring", "ringing"]
     assert config["state_topic"] == event.state_topic
     assert config["unique_id"] == "id-test_event"
 
