@@ -318,7 +318,7 @@ def test_recovered_doorbell_connects_with_the_same_config(recovering, mocker: Mo
     registry = Registry()
     handler = mqtt.MQTTHandler(config, registry)
 
-    asyncio.run(main.retry_connection(0, recovering._config, None, registry, handler))
+    asyncio.run(main.retry_connection(0, recovering._config, None, registry, mocker.Mock(), handler))
 
     get_shared_client.assert_called_once_with(config, "Front")
 
@@ -328,7 +328,7 @@ def test_recovery_is_retried_when_the_broker_is_down(recovering, mocker: MockerF
     registry = Registry()
     handler = mqtt.MQTTHandler(AppConfig.MQTT(host="localhost"), registry)
 
-    asyncio.run(main.retry_connection(0, recovering._config, None, registry, handler))
+    asyncio.run(main.retry_connection(0, recovering._config, None, registry, mocker.Mock(), handler))
 
     assert "call" in handler._sensors[recovering]
     # Do not log in twice, the events would be received twice

@@ -5,6 +5,7 @@ import unicodedata
 import json
 import os
 import stat
+import threading
 import requests
 from requests.auth import HTTPDigestAuth
 from datetime import datetime, time
@@ -12,7 +13,8 @@ import time
 from typing import Any, Callable, Optional
 from loguru import logger
 from config import AppConfig
-from isapi import IsapiClient
+from aiohikvision.sdk.alarm_frames import PortAlarm
+from intercom import IntercomClient
 from sdk.hcnetsdk import BOOL, BYTE, DWORD, NET_DVR_VIDEO_INTERCOM_RELATEDEV_CFG, NET_DVR_CALL_STATUS, NET_DVR_JPEGPARA, NET_DVR_VIDEO_CALL_COND, NET_DVR_CLIENTINFO, NET_DVR_VIDEO_CALL_PARAM, NET_DVR_CONTROL_GATEWAY, NET_DVR_DEVICEINFO_V30, NET_DVR_SETUPALARM_PARAM_V50, NET_DVR_VIDEO_INTERCOM_DEVICEID_CFG,  DeviceAbilityType
 from sdk.utils import SDKError, call_ISAPI
 from sdk.hcnetsdk import NET_DVR_NOTICE_DATA, NET_DVR_SEND_NOTICE_DATA, NET_DVR_TIME_EX, MAX_NOTICE_IMAGE_BYTES
@@ -39,8 +41,14 @@ class DeviceType(IntEnum):
     HD = 31
     AccessControlTerminal = 861
 
+# The video intercom stations: every other type is an access control device
+INTERCOM_TYPES = (DeviceType.OUTDOOR, DeviceType.INDOOR, DeviceType.VillaVTO, DeviceType.HD)
+
 import re
 import unicodedata
+
+# What the two codecs of a device are called by ffmpeg
+FFMPEG_CODECS = {"G.711ulaw": "pcm_mulaw", "G.711alaw": "pcm_alaw"}
 
 def sanitize_doorbell_name(doorbell_name: str) -> str:
     if not doorbell_name:
@@ -60,7 +68,9 @@ class Doorbell():
     Call `logout` when you want to stop receiving events.
     """
     user_id: int
-    '''Provided by the SDK after login'''
+    '''Provided by the SDK after login; -1 without the SDK'''
+    _client: Optional[IntercomClient] = None
+    '''The connection of aiohikvision when the doorbell does not use the SDK, None otherwise'''
     _id: int
     '''Used internally to distinguish between multiple doorbells'''
     _type: DeviceType
@@ -69,20 +79,20 @@ class Doorbell():
     _previouse_audio_out_volume: str
     '''Used to unmute the doorbell by changing the audio out volume from 0 to the previouse value '''
 
-    def __init__(self, id: int, config: AppConfig.Doorbell, sdk: CDLL):
+    def __init__(self, id: int, config: AppConfig.Doorbell, sdk: Optional[CDLL]):
         """
         Parameters:
             id: ID used internally to reference to this doorbell
+            sdk: the loaded SDK, None when every doorbell has the `aiohikvision` option on
         """
         logger.debug("Setting up doorbell: {}", config.name)
         self._sdk = sdk
         self._config = config
         self._id = id
         self._previouse_audio_out_volume = "5"
-        self._isapi: Optional[IsapiClient] = None
         if getattr(config, "aiohikvision", False):
-            self._isapi = IsapiClient(config.ip, config.port or 8000, config.username, config.password,
-                                      redact_cards=bool(getattr(config, "privacy_mode", False)))
+            self.user_id = -1
+            self._client = self._make_client(config.ip)
 
         '''
         # Add these for SIP chime functionality
@@ -91,19 +101,28 @@ class Doorbell():
         self.sip_sock.bind(("", 0)) # Bind to OS-assigned port
         '''
         
+    def _make_client(self, ip: str) -> IntercomClient:
+        """Return a connection of aiohikvision to a device that has the account of this one"""
+        return IntercomClient(ip, self._config.port or 8000, self._config.username, self._config.password,
+                              redact_cards=bool(getattr(self._config, "privacy_mode", False)))
+
+    def _identify(self, client: IntercomClient):
+        """Log in with aiohikvision, and fill the device information the SDK gives"""
+        identity = client.identity()
+        if identity is None:
+            raise RuntimeError(f"{self._config.name} did not say what device it is")
+        serial = identity.serial.encode("utf-8")[:sizeof(self._device_info.sSerialNumber)]
+        memmove(self._device_info.sSerialNumber, serial, len(serial))
+        self._device_info.wDevType = identity.type_number
+
     def authenticate(self):
         '''Authenticate with the remote doorbell'''
         logger.debug("Logging into doorbell")
         self._device_info = NET_DVR_DEVICEINFO_V30()
-        self.user_id = self._sdk.NET_DVR_Login_V30(
-            bytes(self._config.ip, 'utf8'),
-            self._config.port,
-            bytes(self._config.username, 'utf8'),
-            bytes(self._config.password, 'utf8'),
-            self._device_info
-        )
-        if self.user_id < 0:
-            raise SDKError(self._sdk, f"Error while logging into {self._config.name}")
+        if self._client is not None:
+            self._identify(self._client)
+        else:
+            self._login_with_sdk()
 
         try:
             self._type = DeviceType(self._device_info.wDevType)
@@ -115,8 +134,37 @@ class Doorbell():
                      self._device_info.serialNumber(), self._type.name)
         logger.info("Connected to doorbell: {} type: {}", self._config.name, self._type.name)
 
+    def _login_with_sdk(self):
+        self.user_id = self._sdk.NET_DVR_Login_V30(
+            bytes(self._config.ip, 'utf8'),
+            self._config.port,
+            bytes(self._config.username, 'utf8'),
+            bytes(self._config.password, 'utf8'),
+            self._device_info
+        )
+        if self.user_id < 0:
+            raise SDKError(self._sdk, f"Error while logging into {self._config.name}")
+
+    @property
+    def uses_sdk(self) -> bool:
+        """Whether the SDK talks to this doorbell, rather than aiohikvision"""
+        return self._client is None
+
+    def listen(self, on_alarm: Callable[[PortAlarm], None], on_connection: Callable[[bool], None]):
+        """Receive events from the doorbell without the SDK. authenticate() must be called first.
+
+        See `IntercomClient.listen`: both are called in another thread.
+        """
+        if self._client is None:
+            raise RuntimeError("The events of this doorbell come from the SDK: use setup_alarm()")
+        if self._type not in INTERCOM_TYPES:
+            logger.warning("The access control events of {} are not read without the SDK yet: "
+                           "turn its `aiohikvision` option off to receive them", self._config.name)
+        logger.debug("Arming the device via aiohikvision")
+        self._client.listen(on_alarm, on_connection)
+
     def setup_alarm(self):
-        '''Receive events from the doorbell. authenticate() must be called first.'''
+        '''Receive events from the doorbell, through the SDK. authenticate() must be called first.'''
 
         alarm_param = NET_DVR_SETUPALARM_PARAM_V50()
         alarm_param.dwSize = sizeof(NET_DVR_SETUPALARM_PARAM_V50)
@@ -133,14 +181,15 @@ class Doorbell():
         if alarm_handle < 0:
             raise SDKError(self._sdk, f"Error while listening to events in {self._config.name}")
 
-    def close_isapi(self):
-        """End the session of the ISAPI requests on the device, when they do not go through the SDK"""
-        isapi = getattr(self, "_isapi", None)
-        if isapi is not None:
-            isapi.close()
+    def close(self):
+        """Stop the events and end the session on the device, when the doorbell does not use the SDK"""
+        if self._client is not None:
+            self._client.close()
 
     def logout(self):
-        self.close_isapi()
+        if self._client is not None:
+            self._client.close()
+            return
         logout_result = self._sdk.NET_DVR_Logout_V30(self.user_id)
         if not logout_result:
             logger.debug("SDK logout result {}", logout_result)
@@ -176,7 +225,14 @@ class Doorbell():
         logger.info(" Com {} locked by ISAPI", com_id +1)
 
     def unlock_door(self, lock_id: int):
-        if not self._type is DeviceType.INDOOR:
+        if self._client is not None and self._type is not DeviceType.INDOOR:
+            try:
+                self._client.open_door(lock_id)
+            except SDKError as err:
+                logger.debug("Opening the door failed: {}, trying ISAPI", err)
+                self._call_isapi("PUT", f"/ISAPI/AccessControl/RemoteControl/door/{lock_id+1}",
+                                 "<RemoteControlDoor><cmd>open</cmd></RemoteControlDoor>")
+        elif not self._type is DeviceType.INDOOR:
             """ Unlock the specified door using the SKD NET_DVR_RemoteControl.
             If that fails, fallback to ISAPI `/ISAPI/AccessControl/RemoteControl/door/`.
 
@@ -204,16 +260,26 @@ class Doorbell():
             url = "/ISAPI/AccessControl/RemoteControl/door/" + str(lock_id+1)
             requestBody = "<RemoteControlDoor><channelNo>1</channelNo><cmd>open</cmd><controlType>monitor</controlType></RemoteControlDoor>"
 
-            logger.debug("NET_DVR_RemoteControl failed with code {}, trying ISAPI", self._sdk.NET_DVR_GetLastError())
+            logger.debug("Opening door {} of the indoor station via ISAPI", lock_id + 1)
             self._call_isapi("PUT", url, requestBody)
 
-        logger.info(" Door {} unlocked by SDK", lock_id + 1)
+        logger.info(" Door {} unlocked", lock_id + 1)
 
     def get_outdoor_ip(self) -> Optional[str]:
             """
             Retrieves the IP address of the linked Main Door Station.
             Command: 16006 (NET_DVR_GET_VIDEO_INTERCOM_RELATEDEV_CFG)
             """
+
+            if self._client is not None:
+                try:
+                    ip_address = self._client.linked_door_station()
+                except SDKError as err:
+                    logger.error("Failed to get intercom config. Error: {}", err)
+                    return None
+                if ip_address is None:
+                    logger.warning("No related devices found for {}", self._config.name)
+                return ip_address
 
             # 1. Initialize the structure
             config_struct = NET_DVR_VIDEO_INTERCOM_RELATEDEV_CFG()
@@ -357,6 +423,9 @@ class Doorbell():
             return filename
         # --- ISAPI HTTP BLOCK END ---
 
+        if self._client is not None:
+            return self._take_snapshot_without_sdk(self._client, target_ip)
+
         target_user_id = self.user_id
         temp_user_id = -1
 
@@ -445,6 +514,26 @@ class Doorbell():
                 logger.debug("Logging out of temporary session {}", temp_user_id)
                 self._sdk.NET_DVR_Logout_V30(temp_user_id)
 
+    def _take_snapshot_without_sdk(self, client: IntercomClient, target_ip: Optional[str]) -> Optional[str]:
+        """Take the snapshot through port 8000; `target_ip` is the station that has the camera"""
+        if not target_ip:
+            logger.error("Could not find linked outdoor IP for {}", self._config.name)
+            return None
+        is_linked_station = target_ip != self._config.ip
+        camera = self._make_client(target_ip) if is_linked_station else client
+        try:
+            picture = camera.picture()
+        except SDKError as err:
+            logger.error("Failed to take a snapshot of {}: {}", self._config.name, err)
+            return None
+        finally:
+            if is_linked_station:
+                camera.close()
+        filename = self._save_snapshot_result(picture)
+        if filename:
+            self._notify_snapshot_update(filename)
+        return filename
+
     def _notify_snapshot_update(self, filename: str):
         """Notify that a new snapshot was taken"""
         # You'll need a way to access the MQTTInput instance
@@ -473,6 +562,11 @@ class Doorbell():
         """ Answer the specified door using the NET_DVR_VIDEO_CALL_PARAM.
             command type: 0- Request call, 1- cancel call, 2- answer the call, 3- refuse the call, 4- called timeout, 5- end the call, 6- the device is busy, 7- the device is busy. 
         """
+        if self._client is not None:
+            self._client.send_call_signal(cmd_type)
+            logger.info("Callsignal {} sent with aiohikvision", cmd_type)
+            return
+
         gw = NET_DVR_VIDEO_CALL_PARAM()
         gw.dwSize = sizeof(NET_DVR_VIDEO_CALL_PARAM)
         gw.dwCmdType = cmd_type
@@ -558,6 +652,11 @@ class Doorbell():
 
     def send_call_to_device(self,floor=1,room=1,building=1,unit=1,dev_index=0):
 
+        if self._client is not None:
+            logger.info("Sending call building={} unit={} floor={} room={}", building, unit, floor, room)
+            self._client.ring(building=building, unit=unit, floor=floor, room=room, dev_index=dev_index)
+            return True
+
         try:
             if hasattr(self, 'config_handle'):
                 logger.debug("cleaning up call sessions")
@@ -625,6 +724,9 @@ class Doorbell():
     
     def stop_call_to_device(self):
 
+        if self._client is not None:
+            return self._client.stop_ring()
+
         if self.config_handle < 0:
             return False
 
@@ -662,7 +764,22 @@ class Doorbell():
             self.real_play_handle = -1
             logger.info("Video preview stopped.")
 
+    def _start_voice_without_sdk(self, client: IntercomClient, audio_file_path: Optional[str]) -> bool:
+        """Open the voice of the device, and play a file in the background when there is one"""
+        try:
+            codec = client.open_voice()
+        except SDKError as err:
+            logger.error("The voice of {} did not open: {}", self._config.name, err)
+            return False
+        logger.info("Voice of {} open, codec {}", self._config.name, codec)
+        if audio_file_path:
+            threading.Thread(target=self._stream_audio_file, args=(audio_file_path, codec), daemon=True).start()
+        return True
+
     def start_voice_talk(self,audio_file_path=None):
+        if self._client is not None:
+            self._start_voice_without_sdk(self._client, audio_file_path)
+            return
         if not hasattr(self, "voice_talk_handle") or self.voice_talk_handle < 0:
             self.voice_talk_handle = self._sdk.NET_DVR_StartVoiceCom_V30(
                 self.user_id, 1, 0, None, None
@@ -685,6 +802,8 @@ class Doorbell():
                     ).start()
 
     def start_voice_forwarding(self, audio_file_path=None):
+        if self._client is not None:
+            return self._start_voice_without_sdk(self._client, audio_file_path)
         if not hasattr(self, "voice_talk_handle") or self.voice_talk_handle < 0:
             self.voice_talk_handle = self._sdk.NET_DVR_StartVoiceCom_MR_V30(
                 self.user_id, 1, None, None
@@ -707,7 +826,7 @@ class Doorbell():
 
         return True
     
-    def _stream_audio_file(self, file_path_or_url):
+    def _stream_audio_file(self, file_path_or_url, codec="G.711ulaw"):
             import time, os, io, tempfile, requests
             from pydub import AudioSegment
 
@@ -739,16 +858,20 @@ class Doorbell():
                     return
                 
 
-                logger.info("Converting audio for Hikvision G711 μ-law: {}", target_path)
+                logger.info("Converting audio for Hikvision {}: {}", codec, target_path)
 
                 audio = AudioSegment.from_file(target_path)
                 audio = audio.set_frame_rate(8000).set_channels(1).set_sample_width(2)
 
                 wav_buffer = io.BytesIO()
-                audio.export(wav_buffer, format="wav", codec="pcm_mulaw", parameters=["-ar", "8000", "-ac", "1"])
+                audio.export(wav_buffer, format="wav", codec=FFMPEG_CODECS[codec], parameters=["-ar", "8000", "-ac", "1"])
                 raw_data = wav_buffer.getvalue()[44:]
 
                 logger.info("Audio converted: {} Hz, {} channel, {} bytes", 8000, 1, len(raw_data))
+
+                if self._client is not None:
+                    self._play_without_sdk(self._client, raw_data)
+                    return
 
                 frame_size = 160
                 frame_time = 0.020
@@ -783,7 +906,8 @@ class Doorbell():
                 time.sleep(0.2)
                 if hasattr(self, "voice_talk_handle") and self.voice_talk_handle >= 0:
                     self.stop_voice_talk()
-            except requests.RequestException as e:
+            except Exception as e:
+                # Whatever went wrong, the device must not be left with its voice open
                 self.stop_voice_talk()
                 logger.error(f"Exception during audio streaming: {e}")
 
@@ -794,7 +918,24 @@ class Doorbell():
                     except Exception:
                         pass
 
+    def _play_without_sdk(self, client: IntercomClient, sound: bytes):
+        """Play sound through the open voice of the device, then close it"""
+        try:
+            time.sleep(0.5)
+            client.play(sound)
+            logger.info("Audio streaming completed")
+            time.sleep(0.2)
+        except SDKError as err:
+            logger.error("Audio streaming failed: {}", err)
+        finally:
+            self.stop_voice_talk()
+
     def stop_voice_talk(self):
+        if self._client is not None:
+            if self._client.close_voice():
+                logger.info("Voice intercom stopped.")
+            return
+
         if hasattr(self, "voice_talk_handle") and self.voice_talk_handle >= 0:
             self._sdk.NET_DVR_StopVoiceCom(self.voice_talk_handle)
             self.voice_talk_handle = -1
@@ -848,11 +989,35 @@ class Doorbell():
         self._send_sip_packet(cancel_packet)
     '''
         
+    def _load_notice_image(self, image: str) -> bytes:
+        """Read the JPEG of a notice from a local path or an HTTP(S) URL"""
+        if image.lower().startswith(("https://", "http://")):
+            try:
+                with requests.get(image, stream=True, timeout=(5, 10)) as response:
+                    response.raise_for_status()
+                    data = bytearray()
+                    for chunk in response.iter_content(chunk_size=8192):
+                        if len(data) + len(chunk) > MAX_NOTICE_IMAGE_BYTES:
+                            raise ValueError("Notice JPEG exceeds 512 KiB")
+                        data.extend(chunk)
+                    data = bytes(data)
+            except requests.RequestException:
+                raise ValueError("Unable to fetch notice JPEG over HTTP(S)") from None
+        else:
+            flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+            with os.fdopen(os.open(image, flags), "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ValueError("Notice JPEG must be a regular file")
+                data = stream.read(MAX_NOTICE_IMAGE_BYTES + 1)
+        if len(data) > MAX_NOTICE_IMAGE_BYTES or not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
+            raise ValueError("Notice image must be a JPEG of at most 512 KiB")
+        return data
+
     def send_notice(self, text: str, image: str = ""):
         """Send custom text and one optional JPEG from a local path or HTTP(S) URL."""
         if self._type is not DeviceType.INDOOR:
             raise ValueError("Notices require an indoor station")
-        if type(self.user_id) is not int or not 0 <= self.user_id <= 2147483647:
+        if self._client is None and (type(self.user_id) is not int or not 0 <= self.user_id <= 2147483647):
             raise ValueError("Notices require a valid SDK login")
         if not isinstance(text, str) or not text.strip():
             raise ValueError("Notice text is required")
@@ -872,39 +1037,26 @@ class Doorbell():
         if not isinstance(image, str) or "\0" in image:
             raise ValueError("Notice JPEG path or URL is invalid")
 
+        picture = self._load_notice_image(image) if image else None
         now = datetime.now()
+        number = now.strftime("ha-%Y%m%d%H%M%S%f")
+        if self._client is not None:
+            self._client.notify(title, text, number=number, at=now, picture=picture)
+            return
+
         notice = NET_DVR_NOTICE_DATA()
         notice.dwSize = sizeof(notice)
         notice.struTime = NET_DVR_TIME_EX(now.year, now.month, now.day, now.hour, now.minute, now.second, 0)
         for field, value in (
-            ("byNoticeNumber", now.strftime("ha-%Y%m%d%H%M%S%f").encode("ascii")),
+            ("byNoticeNumber", number.encode("ascii")),
             ("byNoticeTheme", theme),
             ("byNoticeDetail", body),
         ):
             memmove(byref(notice, getattr(NET_DVR_NOTICE_DATA, field).offset), value, len(value))
         notice.byLevel = 4  # Normal notice, rather than an alarm notice (3).
         image_buffer = None
-        if image:
-            if image.lower().startswith(("https://", "http://")):
-                try:
-                    with requests.get(image, stream=True, timeout=(5, 10)) as response:
-                        response.raise_for_status()
-                        data = bytearray()
-                        for chunk in response.iter_content(chunk_size=8192):
-                            if len(data) + len(chunk) > MAX_NOTICE_IMAGE_BYTES:
-                                raise ValueError("Notice JPEG exceeds 512 KiB")
-                            data.extend(chunk)
-                        data = bytes(data)
-                except requests.RequestException:
-                    raise ValueError("Unable to fetch notice JPEG over HTTP(S)") from None
-            else:
-                flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-                with os.fdopen(os.open(image, flags), "rb") as stream:
-                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                        raise ValueError("Notice JPEG must be a regular file")
-                    data = stream.read(MAX_NOTICE_IMAGE_BYTES + 1)
-            if len(data) > MAX_NOTICE_IMAGE_BYTES or not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
-                raise ValueError("Notice image must be a JPEG of at most 512 KiB")
+        if picture is not None:
+            data = picture
             image_buffer = create_string_buffer(data, len(data))
             notice.byPicNum = 1
             notice.struNoticePic[0].pPicData = cast(image_buffer, c_void_p).value
@@ -934,8 +1086,8 @@ class Doorbell():
             str: The response message as a string
         """
 
-        if self._isapi is not None:
-            return self._isapi.call(http_method, url, requestBody)
+        if self._client is not None:
+            return self._client.call(http_method, url, requestBody)
 
         # Delegate actual call to helper function
         output = call_ISAPI(self._sdk, self.user_id, http_method, url, requestBody,
@@ -1013,6 +1165,12 @@ class Doorbell():
 
         def sdk_device_ability() -> int:
             """Use SDK method GetDeviceAbility"""
+            if self._client is not None:
+                outputs = self._client.count_outputs()
+                if outputs is None:
+                    raise RuntimeError("The device does not say how many outputs it has")
+                return outputs
+
             output_buffer = (c_char * 4096)()
             result = self._sdk.NET_DVR_GetDeviceAbility(
                 self.user_id,
@@ -1337,6 +1495,9 @@ class Doorbell():
 
     def get_call_status(self) -> int:
         """Get the current status of the call."""
+        if self._client is not None:
+            return self._client.call_status()
+
         call_status = NET_DVR_CALL_STATUS()
         call_status.dwSize = sizeof(call_status)
         call_status.byRes = (c_byte * 127)()

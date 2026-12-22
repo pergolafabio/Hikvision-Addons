@@ -18,7 +18,7 @@ from loguru import logger
 from input import InputReader
 
 
-async def retry_connection(index, doorbell_config, sdk, doorbell_registry, mqtt_handler=None):
+async def retry_connection(index, doorbell_config, sdk, doorbell_registry, event_manager, mqtt_handler=None):
     """Background task that retries connection for a specific doorbell indefinitely"""
     while True:
         await asyncio.sleep(30) # Wait 30 seconds before retrying
@@ -27,7 +27,7 @@ async def retry_connection(index, doorbell_config, sdk, doorbell_registry, mqtt_
                 logger.info(f"Retrying connection for {doorbell_config.name} (Index {index})...")
                 doorbell = Doorbell(index, doorbell_config, sdk)
                 doorbell.authenticate()
-                doorbell.setup_alarm()
+                event_manager.arm(doorbell)
 
                 doorbell_registry[index] = doorbell
 
@@ -164,16 +164,19 @@ async def main():
     # Remove the default handler installed by loguru (it redirects to stderr)
     logger.remove()
     logger.add(sys.stdout, colorize=True, level=config.system.log_level.value)
-    logger.debug('Importing Hikvision SDK')
 
-    # Setup the SDK
-    sdk = loadSDK()
-    logger.debug("Hikvision SDK loaded")
-    sdk_config: SDKConfig = {
-        "log_level": config.system.sdk_log_level,
-        "log_dir": "./SDKLogs"
-    }
-    setupSDK(sdk, sdk_config)
+    sdk = None
+    if needs_sdk(config):
+        logger.debug('Importing Hikvision SDK')
+        sdk = loadSDK()
+        logger.debug("Hikvision SDK loaded")
+        sdk_config: SDKConfig = {
+            "log_level": config.system.sdk_log_level,
+            "log_dir": "./SDKLogs"
+        }
+        setupSDK(sdk, sdk_config)
+    else:
+        logger.info("Every doorbell uses aiohikvision: the Hikvision SDK is not loaded")
 
     doorbell_registry = Registry()
     failed_indices = []
@@ -217,22 +220,18 @@ async def main():
 
     # Arm each doorbell
 
-    '''
-    for _, doorbell in doorbell_registry.items():
-        doorbell.setup_alarm()
-    '''
     for index in failed_indices:
-        asyncio.create_task(retry_connection(index, config.doorbells[index], sdk, doorbell_registry, mqtt_inst))
+        asyncio.create_task(retry_connection(index, config.doorbells[index], sdk, doorbell_registry, event_manager, mqtt_inst))
 
         # Arm the ones that are online
     for index, doorbell in list(doorbell_registry.items()):
         try:
-            doorbell.setup_alarm()
+            event_manager.arm(doorbell)
         except Exception as e:
             logger.error(f"Failed to arm doorbell {index}: {e}")
             del doorbell_registry[index]
             # Also start retry if arming fails
-            asyncio.create_task(retry_connection(index, config.doorbells[index], sdk, doorbell_registry, mqtt_inst))
+            asyncio.create_task(retry_connection(index, config.doorbells[index], sdk, doorbell_registry, event_manager, mqtt_inst))
 
     # Create reader to receive commands from STDIN
     input_reader = InputReader(doorbell_registry)
@@ -249,11 +248,19 @@ async def main():
     except asyncio.CancelledError:
         # The task has been cancelled by the signal handler
         pass
+    finally:
+        # After an error main_loop() starts again: what listens now would go on beside the new connections
+        for doorbell in doorbell_registry.values():
+            doorbell.close()
 
     logger.info("Shutting down")
-    for doorbell in doorbell_registry.values():
-        doorbell.close_isapi()
-    shutdownSDK(sdk)
+    if sdk is not None:
+        shutdownSDK(sdk)
+
+
+def needs_sdk(config: AppConfig) -> bool:
+    """Return whether some doorbell talks through the SDK. Without any doorbell it is loaded too, as a check of the installation"""
+    return not config.doorbells or any(not doorbell.aiohikvision for doorbell in config.doorbells)
 
 
 def signal_handler(task: asyncio.Task):
