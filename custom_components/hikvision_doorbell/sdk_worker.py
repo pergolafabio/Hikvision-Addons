@@ -183,6 +183,8 @@ class WorkerApp:
                         dev_number = "unknown_device"
                     data = {
                         "alarm_type": int(info.byAlarmType),
+                        "alarm_info_size": int(info.dwSize),
+                        "buffer_length": int(buffer_length),
                         "dev_number": dev_number,
                         "zone_type_id": int(info.uAlarmInfo.struZoneAlarm.byZoneType),
                         "zone_number": int(info.uAlarmInfo.struZoneAlarm.dwZonendex),

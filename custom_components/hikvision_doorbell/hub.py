@@ -695,20 +695,37 @@ class DoorbellHub:
     def _start_polling_tasks(self) -> None:
         if self.config.call_state_poll is not None:
             interval = self.config.call_state_poll or 15
+            _LOGGER.debug(
+                "Enabled call-state polling for %s every %s seconds",
+                self.config.name,
+                interval,
+            )
             self._tasks.append(self.hass.async_create_task(self._poll_call_state(interval)))
 
         if self.config.scenes and self.is_indoor:
             scene_interval = self.config.scene_state_poll or 15
             alarm_interval = self.config.alarm_state_poll or 15
+            _LOGGER.debug(
+                "Enabled scene/alarm polling for %s: scene=%ss alarm=%ss",
+                self.config.name,
+                scene_interval,
+                alarm_interval,
+            )
             self._tasks.append(self.hass.async_create_task(self._poll_scene(scene_interval)))
             self._tasks.append(self.hass.async_create_task(self._poll_alarm(alarm_interval)))
 
     async def _poll_call_state(self, interval: int) -> None:
         while True:
             try:
+                _LOGGER.debug("Polling call state for %s", self.config.name)
                 response = await self.async_isapi("GET", "/ISAPI/VideoIntercom/callStatus?format=json")
                 data = json.loads(response)
                 call_state = (data.get("CallStatus") or {}).get("status")
+                _LOGGER.debug(
+                    "Call-state polling result for %s: %s",
+                    self.config.name,
+                    call_state if call_state is not None else "<missing>",
+                )
                 if call_state:
                     self._set_call_state(call_state)
                 self._poll_error_logged.discard("call_state")
@@ -724,10 +741,16 @@ class DoorbellHub:
     async def _poll_scene(self, interval: int) -> None:
         while True:
             try:
+                _LOGGER.debug("Polling scene state for %s", self.config.name)
                 xml_string = await self.async_isapi("GET", "/ISAPI/VideoIntercom/scene/nowMode")
                 root = ET.fromstring(xml_string)
                 if len(root) > 0 and root[0].text is not None:
                     self.scene_state = root[0].text
+                    _LOGGER.debug(
+                        "Scene polling result for %s: %s",
+                        self.config.name,
+                        self.scene_state,
+                    )
                     self.notify_entities()
                 self._poll_error_logged.discard("scene")
             except asyncio.CancelledError:
@@ -742,10 +765,17 @@ class DoorbellHub:
     async def _poll_alarm(self, interval: int) -> None:
         while True:
             try:
+                _LOGGER.debug("Polling alarm state for %s", self.config.name)
                 xml_string = await self.async_isapi("GET", "/ISAPI/SecurityCP/AlarmControlByPhone")
+                _LOGGER.debug("Alarm polling response for %s: %s", self.config.name, xml_string)
                 root = ET.fromstring(xml_string)
                 if len(root) > 0 and root[0].text is not None:
                     self.alarm_state = root[0].text
+                    _LOGGER.debug(
+                        "Alarm polling result for %s: %s",
+                        self.config.name,
+                        self.alarm_state,
+                    )
                     self.notify_entities()
                 self._poll_error_logged.discard("alarm")
             except asyncio.CancelledError:
@@ -1103,7 +1133,12 @@ class DoorbellHub:
         try:
             alarm_type = VideoInterComAlarmType(data["alarm_type"])
         except ValueError:
-            _LOGGER.warning("Unknown VideoInterComAlarmType: %s", data.get("alarm_type"))
+            _LOGGER.warning(
+                "Unknown VideoInterComAlarmType on %s: alarm_type=%s callback_fields=%s",
+                self.config.name,
+                data.get("alarm_type"),
+                data,
+            )
             self.log_activity(
                 "warning", f"Unknown video intercom alarm type ({data.get('alarm_type')})"
             )

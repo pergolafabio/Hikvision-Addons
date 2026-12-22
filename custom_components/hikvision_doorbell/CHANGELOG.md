@@ -1,5 +1,12 @@
 # Changelog (Custom Component)
 
+## 2026.12.1 - 2026-12-22
+
+### Added
+
+- Added debug logging for enabled call-state, scene, and alarm polling, including the parsed polling results
+- Added callback fields, alarm structure size, and SDK buffer length to warnings for unknown video intercom alarm types
+
 ## 2026.12.0 - 2026-12-15
 
 ### Added
