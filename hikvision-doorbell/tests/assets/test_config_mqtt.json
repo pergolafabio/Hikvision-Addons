@@ -12,8 +12,7 @@
         "token": "test_token"
     },
     "system": {
-        "log_level": "WARNING",
-        "sdk_log_level": "NONE"
+        "log_level": "WARNING"
     },
     "mqtt": {
         "host": "127.0.0.1",

@@ -4,7 +4,6 @@ from typing import Any, Optional
 from goodconf import GoodConf
 from pydantic import Field, BaseModel, AnyHttpUrl, field_validator, ConfigDict
 import requests
-from sdk.utils import SDKLogLevel
 from loguru import logger
 
 
@@ -95,8 +94,6 @@ class AppConfig(GoodConf):
         snapshot: Optional[bool] = True
         event_snapshot: Optional[bool] = True
         privacy_mode: Optional[bool] = False
-        # Send the ISAPI requests with aiohikvision (port 8000 too) instead of with the SDK
-        aiohikvision: Optional[bool] = False
         scenes: Optional[bool] = False
         online_sensor: Optional[bool] = False
         call_state_poll: Optional[int] = None
@@ -126,17 +123,6 @@ class AppConfig(GoodConf):
 
     class System(BaseModel):
         log_level: LogLevel = LogLevel.WARNING
-        sdk_log_level: SDKLogLevel = SDKLogLevel.NONE
-
-        @field_validator('sdk_log_level', mode='before')
-        @classmethod
-        def from_string_to_enum(cls, v):
-            '''Convert from a string representation fo the SDKLogLevel enum to the actual enum instance'''
-            try:
-                level = SDKLogLevel[v]
-            except KeyError:
-                raise ValueError(f"Supported log levels: {list(value.name for value in SDKLogLevel)}")
-            return level
 
     doorbells: list[Doorbell] = Field(default_factory=list, description="List of doorbells to connect to")
     home_assistant: Optional[HomeAssistant] = None 

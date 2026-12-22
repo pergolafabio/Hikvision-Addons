@@ -16,15 +16,15 @@ from mqtt import (
     extract_device_info,
     _register_reconnect_handler,
     get_mqtt_settings,
-    format_sdk_error,
+    format_error,
     record_activity,
     summarize_payload,
 )
 from paho.mqtt.client import MQTTMessage
-from sdk.hcnetsdk import (NET_DVR_JPEGPARA, NET_DVR_DEVICEINFO_V30)
 import xml.etree.ElementTree as ET
 
-from sdk.utils import SDKError, redact_card_numbers
+from errors import DeviceError
+from redaction import redact_card_numbers
 from user_management import UserManager
 
 _current_instance = None
@@ -657,16 +657,16 @@ class MQTTInput():
         try:
             draft = dict(self._notice_drafts[doorbell])
             doorbell.send_notice(draft["text"], draft["image"])
-            logger.info("Notice accepted by SDK for {}", doorbell._config.name)
+            logger.info("Notice accepted by {}", doorbell._config.name)
             preview = (draft.get("text") or "").strip()
             if preview:
                 short = preview if len(preview) <= 80 else f"{preview[:79]}…"
                 record_activity(doorbell, f"Notice sent: {short}", level="info")
             else:
                 record_activity(doorbell, "Notice sent", level="info")
-        except SDKError as err:
+        except DeviceError as err:
             logger.error("Notice failed for {}: {} (no automatic retry)", doorbell._config.name, err)
-            record_activity(doorbell, f"Error: Notice failed ({format_sdk_error(err)})", level="error")
+            record_activity(doorbell, f"Error: Notice failed ({format_error(err)})", level="error")
         except Exception as err:
             logger.error("Unable to send notice for {}: {}", doorbell._config.name, err)
             record_activity(doorbell, f"Error: Notice failed ({err})", level="error")
@@ -678,9 +678,9 @@ class MQTTInput():
         try:
             doorbell.reboot_device()
             record_activity(doorbell, "Reboot command sent", level="info")
-        except SDKError as err:
+        except DeviceError as err:
             logger.error("Error while rebooting device: {}", err)
-            record_activity(doorbell, f"Error: Reboot failed ({format_sdk_error(err)})", level="error")
+            record_activity(doorbell, f"Error: Reboot failed ({format_error(err)})", level="error")
         
     def _reject_call_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
         doorbell = self._get_doorbell_from_args(doorbell, message)
@@ -696,20 +696,20 @@ class MQTTInput():
         try:
             doorbell._call_isapi("PUT", url, json.dumps(requestBody))
             record_activity(doorbell, "Call signal 'reject' sent", level="info")
-        except SDKError as err:
-            # If error code is 23 on some indoor stations, ISAPI failed, fallback to SDK method
+        except DeviceError as err:
+            # If error code is 23 on some indoor stations, ISAPI failed, fallback to the call signal of port 8000
             logger.error("Error while rejecting the call with ISAPI: {}", err)
             error_code = err.args[1] if len(err.args) > 1 else None
             if error_code == 23:
                 try:
-                    logger.debug("Rejecting call failed with ISAPI method, with error {} fallback to SDK method", error_code)
+                    logger.debug("Rejecting call failed with ISAPI method, with error {} fallback to the call signal of port 8000", error_code)
                     doorbell.callsignal(3)
                     record_activity(doorbell, "Call signal 'reject' sent", level="info")
-                except SDKError as sdk_err:
-                    logger.error("Error while rejecting the call with SDK: {}", sdk_err)
-                    record_activity(doorbell, f"Error: Call signal 'reject' rejected ({format_sdk_error(sdk_err)})", level="error")
+                except DeviceError as signal_err:
+                    logger.error("Error while rejecting the call with the call signal of port 8000: {}", signal_err)
+                    record_activity(doorbell, f"Error: Call signal 'reject' rejected ({format_error(signal_err)})", level="error")
             else:
-                record_activity(doorbell, f"Error: Call signal 'reject' rejected ({format_sdk_error(err)})", level="error")
+                record_activity(doorbell, f"Error: Call signal 'reject' rejected ({format_error(err)})", level="error")
 
     def _hangup_call_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
         doorbell = self._get_doorbell_from_args(doorbell, message)
@@ -725,20 +725,20 @@ class MQTTInput():
         try:
             doorbell._call_isapi("PUT", url, json.dumps(requestBody))
             record_activity(doorbell, "Call signal 'hangUp' sent", level="info")
-        except SDKError as err:
-            # If error code is 23 on some indoor stations, ISAPI failed, fallback to SDK method
+        except DeviceError as err:
+            # If error code is 23 on some indoor stations, ISAPI failed, fallback to the call signal of port 8000
             logger.error("Error while Hanging up the call with ISAPI: {}", err)
             error_code = err.args[1] if len(err.args) > 1 else None
             if error_code == 23:
                 try:
-                    logger.debug("Hangup call failed with ISAPI method, with error {} fallback to SDK method", error_code)
+                    logger.debug("Hangup call failed with ISAPI method, with error {} fallback to the call signal of port 8000", error_code)
                     doorbell.callsignal(5)
                     record_activity(doorbell, "Call signal 'hangUp' sent", level="info")
-                except SDKError as sdk_err:
-                    logger.error("Error while hanging up the call with SDK: {}", sdk_err)
-                    record_activity(doorbell, f"Error: Call signal 'hangUp' rejected ({format_sdk_error(sdk_err)})", level="error")
+                except DeviceError as signal_err:
+                    logger.error("Error while hanging up the call with the call signal of port 8000: {}", signal_err)
+                    record_activity(doorbell, f"Error: Call signal 'hangUp' rejected ({format_error(signal_err)})", level="error")
             else:
-                record_activity(doorbell, f"Error: Call signal 'hangUp' rejected ({format_sdk_error(err)})", level="error")
+                record_activity(doorbell, f"Error: Call signal 'hangUp' rejected ({format_error(err)})", level="error")
 
     def _answer_call_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
         doorbell = self._get_doorbell_from_args(doorbell, message)
@@ -754,20 +754,20 @@ class MQTTInput():
         try:
             doorbell._call_isapi("PUT", url, json.dumps(requestBody))
             record_activity(doorbell, "Call signal 'answer' sent", level="info")
-        except SDKError as err:
-            # If error code is 23 on some indoor stations, ISAPI failed, fallback to SDK method
+        except DeviceError as err:
+            # If error code is 23 on some indoor stations, ISAPI failed, fallback to the call signal of port 8000
             logger.error("Error while answering call with ISAPI: {}", err)
             error_code = err.args[1] if len(err.args) > 1 else None
             if error_code == 23:
                 try:
-                    logger.debug("Answering call failed with ISAPI method, with error {} fallback to SDK method", error_code)
+                    logger.debug("Answering call failed with ISAPI method, with error {} fallback to the call signal of port 8000", error_code)
                     doorbell.callsignal(2)
                     record_activity(doorbell, "Call signal 'answer' sent", level="info")
-                except SDKError as sdk_err:
-                    logger.error("Error while answering call with SDK: {}", sdk_err)
-                    record_activity(doorbell, f"Error: Call signal 'answer' rejected ({format_sdk_error(sdk_err)})", level="error")
+                except DeviceError as signal_err:
+                    logger.error("Error while answering call with the call signal of port 8000: {}", signal_err)
+                    record_activity(doorbell, f"Error: Call signal 'answer' rejected ({format_error(signal_err)})", level="error")
             else:
-                record_activity(doorbell, f"Error: Call signal 'answer' rejected ({format_sdk_error(err)})", level="error")
+                record_activity(doorbell, f"Error: Call signal 'answer' rejected ({format_error(err)})", level="error")
            
     def _caller_info_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
         doorbell = self._get_doorbell_from_args(doorbell, message)
@@ -783,13 +783,13 @@ class MQTTInput():
             parsed = json.loads(response)
             caller_info_button.set_attributes(parsed)
             record_activity(doorbell, f"Caller info: {summarize_payload(parsed)}", level="info", details=parsed)
-        except SDKError as err:
+        except DeviceError as err:
             logger.error("Error while getting caller info with ISAPI: {}", err)
             attributes = {
                 "CallerInfo": "Error while getting caller info with error code: " + str(err.args[1])
             }
             caller_info_button.set_attributes(attributes)
-            record_activity(doorbell, f"Error: Caller info failed ({format_sdk_error(err)})", level="error")
+            record_activity(doorbell, f"Error: Caller info failed ({format_error(err)})", level="error")
 
     def _call_status_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
         doorbell = self._get_doorbell_from_args(doorbell, message)
@@ -845,13 +845,13 @@ class MQTTInput():
                 call_status_button.set_attributes(data)
                 record_activity(doorbell, f"Call status: {summarize_payload(data)}", level="info", details=data)
             
-        except SDKError as err:
+        except DeviceError as err:
             logger.error("Error while getting call status with ISAPI: {}", err)
             attributes = {
                 "CallStatus": "Error while getting call status with error code: " + str(err.args[1])
             }
             call_status_button.set_attributes(attributes)
-            record_activity(doorbell, f"Error: Call status failed ({format_sdk_error(err)})", level="error")
+            record_activity(doorbell, f"Error: Call status failed ({format_error(err)})", level="error")
             
             # Also update the call sensor to error state if available
             if mqtt_handler and doorbell in mqtt_handler._sensors:
@@ -924,7 +924,7 @@ class MQTTInput():
         try:
             response = doorbell._call_isapi("GET", url)
             data = json.loads(response) if response and response.strip() else {}
-        except (SDKError, ValueError) as err:
+        except (DeviceError, ValueError) as err:
             logger.debug("Unable to fetch initial backlight mode for {}: {}", doorbell._config.name, err)
             return None
         mode = data.get("backlightMode") or (data.get("SubModuleBacklight") or {}).get("backlightMode")
@@ -948,9 +948,9 @@ class MQTTInput():
             mode_select = self._sensors.get(doorbell, {}).get('backlight_mode')
             if mode_select is not None and command in ("on", "off", "auto"):
                 mode_select.select_option(command)
-        except SDKError as err:
+        except DeviceError as err:
             logger.error("Error while updating mode via ISAPI: {}", err)
-            record_activity(doorbell, f"Error: Backlight mode failed ({format_sdk_error(err)})", level="error")
+            record_activity(doorbell, f"Error: Backlight mode failed ({format_error(err)})", level="error")
 
     def _motion_detection_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
         doorbell = self._get_doorbell_from_args(doorbell, message)
@@ -965,9 +965,9 @@ class MQTTInput():
             motion_switch = self._sensors.get(doorbell, {}).get('motion_detection')
             if motion_switch is not None:
                 (cast(Switch, motion_switch).on if enabled else cast(Switch, motion_switch).off)()
-        except (SDKError, ValueError) as err:
+        except (DeviceError, ValueError) as err:
             logger.error("Error updating motion detection for {}: {}", doorbell._config.name, err)
-            record_activity(doorbell, f"Error: Motion detection failed ({format_sdk_error(err)})", level="error")
+            record_activity(doorbell, f"Error: Motion detection failed ({format_error(err)})", level="error")
 
     def _motion_sensitivity_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
         doorbell = self._get_doorbell_from_args(doorbell, message)
@@ -983,9 +983,9 @@ class MQTTInput():
             slider = self._sensors.get(doorbell, {}).get('motion_sensitivity')
             if slider is not None:
                 cast(Number, slider).set_value(level)
-        except (SDKError, ValueError) as err:
+        except (DeviceError, ValueError) as err:
             logger.error("Error updating motion sensitivity for {}: {}", doorbell._config.name, err)
-            record_activity(doorbell, f"Error: Motion sensitivity failed ({format_sdk_error(err)})", level="error")
+            record_activity(doorbell, f"Error: Motion sensitivity failed ({format_error(err)})", level="error")
 
 
     def _at_home_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
@@ -1001,9 +1001,9 @@ class MQTTInput():
             scene_sensor = cast(Sensor, self._sensors[doorbell]['scene_sensor'])
             scene_sensor.set_state("atHome")
             record_activity(doorbell, "Scene set to atHome", level="info")
-        except SDKError as err:
+        except DeviceError as err:
             logger.error("Error setting scene: {}", err)
-            record_activity(doorbell, f"Error: Setting scene 'atHome' failed ({format_sdk_error(err)})", level="error")
+            record_activity(doorbell, f"Error: Setting scene 'atHome' failed ({format_error(err)})", level="error")
 
     def _go_out_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
         doorbell = self._get_doorbell_from_args(doorbell, message)
@@ -1017,9 +1017,9 @@ class MQTTInput():
             scene_sensor = cast(Sensor, self._sensors[doorbell]['scene_sensor'])
             scene_sensor.set_state("goOut")
             record_activity(doorbell, "Scene set to goOut", level="info")
-        except SDKError as err:
+        except DeviceError as err:
             logger.error("Error setting scene: {}", err)
-            record_activity(doorbell, f"Error: Setting scene 'goOut' failed ({format_sdk_error(err)})", level="error")
+            record_activity(doorbell, f"Error: Setting scene 'goOut' failed ({format_error(err)})", level="error")
 
     def _go_to_bed_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
         doorbell = self._get_doorbell_from_args(doorbell, message)
@@ -1033,9 +1033,9 @@ class MQTTInput():
             scene_sensor = cast(Sensor, self._sensors[doorbell]['scene_sensor'])
             scene_sensor.set_state("goToBed")
             record_activity(doorbell, "Scene set to goToBed", level="info")
-        except SDKError as err:
+        except DeviceError as err:
             logger.error("Error setting scene: {}", err)
-            record_activity(doorbell, f"Error: Setting scene 'goToBed' failed ({format_sdk_error(err)})", level="error")
+            record_activity(doorbell, f"Error: Setting scene 'goToBed' failed ({format_error(err)})", level="error")
 
     def _custom_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
         doorbell = self._get_doorbell_from_args(doorbell, message)
@@ -1049,9 +1049,9 @@ class MQTTInput():
             scene_sensor = cast(Sensor, self._sensors[doorbell]['scene_sensor'])
             scene_sensor.set_state("custom")
             record_activity(doorbell, "Scene set to custom", level="info")
-        except SDKError as err:
+        except DeviceError as err:
             logger.error("Error setting scene: {}", err)
-            record_activity(doorbell, f"Error: Setting scene 'custom' failed ({format_sdk_error(err)})", level="error")
+            record_activity(doorbell, f"Error: Setting scene 'custom' failed ({format_error(err)})", level="error")
 
     def _setupAlarm_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
         doorbell = self._get_doorbell_from_args(doorbell, message)
@@ -1065,9 +1065,9 @@ class MQTTInput():
             alarm_sensor = cast(Sensor, self._sensors[doorbell]['alarm_sensor'])
             alarm_sensor.set_state("setupAlarm")
             record_activity(doorbell, "Alarm control set to setupAlarm", level="info")
-        except SDKError as err:
+        except DeviceError as err:
             logger.error("Error setting scene: {}", err)
-            record_activity(doorbell, f"Error: Alarm control 'setupAlarm' failed ({format_sdk_error(err)})", level="error")
+            record_activity(doorbell, f"Error: Alarm control 'setupAlarm' failed ({format_error(err)})", level="error")
 
     def _closeAlarm_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
         doorbell = self._get_doorbell_from_args(doorbell, message)
@@ -1081,9 +1081,9 @@ class MQTTInput():
             alarm_sensor = cast(Sensor, self._sensors[doorbell]['alarm_sensor'])
             alarm_sensor.set_state("closeAlarm")
             record_activity(doorbell, "Alarm control set to closeAlarm", level="info")
-        except SDKError as err:
+        except DeviceError as err:
             logger.error("Error setting scene: {}", err)
-            record_activity(doorbell, f"Error: Alarm control 'closeAlarm' failed ({format_sdk_error(err)})", level="error")
+            record_activity(doorbell, f"Error: Alarm control 'closeAlarm' failed ({format_error(err)})", level="error")
 
     def _call_on_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
         doorbell = self._get_doorbell_from_args(doorbell, message)
@@ -1091,9 +1091,9 @@ class MQTTInput():
         try:
             doorbell.send_call_to_device(building=0,unit=0,floor=0,room=0, dev_index=0 )
             record_activity(doorbell, "Intercom call started", level="info")
-        except SDKError as e:
+        except DeviceError as e:
             logger.error("Failed to call doorbell {}: {}", doorbell._config.name,e)
-            record_activity(doorbell, f"Error: Intercom call failed ({format_sdk_error(e)})", level="error")
+            record_activity(doorbell, f"Error: Intercom call failed ({format_error(e)})", level="error")
         except Exception as e:
             logger.error("Unexpected error calling the doorbell {}",doorbell._config.name)
             record_activity(doorbell, f"Error: Intercom call failed ({e})", level="error")
@@ -1123,9 +1123,9 @@ class MQTTInput():
             time.sleep(1)  # Wait for a moment to ensure the call is stopped
             doorbell.stop_call_to_device()
             record_activity(doorbell, "Intercom call stopped", level="info")
-        except SDKError as e:
+        except DeviceError as e:
             logger.error("Failed to stop the call doorbell {}: {}", doorbell._config.name,e)
-            record_activity(doorbell, f"Error: Stop intercom call failed ({format_sdk_error(e)})", level="error")
+            record_activity(doorbell, f"Error: Stop intercom call failed ({format_error(e)})", level="error")
         except Exception as e:
             logger.error("Unexpected error stopping call doorbell {}",doorbell._config.name)
             record_activity(doorbell, f"Error: Stop intercom call failed ({e})", level="error")
@@ -1165,9 +1165,9 @@ class MQTTInput():
                 )
                 record_activity(doorbell, "Warning: No broadcast audio path configured", level="warning")
 
-        except SDKError as e:
+        except DeviceError as e:
             logger.error("Failed to broadcast to doorbell {}: {}", doorbell._config.name, e)
-            record_activity(doorbell, f"Error: Audio broadcast failed ({format_sdk_error(e)})", level="error")
+            record_activity(doorbell, f"Error: Audio broadcast failed ({format_error(e)})", level="error")
 
     def _broadcast_off_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
         doorbell = self._get_doorbell_from_args(doorbell, message)
@@ -1176,9 +1176,9 @@ class MQTTInput():
         try:
             doorbell.stop_voice_talk()
             record_activity(doorbell, "Audio broadcast stopped", level="info")
-        except SDKError as e:
+        except DeviceError as e:
             logger.error("Failed to stop the broadcast for doorbell {}: {}", doorbell._config.name,e)
-            record_activity(doorbell, f"Error: Stop broadcast failed ({format_sdk_error(e)})", level="error")
+            record_activity(doorbell, f"Error: Stop broadcast failed ({format_error(e)})", level="error")
         except Exception as e:
             logger.error("Unexpected error stopping broadcast for doorbell {}",doorbell._config.name)
             record_activity(doorbell, f"Error: Stop broadcast failed ({e})", level="error")
@@ -1211,9 +1211,9 @@ class MQTTInput():
                 slider = self._sensors.get(doorbell, {}).get(key)
                 if slider is not None:
                     cast(Number, slider).set_value(level)
-            except SDKError as err:
+            except DeviceError as err:
                 logger.error("Error setting {} for {}: {}", key, doorbell._config.name, err)
-                record_activity(doorbell, f"Error: Setting {key} failed ({format_sdk_error(err)})", level="error")
+                record_activity(doorbell, f"Error: Setting {key} failed ({format_error(err)})", level="error")
         return callback
 
     def _isapi_input_callback(self, client, doorbell: Doorbell, message: MQTTMessage):
@@ -1254,9 +1254,9 @@ class MQTTInput():
             text_entity.set_attributes(attributes)
             compact = summarize_payload(logged_response, max_len=160)
             record_activity(doorbell, f"ISAPI {http_method} {url}: {compact or 'OK'}", level="info")
-        except SDKError as err:
+        except DeviceError as err:
             logger.error("Error while invoking ISAPI endpoint: {}", err)
-            record_activity(doorbell, f"Error: ISAPI {http_method} {url} failed ({format_sdk_error(err)})", level="error")
+            record_activity(doorbell, f"Error: ISAPI {http_method} {url} failed ({format_error(err)})", level="error")
         except Exception as err:
             logger.error("Unexpected error while invoking ISAPI endpoint: {}", err)
             record_activity(doorbell, f"Error: ISAPI {http_method} {url} failed ({err})", level="error")

@@ -2,7 +2,7 @@ blueprint:
   name: Hikvision doorbell ringing
   description: >
     Version 0.2. Creates a notification for a new incoming call. Select the MQTT
-    Call state sensor. Supports SDK "ringing" and polled ISAPI "ring". Ignores an
+    Call state sensor. Supports the "ringing" event and polled ISAPI "ring". Ignores an
     existing ring restored at startup/reconnect and a change between these two
     ring spellings. This does not answer a call or operate a door lock.
 

@@ -11,7 +11,6 @@
       "url": "http://supervisor/core"
   },
   "system": {
-      "log_level": "WARNING",
-      "sdk_log_level": "NONE"
+      "log_level": "WARNING"
   }
 }

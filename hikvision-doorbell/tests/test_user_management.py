@@ -10,7 +10,7 @@ from pytest_mock import MockerFixture
 
 from config import AppConfig
 from doorbell import DeviceType
-from sdk.utils import SDKError
+from errors import DeviceError
 from user_management import (NEW_USER, PASSWORD_TYPE_IDS, DateTime, DateTimeInfo, UserManager,
                              format_time, parse_time, to_ha_datetime)
 
@@ -149,10 +149,7 @@ def test_support_is_checked_with_the_capabilities(mocker: MockerFixture, device:
     doorbell._call_isapi.side_effect = device.call
     assert UserManager.is_supported(doorbell) is True
 
-    sdk = mocker.Mock()
-    sdk.NET_DVR_GetLastError.return_value = 23
-    sdk.NET_DVR_GetErrorMsg.return_value = b"not supported"
-    doorbell._call_isapi.side_effect = SDKError(sdk, "not supported")
+    doorbell._call_isapi.side_effect = DeviceError("not supported", 23, "not supported")
     assert UserManager.is_supported(doorbell) is False
 
 
@@ -319,17 +316,11 @@ def test_refused_request_is_reported(manager: UserManager, device: FakeDevice, m
     assert result(manager) == "Error: employeeNoAlreadyExist"
 
 
-def test_password_is_not_logged_by_isapi_calls(mocker: MockerFixture):
-    from sdk import utils
-    logged = []
-    mocker.patch.object(utils.logger, "debug", side_effect=lambda *args: logged.append(args))
-    mocker.patch.object(utils, "NET_DVR_XML_CONFIG_INPUT", side_effect=RuntimeError("stop here"))
-    request_body = '{"UserInfo":{"name":"A","password":"s3cr\\"et"},"newPassword":"new-secret"}'
-    with pytest.raises(RuntimeError):
-        utils.call_ISAPI(mocker.Mock(), 1, "PUT", "/ISAPI/x", request_body)
-    logged_request = " ".join(str(arg) for arg in logged[0])
-    assert "s3cr" not in logged_request and "new-secret" not in logged_request
-    assert logged_request.count("***") == 2
+def test_passwords_are_redacted():
+    from redaction import redact_passwords
+    redacted = redact_passwords('{"UserInfo":{"name":"A","password":"s3cr\\"et"},"newPassword":"new-secret"}')
+    assert "s3cr" not in redacted and "new-secret" not in redacted
+    assert redacted.count("***") == 2
 
 
 def test_time_conversions():
@@ -736,7 +727,7 @@ def test_user_locks_are_mutually_exclusive_and_saved_to_right_plan(manager: User
 
 def test_privacy_mode_omits_badges_from_user_attributes_and_logs(manager: UserManager, device: FakeDevice, mocker: MockerFixture):
     import user_management
-    from sdk.utils import redact_card_numbers
+    from redaction import redact_card_numbers
     manager._doorbell._config.privacy_mode = True
     messages = []
     mocker.patch.object(user_management.logger, "info",

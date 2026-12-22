@@ -12,7 +12,6 @@
       "token": "test_token"
   },
   "system": {
-      "log_level": "WARNING",
-      "sdk_log_level": "NONE"
+      "log_level": "WARNING"
   }
 }

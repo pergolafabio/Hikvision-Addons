@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 from pytest_mock import MockerFixture
 from input import InputReader
-from sdk.utils import SDKError
+from errors import DeviceError
 
 
 def test_unlock_command(mocker: MockerFixture):
@@ -66,7 +66,7 @@ def test_debug_command(mocker: MockerFixture):
 
 
 def test_not_raise_exception(mocker: MockerFixture):
-    """If there is an SDKError, the program should catch it and not crash"""
+    """If there is a DeviceError, the program should catch it and not crash"""
     mocked_registry = mocker.patch('doorbell.Registry', autospec=True)
     # Create a fake stdin reader
     stdin = mocker.patch('asyncio.StreamReader')
@@ -77,7 +77,7 @@ def test_not_raise_exception(mocker: MockerFixture):
     
     # Configure doorbell to raise exception when reboot is called
     mocked_doorbell = mocked_registry.getByName('doorbell')
-    mocked_doorbell.reboot_device.side_effect = SDKError(mocker.patch("ctypes.CDLL"), "")
+    mocked_doorbell.reboot_device.side_effect = DeviceError("Error", 10, "no answer")
     
     reader = InputReader(mocked_registry)
 
