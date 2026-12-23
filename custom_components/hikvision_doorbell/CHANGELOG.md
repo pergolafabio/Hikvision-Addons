@@ -1,10 +1,11 @@
 # Changelog (Custom Component)
 
-## 2026.12.3-beta.1 - 2026-12-23
+## 2026.12.3-beta.2 - 2026-12-23
 
 ### Fixed
 
 - Added bundled Alpine `gcompat` support for arm64/musl runtimes so the aarch64 HCNetSDK receives its required GLIBC 2.17 compatibility symbols
+- Bundled `libuuid.so.1` with the arm64 SDK libraries to satisfy the native `libHCCore.so` dependency
 
 ## 2026.12.2 - 2026-12-23
 
