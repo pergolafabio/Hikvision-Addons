@@ -10,7 +10,6 @@ import functools
 import json
 import logging
 import os
-import platform
 import sys
 from typing import Any, Callable, Optional, TypeVar
 import xml.etree.ElementTree as ET
@@ -192,27 +191,12 @@ class SDKRuntime:
             ),
             None,
         )
-        arch = platform.uname()[4]
-        libc_name = platform.libc_ver()[0].lower()
-        is_musl = libc_name == "musl" or any(
-            os.path.exists(path)
-            for path in (
-                "/lib/ld-musl-aarch64.so.1",
-                "/lib/ld-musl-x86_64.so.1",
-                "/usr/lib/ld-musl-aarch64.so.1",
-                "/usr/lib/ld-musl-x86_64.so.1",
-            )
-        )
-        gcompat_path = os.path.join(lib_dir, "libgcompat.so.0")
-        preload_paths: list[str] = []
-        if is_musl and arch in ("aarch64", "arm64") and os.path.exists(gcompat_path):
-            preload_paths.append(gcompat_path)
         if jemalloc_path:
-            preload_paths.append(jemalloc_path)
-        existing_preload = env.get("LD_PRELOAD", "")
-        preload_paths.extend(path for path in existing_preload.split(":") if path)
-        if preload_paths:
-            env["LD_PRELOAD"] = ":".join(dict.fromkeys(preload_paths))
+            existing_preload = env.get("LD_PRELOAD", "")
+            if jemalloc_path not in existing_preload.split(":"):
+                env["LD_PRELOAD"] = (
+                    f"{jemalloc_path}:{existing_preload}" if existing_preload else jemalloc_path
+                )
         env["PYTHONFAULTHANDLER"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
         env["HIKVISION_SDK_LOG_LEVEL"] = self._sdk_log_level.name
@@ -220,9 +204,8 @@ class SDKRuntime:
         env["HIKVISION_ENABLE_EXC_CB"] = "1" if self._enable_exception_cb else "0"
 
         _LOGGER.info(
-            "Starting isolated Hikvision SDK worker subprocess (libs=%s, gcompat=%s, jemalloc=%s)",
+            "Starting isolated Hikvision SDK worker subprocess (libs=%s, jemalloc=%s)",
             lib_dir,
-            gcompat_path if is_musl and arch in ("aarch64", "arm64") and os.path.exists(gcompat_path) else "none",
             jemalloc_path or "none",
         )
         self._proc = await asyncio.create_subprocess_exec(

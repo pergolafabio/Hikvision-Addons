@@ -46,7 +46,7 @@ Native two-way audio in Home Assistant (2026.11+) is a Labs feature and must be 
 The integration runs Hikvision's HCNetSDK inside an **isolated child worker subprocess** with:
 - `LD_LIBRARY_PATH` pointed at the bundled `sdk/libs/lib-<arch>/` and `HCNetSDKCom/` libraries (`amd64` and `aarch64`), keeping Hikvision's OpenSSL completely isolated from Home Assistant Core.
 - `LD_PRELOAD=/usr/local/lib/libjemalloc.so.2` (built into Home Assistant Core) to replace musl's `mallocng` allocator inside the worker, preventing glibc-vs-musl heap crashes inside Hikvision's closed-source SDK.
-- Bundled Alpine `gcompat` and `libuuid` for arm64/musl, providing the GLIBC 2.17 compatibility symbols and native libraries required by the bundled `lib-aarch64/` SDK libraries.
+- A bundled arm64/musl compatibility shim provides the few glibc symbols required by OpenSSL; the real `libuuid.so.1` file satisfies the native `libHCCore.so` dependency.
 
 ## Installation
 

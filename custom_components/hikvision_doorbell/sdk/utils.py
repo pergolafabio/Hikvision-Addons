@@ -38,24 +38,7 @@ from .hcnetsdk import (
 
 _LOGGER = logging.getLogger(__name__)
 _PRELOADED_LIBS: list[CDLL] = []
-
-
-def _is_musl_runtime() -> bool:
-    if platform.libc_ver()[0].lower() == "musl":
-        return True
-    return any(
-        os.path.exists(path)
-        for path in (
-            "/lib/ld-musl-aarch64.so.1",
-            "/lib/ld-musl-x86_64.so.1",
-            "/usr/lib/ld-musl-aarch64.so.1",
-            "/usr/lib/ld-musl-x86_64.so.1",
-        )
-    )
-
-
-def _is_aarch64_runtime() -> bool:
-    return platform.uname()[4] in ("aarch64", "arm64")
+_PRELOAD_ERRORS: list[str] = []
 
 
 def _preload_sdk_libraries(lib_dir: str) -> None:
@@ -70,17 +53,10 @@ def _preload_sdk_libraries(lib_dir: str) -> None:
     rtld_now = getattr(os, "RTLD_NOW", 2)
     com_dir = os.path.join(lib_dir, "HCNetSDKCom")
 
-    if _is_musl_runtime() and _is_aarch64_runtime():
-        gcompat_path = os.path.join(lib_dir, "libgcompat.so.0")
-        if os.path.exists(gcompat_path):
-            try:
-                _PRELOADED_LIBS.append(CDLL(gcompat_path, mode=RTLD_GLOBAL | rtld_now))
-                _LOGGER.info("Preloaded arm64 musl glibc compatibility library: %s", gcompat_path)
-            except OSError as err:
-                _LOGGER.warning("Cannot preload arm64 glibc compatibility library: %s", err)
-
     # Preload bundled OpenSSL + core libs first
+    # libmuslcompat.so supplies the glibc functions missing from musl for bundled OpenSSL.
     global_libs = [
+        "libmuslcompat.so",
         "libcrypto.so.1.0.0",
         "libcrypto.so.1.1",
         "libssl.so.1.1",
@@ -95,7 +71,8 @@ def _preload_sdk_libraries(lib_dir: str) -> None:
                 _PRELOADED_LIBS.append(CDLL(path, mode=RTLD_GLOBAL | rtld_now))
                 _LOGGER.debug("Preloaded %s", name)
             except OSError as err:
-                _LOGGER.debug("Skipping preload of %s: %s", name, err)
+                _LOGGER.warning("Skipping preload of %s: %s", name, err)
+                _PRELOAD_ERRORS.append(f"{name}: {err}")
 
     # Preload HCNetSDKCom modules before NET_DVR_Init spawns background threads
     com_libs = [
@@ -388,4 +365,6 @@ class SDKError(RuntimeError):
         error_message: str = (
             raw_msg.decode("utf-8", errors="replace") if raw_msg else "Unknown SDK error"
         )
+        if error_code == 29 and _PRELOAD_ERRORS:
+            user_message = f"{user_message} [{'; '.join(_PRELOAD_ERRORS)}]"
         self.args = (user_message, error_code, error_message, *self.args)
