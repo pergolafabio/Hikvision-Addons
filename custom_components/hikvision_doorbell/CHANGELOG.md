@@ -1,29 +1,13 @@
 # Changelog (Custom Component)
 
-## 2026.12.2-beta.5 - 2026-12-23
-
-### Fixed
-
-- Fixed optional polling and relay controls disappearing from the options dialog
-
-## 2026.12.2-beta.4 - 2026-12-23
-
-### Fixed
-
-- Removed remaining un-serializable optional values from the options schema and normalized blank relay values
-
-## 2026.12.2-beta.3 - 2026-12-23
-
-### Fixed
-
-- Fixed options-flow schema serialization that prevented the configuration dialog from opening
-
-## 2026.12.2-beta.2 - 2026-12-23
+## 2026.12.2 - 2026-12-23
 
 ### Fixed
 
 - Changed call-state, scene, and alarm polling loops to background tasks so they no longer block Home Assistant startup
-- Restricted polling intervals to positive values from 1 to 3600 seconds and normalized persisted negative values
+- Restricted polling intervals to positive values from 1 to 3600 seconds and normalized persisted negative or out-of-range values
+- Fixed options-flow schema serialization that prevented the configuration dialog from opening
+- Restored the optional call-state and relay number controls in the options dialog
 
 ## 2026.12.1 - 2026-12-22
 
