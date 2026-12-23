@@ -78,6 +78,16 @@ _CALL_SIGNAL_MAP = {
 }
 
 
+def _optional_output_relays(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        relays = int(value)
+    except (TypeError, ValueError):
+        return None
+    return relays if 0 <= relays <= 8 else None
+
+
 def _positive_poll_interval(value: Any, default: int | None) -> int | None:
     if isinstance(value, bool):
         return default
@@ -97,7 +107,7 @@ def _config_from_entry(entry: HikvisionConfigEntry) -> tuple[DoorbellConfig, SDK
         port=data.get(CONF_PORT, DEFAULT_PORT),
         username=data[CONF_USERNAME],
         password=data[CONF_PASSWORD],
-        output_relays=opts.get(CONF_OUTPUT_RELAYS),
+        output_relays=_optional_output_relays(opts.get(CONF_OUTPUT_RELAYS)),
         snapshot=opts.get(CONF_SNAPSHOT, DEFAULT_SNAPSHOT),
         event_snapshot=opts.get(CONF_EVENT_SNAPSHOT, DEFAULT_EVENT_SNAPSHOT),
         privacy_mode=opts.get(CONF_PRIVACY_MODE, DEFAULT_PRIVACY_MODE),

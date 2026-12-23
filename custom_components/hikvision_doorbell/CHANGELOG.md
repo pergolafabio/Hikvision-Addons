@@ -1,5 +1,17 @@
 # Changelog (Custom Component)
 
+## 2026.12.2-beta.4 - 2026-12-23
+
+### Fixed
+
+- Removed remaining un-serializable optional values from the options schema and normalized blank relay values
+
+## 2026.12.2-beta.3 - 2026-12-23
+
+### Fixed
+
+- Fixed options-flow schema serialization that prevented the configuration dialog from opening
+
 ## 2026.12.2-beta.2 - 2026-12-23
 
 ### Fixed

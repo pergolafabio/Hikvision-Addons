@@ -52,6 +52,9 @@ _LOGGER = logging.getLogger(__name__)
 _POLL_INTERVAL_SELECTOR = NumberSelector(
     NumberSelectorConfig(min=1, max=3600, step=1, mode=NumberSelectorMode.BOX)
 )
+_OUTPUT_RELAY_SELECTOR = NumberSelector(
+    NumberSelectorConfig(min=0, max=8, step=1, mode=NumberSelectorMode.BOX)
+)
 
 
 def _build_connection_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
@@ -75,7 +78,7 @@ def _build_options_schema(defaults: dict[str, Any]) -> vol.Schema:
             vol.Optional(
                 CONF_OUTPUT_RELAYS,
                 description={"suggested_value": defaults.get(CONF_OUTPUT_RELAYS)},
-            ): vol.Any(None, vol.All(vol.Coerce(int), vol.Range(min=0, max=8))),
+            ): vol.Any("", _OUTPUT_RELAY_SELECTOR),
             vol.Optional(
                 CONF_SNAPSHOT, default=defaults.get(CONF_SNAPSHOT, DEFAULT_SNAPSHOT)
             ): bool,
@@ -97,7 +100,7 @@ def _build_options_schema(defaults: dict[str, Any]) -> vol.Schema:
             vol.Optional(
                 CONF_CALL_STATE_POLL,
                 description={"suggested_value": defaults.get(CONF_CALL_STATE_POLL)},
-            ): vol.Any(None, "", _POLL_INTERVAL_SELECTOR),
+            ): vol.Any("", _POLL_INTERVAL_SELECTOR),
             vol.Optional(
                 CONF_SCENE_STATE_POLL,
                 default=defaults.get(CONF_SCENE_STATE_POLL, DEFAULT_SCENE_STATE_POLL),
