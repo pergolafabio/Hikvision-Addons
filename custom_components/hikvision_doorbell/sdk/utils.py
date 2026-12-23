@@ -40,6 +40,24 @@ _LOGGER = logging.getLogger(__name__)
 _PRELOADED_LIBS: list[CDLL] = []
 
 
+def _is_musl_runtime() -> bool:
+    if platform.libc_ver()[0].lower() == "musl":
+        return True
+    return any(
+        os.path.exists(path)
+        for path in (
+            "/lib/ld-musl-aarch64.so.1",
+            "/lib/ld-musl-x86_64.so.1",
+            "/usr/lib/ld-musl-aarch64.so.1",
+            "/usr/lib/ld-musl-x86_64.so.1",
+        )
+    )
+
+
+def _is_aarch64_runtime() -> bool:
+    return platform.uname()[4] in ("aarch64", "arm64")
+
+
 def _preload_sdk_libraries(lib_dir: str) -> None:
     """Preload bundled OpenSSL, core, and HCNetSDKCom libraries single-threaded.
 
@@ -51,6 +69,15 @@ def _preload_sdk_libraries(lib_dir: str) -> None:
     """
     rtld_now = getattr(os, "RTLD_NOW", 2)
     com_dir = os.path.join(lib_dir, "HCNetSDKCom")
+
+    if _is_musl_runtime() and _is_aarch64_runtime():
+        gcompat_path = os.path.join(lib_dir, "libgcompat.so.0")
+        if os.path.exists(gcompat_path):
+            try:
+                _PRELOADED_LIBS.append(CDLL(gcompat_path, mode=RTLD_GLOBAL | rtld_now))
+                _LOGGER.info("Preloaded arm64 musl glibc compatibility library: %s", gcompat_path)
+            except OSError as err:
+                _LOGGER.warning("Cannot preload arm64 glibc compatibility library: %s", err)
 
     # Preload bundled OpenSSL + core libs first
     global_libs = [
