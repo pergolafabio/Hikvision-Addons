@@ -1,5 +1,13 @@
 # Changelog (Custom Component)
 
+## 2026.12.3 - 2026-12-23
+
+### Fixed
+
+- Fixed ARM64/musl SDK authentication by preloading a small compatibility shim before OpenSSL
+- Bundled `libuuid.so.1` as a real library file for the native `libHCCore.so` dependency
+- Added preload error details to SDK error 29 diagnostics
+
 ## 2026.12.3-beta.3 - 2026-12-23
 
 ### Fixed
