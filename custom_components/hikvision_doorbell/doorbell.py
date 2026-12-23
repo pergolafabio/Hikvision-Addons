@@ -703,91 +703,97 @@ class Doorbell():
         return True
     
     def _stream_audio_file(self, file_path_or_url):
-            import time, os, io, tempfile, requests
-            from pydub import AudioSegment
+        import os
+        import shutil
+        import subprocess
+        import time
 
-            target_path = file_path_or_url
-            temp_file = None
-
-            try:
-                # 1. Handle HTTP/HTTPS URLs
-                if file_path_or_url.startswith(("http://", "https://")):
-                    logger.info("Downloading audio from URL: {}", file_path_or_url)
-                    response = requests.get(file_path_or_url, timeout=15)
-                    response.raise_for_status()
-                    temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".audio")
-                    temp_file.write(response.content)
-                    temp_file.close()
-                    target_path = temp_file.name
-
-                # 2. Handle Home Assistant / Local Paths (e.g., /config/... or /media/...)
-                elif os.path.exists(file_path_or_url):
-                    logger.info("Using local audio file path: {}", file_path_or_url)
-                    target_path = file_path_or_url
-                else:
-                    logger.error(
-                        "Cannot play broadcast audio. The configured audio file is missing or unreachable: {}. "
-                        "Update the 'Broadcast Audio Path' entity with a valid file path.",
-                        file_path_or_url,
-                    )
-                    self.stop_voice_talk()
-                    return
-                
-
-                logger.info("Converting audio for Hikvision G711 μ-law: {}", target_path)
-
-                audio = AudioSegment.from_file(target_path)
-                audio = audio.set_frame_rate(8000).set_channels(1).set_sample_width(2)
-
-                wav_buffer = io.BytesIO()
-                audio.export(wav_buffer, format="wav", codec="pcm_mulaw", parameters=["-ar", "8000", "-ac", "1"])
-                raw_data = wav_buffer.getvalue()[44:]
-
-                logger.info("Audio converted: {} Hz, {} channel, {} bytes", 8000, 1, len(raw_data))
-
-                frame_size = 160
-                frame_time = 0.020
-                time.sleep(0.5)
-                next_send = time.perf_counter()
-
-                for offset in range(0, len(raw_data), frame_size):
-                    if not hasattr(self, "voice_talk_handle") or self.voice_talk_handle < 0:
-                        logger.warning("Voice handle closed during streaming")
-                        break
-
-                    frame = raw_data[offset:offset + frame_size]
-                    if len(frame) != frame_size:
-                        break
-
-                    buf = create_string_buffer(frame, frame_size)
-                    result = self._sdk.NET_DVR_VoiceComSendData(self.voice_talk_handle, byref(buf), frame_size)
-
-                    if not result:
-                        err = self._sdk.NET_DVR_GetLastError()
-                        logger.error("NET_DVR_VoiceComSendData failed: {}", err)
-                        break
-
-                    next_send += frame_time
-                    delay = next_send - time.perf_counter()
-                    if delay > 0:
-                        time.sleep(delay)
-                    else:
-                        next_send = time.perf_counter()
-
-                logger.info("Audio streaming completed")
-                time.sleep(0.2)
-                if hasattr(self, "voice_talk_handle") and self.voice_talk_handle >= 0:
-                    self.stop_voice_talk()
-            except requests.RequestException as e:
+        if not file_path_or_url.startswith(("http://", "https://")):
+            if not os.path.isfile(file_path_or_url):
+                logger.error(
+                    "Cannot play broadcast audio; file does not exist: {}",
+                    file_path_or_url,
+                )
                 self.stop_voice_talk()
-                logger.error(f"Exception during audio streaming: {e}")
+                return
+            logger.info("Using local audio file path: {}", file_path_or_url)
+        else:
+            logger.info("Streaming audio from URL: {}", file_path_or_url)
 
-            finally:
-                if temp_file:
-                    try:
-                        os.unlink(temp_file.name)
-                    except Exception:
-                        pass
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            self.stop_voice_talk()
+            logger.error("Cannot play broadcast audio: ffmpeg executable was not found")
+            return
+
+        try:
+            conversion = subprocess.run(
+                [
+                    ffmpeg,
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-i",
+                    file_path_or_url,
+                    "-f",
+                    "mulaw",
+                    "-acodec",
+                    "pcm_mulaw",
+                    "-ar",
+                    "8000",
+                    "-ac",
+                    "1",
+                    "pipe:1",
+                ],
+                capture_output=True,
+                check=False,
+                timeout=120,
+            )
+            if conversion.returncode:
+                detail = conversion.stderr.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(
+                    f"ffmpeg conversion failed (exit {conversion.returncode}): {detail[:500]}"
+                )
+
+            frame_size = 160
+            frame_count = len(conversion.stdout) // frame_size
+            raw_data = conversion.stdout[: frame_count * frame_size]
+            if not raw_data:
+                raise RuntimeError("ffmpeg produced no complete G.711 audio frame")
+            logger.info("Audio converted to G.711 μ-law: {} bytes", len(raw_data))
+
+            frame_time = 0.020
+            time.sleep(0.5)
+            next_send = time.perf_counter()
+
+            for offset in range(0, len(raw_data), frame_size):
+                if not hasattr(self, "voice_talk_handle") or self.voice_talk_handle < 0:
+                    logger.warning("Voice handle closed during streaming")
+                    break
+
+                frame = raw_data[offset:offset + frame_size]
+                buf = create_string_buffer(frame, frame_size)
+                result = self._sdk.NET_DVR_VoiceComSendData(
+                    self.voice_talk_handle, byref(buf), frame_size
+                )
+                if not result:
+                    err = self._sdk.NET_DVR_GetLastError()
+                    logger.error("NET_DVR_VoiceComSendData failed: {}", err)
+                    break
+
+                next_send += frame_time
+                delay = next_send - time.perf_counter()
+                if delay > 0:
+                    time.sleep(delay)
+                else:
+                    next_send = time.perf_counter()
+
+            logger.info("Audio streaming completed")
+            time.sleep(0.2)
+        except (OSError, subprocess.TimeoutExpired, RuntimeError) as err:
+            logger.error("Audio streaming failed: {}", err)
+        finally:
+            self.stop_voice_talk()
 
     def stop_voice_talk(self):
         if hasattr(self, "voice_talk_handle") and self.voice_talk_handle >= 0:

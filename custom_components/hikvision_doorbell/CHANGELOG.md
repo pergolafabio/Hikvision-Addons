@@ -1,5 +1,11 @@
 # Changelog (Custom Component)
 
+## 2026.12.4-beta.1 - 2026-12-23
+
+### Fixed
+
+- Convert broadcast audio with FFmpeg directly in the SDK worker to avoid importing Requests/OpenSSL into the process after loading the bundled HCNetSDK OpenSSL libraries
+
 ## 2026.12.3 - 2026-12-23
 
 ### Fixed
