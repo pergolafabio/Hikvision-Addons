@@ -78,6 +78,16 @@ _CALL_SIGNAL_MAP = {
 }
 
 
+def _positive_poll_interval(value: Any, default: int | None) -> int | None:
+    if isinstance(value, bool):
+        return default
+    try:
+        interval = int(value)
+    except (TypeError, ValueError):
+        return default
+    return interval if 1 <= interval <= 3600 else default
+
+
 def _config_from_entry(entry: HikvisionConfigEntry) -> tuple[DoorbellConfig, SDKLogLevel]:
     data = entry.data
     opts = entry.options
@@ -93,9 +103,13 @@ def _config_from_entry(entry: HikvisionConfigEntry) -> tuple[DoorbellConfig, SDK
         privacy_mode=opts.get(CONF_PRIVACY_MODE, DEFAULT_PRIVACY_MODE),
         scenes=opts.get(CONF_SCENES, DEFAULT_SCENES),
         online_sensor=opts.get(CONF_ONLINE_SENSOR, DEFAULT_ONLINE_SENSOR),
-        call_state_poll=opts.get(CONF_CALL_STATE_POLL),
-        scene_state_poll=opts.get(CONF_SCENE_STATE_POLL, DEFAULT_SCENE_STATE_POLL),
-        alarm_state_poll=opts.get(CONF_ALARM_STATE_POLL, DEFAULT_ALARM_STATE_POLL),
+        call_state_poll=_positive_poll_interval(opts.get(CONF_CALL_STATE_POLL), None),
+        scene_state_poll=_positive_poll_interval(
+            opts.get(CONF_SCENE_STATE_POLL), DEFAULT_SCENE_STATE_POLL
+        ),
+        alarm_state_poll=_positive_poll_interval(
+            opts.get(CONF_ALARM_STATE_POLL), DEFAULT_ALARM_STATE_POLL
+        ),
     )
     sdk_level_name = opts.get(CONF_SDK_LOG_LEVEL, DEFAULT_SDK_LOG_LEVEL)
     try:

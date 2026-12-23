@@ -10,6 +10,11 @@ import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.core import callback
+from homeassistant.helpers.selector import (
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
+)
 
 from .const import (
     CONF_ALARM_STATE_POLL,
@@ -43,6 +48,10 @@ from .hub import SDKRuntime, WorkerSDKError
 from .sdk.utils import SDKLogLevel
 
 _LOGGER = logging.getLogger(__name__)
+
+_POLL_INTERVAL_SELECTOR = NumberSelector(
+    NumberSelectorConfig(min=1, max=3600, step=1, mode=NumberSelectorMode.BOX)
+)
 
 
 def _build_connection_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
@@ -88,15 +97,15 @@ def _build_options_schema(defaults: dict[str, Any]) -> vol.Schema:
             vol.Optional(
                 CONF_CALL_STATE_POLL,
                 description={"suggested_value": defaults.get(CONF_CALL_STATE_POLL)},
-            ): vol.Any(None, vol.All(vol.Coerce(int), vol.Range(min=1, max=3600))),
+            ): vol.Any(None, "", _POLL_INTERVAL_SELECTOR),
             vol.Optional(
                 CONF_SCENE_STATE_POLL,
                 default=defaults.get(CONF_SCENE_STATE_POLL, DEFAULT_SCENE_STATE_POLL),
-            ): vol.All(vol.Coerce(int), vol.Range(min=1, max=3600)),
+            ): _POLL_INTERVAL_SELECTOR,
             vol.Optional(
                 CONF_ALARM_STATE_POLL,
                 default=defaults.get(CONF_ALARM_STATE_POLL, DEFAULT_ALARM_STATE_POLL),
-            ): vol.All(vol.Coerce(int), vol.Range(min=1, max=3600)),
+            ): _POLL_INTERVAL_SELECTOR,
             vol.Optional(
                 CONF_SDK_LOG_LEVEL,
                 default=defaults.get(CONF_SDK_LOG_LEVEL, DEFAULT_SDK_LOG_LEVEL),
