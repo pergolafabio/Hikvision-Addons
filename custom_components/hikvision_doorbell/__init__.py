@@ -7,6 +7,8 @@ from typing import Any
 
 import voluptuous as vol
 
+from homeassistant.components import media_source
+from homeassistant.components.media_player import async_process_play_media_url
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.exceptions import (
@@ -193,8 +195,16 @@ def _register_services(hass: HomeAssistant, runtime: SDKRuntime) -> None:
 
     async def handle_broadcast_audio(call: ServiceCall) -> None:
         hub = _resolve_hub(runtime, call.data.get("doorbell"))
+        path = call.data.get("audio_path")
         try:
-            await hub.async_broadcast_on(call.data.get("audio_path"))
+            if path and media_source.is_media_source_id(path):
+                media = await media_source.async_resolve_media(hass, path, None)
+                path = async_process_play_media_url(hass, media.url, allow_relative_url=True)
+                if path.startswith("/"):
+                    api = hass.config.api
+                    scheme = "https" if api.use_ssl else "http"
+                    path = f"{scheme}://127.0.0.1:{api.port}{path}"
+            await hub.async_broadcast_on(path)
         except HomeAssistantError as err:
             hub.log_activity("error", str(err))
             raise
