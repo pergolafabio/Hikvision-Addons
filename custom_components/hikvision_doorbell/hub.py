@@ -700,7 +700,12 @@ class DoorbellHub:
                 self.config.name,
                 interval,
             )
-            self._tasks.append(self.hass.async_create_task(self._poll_call_state(interval)))
+            self._tasks.append(
+                self.hass.async_create_background_task(
+                    self._poll_call_state(interval),
+                    name="hikvision_call_state_poll",
+                )
+            )
 
         if self.config.scenes and self.is_indoor:
             scene_interval = self.config.scene_state_poll or 15
@@ -711,8 +716,18 @@ class DoorbellHub:
                 scene_interval,
                 alarm_interval,
             )
-            self._tasks.append(self.hass.async_create_task(self._poll_scene(scene_interval)))
-            self._tasks.append(self.hass.async_create_task(self._poll_alarm(alarm_interval)))
+            self._tasks.append(
+                self.hass.async_create_background_task(
+                    self._poll_scene(scene_interval),
+                    name="hikvision_scene_state_poll",
+                )
+            )
+            self._tasks.append(
+                self.hass.async_create_background_task(
+                    self._poll_alarm(alarm_interval),
+                    name="hikvision_alarm_state_poll",
+                )
+            )
 
     async def _poll_call_state(self, interval: int) -> None:
         while True:

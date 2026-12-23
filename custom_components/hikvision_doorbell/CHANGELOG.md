@@ -1,5 +1,11 @@
 # Changelog (Custom Component)
 
+## 2026.12.2-beta.1 - 2026-12-23
+
+### Fixed
+
+- Changed call-state, scene, and alarm polling loops to background tasks so they no longer block Home Assistant startup
+
 ## 2026.12.1 - 2026-12-22
 
 ### Added
