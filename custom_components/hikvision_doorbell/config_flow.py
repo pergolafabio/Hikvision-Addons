@@ -78,7 +78,7 @@ def _build_options_schema(defaults: dict[str, Any]) -> vol.Schema:
             vol.Optional(
                 CONF_OUTPUT_RELAYS,
                 description={"suggested_value": defaults.get(CONF_OUTPUT_RELAYS)},
-            ): vol.Any("", _OUTPUT_RELAY_SELECTOR),
+            ): _OUTPUT_RELAY_SELECTOR,
             vol.Optional(
                 CONF_SNAPSHOT, default=defaults.get(CONF_SNAPSHOT, DEFAULT_SNAPSHOT)
             ): bool,
@@ -100,7 +100,7 @@ def _build_options_schema(defaults: dict[str, Any]) -> vol.Schema:
             vol.Optional(
                 CONF_CALL_STATE_POLL,
                 description={"suggested_value": defaults.get(CONF_CALL_STATE_POLL)},
-            ): vol.Any("", _POLL_INTERVAL_SELECTOR),
+            ): _POLL_INTERVAL_SELECTOR,
             vol.Optional(
                 CONF_SCENE_STATE_POLL,
                 default=defaults.get(CONF_SCENE_STATE_POLL, DEFAULT_SCENE_STATE_POLL),

@@ -1,5 +1,11 @@
 # Changelog (Custom Component)
 
+## 2026.12.2-beta.5 - 2026-12-23
+
+### Fixed
+
+- Fixed optional polling and relay controls disappearing from the options dialog
+
 ## 2026.12.2-beta.4 - 2026-12-23
 
 ### Fixed
