@@ -18,7 +18,7 @@ from loguru import logger
 from input import InputReader
 
 
-async def retry_connection(index, doorbell_config, sdk, doorbell_registry, mqtt_handler=None):
+async def retry_connection(index, doorbell_config, sdk, doorbell_registry, mqtt_handler=None, mqtt_input=None):
     """Background task that retries connection for a specific doorbell indefinitely"""
     while True:
         await asyncio.sleep(30) # Wait 30 seconds before retrying
@@ -27,25 +27,30 @@ async def retry_connection(index, doorbell_config, sdk, doorbell_registry, mqtt_
                 logger.info(f"Retrying connection for {doorbell_config.name} (Index {index})...")
                 doorbell = Doorbell(index, doorbell_config, sdk)
                 doorbell.authenticate()
-                doorbell.setup_alarm()
+                try:
+                    doorbell.setup_alarm()
+                except Exception:
+                    doorbell.logout()
+                    raise
 
                 doorbell_registry[index] = doorbell
 
             if mqtt_handler:
+                doorbell = doorbell_registry[index]
                 logger.info(f"Refreshing MQTT discovery for {doorbell_config.name}")
-                # This triggers the discovery/online message in HA
-                if hasattr(mqtt_handler, '_call_sensor_tasks'):
-                    for task in mqtt_handler._call_sensor_tasks.values():
-                        task.cancel()
-                    mqtt_handler._call_sensor_tasks.clear()
+                # Only initialize the recovered doorbell so already-online devices are not duplicated or replayed
+                mqtt_handler.setup_doorbell(doorbell)
 
-                mqtt_handler.__init__(mqtt_handler._mqtt_config, doorbell_registry)
-
-                from mqtt_input import MQTTInput
-                MQTTInput(mqtt_handler._mqtt_config, doorbell_registry)
+                if mqtt_input is not None:
+                    mqtt_input.setup_doorbell(doorbell)
+                else:
+                    from mqtt_input import MQTTInput
+                    MQTTInput(mqtt_handler._mqtt_config, {index: doorbell})
 
             logger.info(f"Doorbell {doorbell_config.name} is now ONLINE and armed.")
             break # Exit the loop once connected
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logger.warning(f"Retry for {doorbell_config.name} failed: {e}")
 
@@ -177,81 +182,95 @@ async def main():
 
     doorbell_registry = Registry()
     failed_indices = []
-    # Configure each doorbell
-    '''
-    for index, doorbell_config in enumerate(config.doorbells):
-        doorbell = Doorbell(index, doorbell_config, sdk)
-        doorbell.authenticate()
-        # Add the doorbell to the registry, indexed by ID
-        doorbell_registry[index] = doorbell
-    '''
-    for index, doorbell_config in enumerate(config.doorbells):
-        try:
-            doorbell = Doorbell(index, doorbell_config, sdk)
-            doorbell.authenticate()
-            doorbell_registry[index] = doorbell
-            logger.info(f"Doorbell {index} ({doorbell_config.name}) authenticated.")
-        except Exception as e:
-            logger.error(f"Doorbell {index} offline: {e}. Starting background recovery.")
-            # START BACKGROUND TASK: Keep trying this specific doorbell
-            failed_indices.append(index)
-
-    event_manager = EventManager(
-        sdk,
-        doorbell_registry,
-        enable_exception_callback=any(doorbell.online_sensor for doorbell in config.doorbells),
-    )
-    console = ConsoleHandler()
-    event_manager.register_handler(console)
-
-    # If MQTT configuration is defined, register its event handler and its input manager
+    retry_tasks: list[asyncio.Task] = []
     mqtt_inst = None
-    if config.mqtt:
-        mqtt_inst = MQTTHandler(config.mqtt, doorbell_registry)
-        event_manager.register_handler(mqtt_inst)
-        # Create the MQTT input to manage commands coming from HA
-        _ = MQTTInput(config.mqtt, doorbell_registry)
+    mqtt_input = None
 
-    # Start listening for events
-    event_manager.start()
+    try:
+        for index, doorbell_config in enumerate(config.doorbells):
+            try:
+                doorbell = Doorbell(index, doorbell_config, sdk)
+                doorbell.authenticate()
+                doorbell_registry[index] = doorbell
+                logger.info(f"Doorbell {index} ({doorbell_config.name}) authenticated.")
+            except Exception as e:
+                logger.error(f"Doorbell {index} offline: {e}. Starting background recovery.")
+                # START BACKGROUND TASK: Keep trying this specific doorbell
+                failed_indices.append(index)
 
-    # Arm each doorbell
+        event_manager = EventManager(
+            sdk,
+            doorbell_registry,
+            enable_exception_callback=any(doorbell.online_sensor for doorbell in config.doorbells),
+        )
+        console = ConsoleHandler()
+        event_manager.register_handler(console)
 
-    '''
-    for _, doorbell in doorbell_registry.items():
-        doorbell.setup_alarm()
-    '''
-    for index in failed_indices:
-        asyncio.create_task(retry_connection(index, config.doorbells[index], sdk, doorbell_registry, mqtt_inst))
+        # If MQTT configuration is defined, register its event handler and its input manager
+        if config.mqtt:
+            mqtt_inst = MQTTHandler(config.mqtt, doorbell_registry)
+            event_manager.register_handler(mqtt_inst)
+            # Create the MQTT input to manage commands coming from HA
+            mqtt_input = MQTTInput(config.mqtt, doorbell_registry)
+
+        # Start listening for events
+        event_manager.start()
+
+        # Schedule retry tasks for devices that failed to authenticate at startup
+        for index in failed_indices:
+            retry_tasks.append(
+                asyncio.create_task(
+                    retry_connection(index, config.doorbells[index], sdk, doorbell_registry, mqtt_inst, mqtt_input)
+                )
+            )
 
         # Arm the ones that are online
-    for index, doorbell in list(doorbell_registry.items()):
+        for index, doorbell in list(doorbell_registry.items()):
+            try:
+                doorbell.setup_alarm()
+            except Exception as e:
+                logger.error(f"Failed to arm doorbell {index}: {e}")
+                doorbell.logout()
+                del doorbell_registry[index]
+                # Also start retry if arming fails
+                retry_tasks.append(
+                    asyncio.create_task(
+                        retry_connection(index, config.doorbells[index], sdk, doorbell_registry, mqtt_inst, mqtt_input)
+                    )
+                )
+
+        # Create reader to receive commands from STDIN
+        input_reader = InputReader(doorbell_registry)
+
+        input_task = asyncio.create_task(input_reader.loop_forever(), name="Input reader")
+
+        # Register signal callback for graceful shutdown on CTRL+C or docker stopping the container
+        asyncio.get_event_loop().add_signal_handler(signal.SIGINT, signal_handler, input_task)
+        asyncio.get_event_loop().add_signal_handler(signal.SIGTERM, signal_handler, input_task)
+
+        # Wait indefinitely (until we receive EOF or SIGINT and the task is cancelled)
         try:
-            doorbell.setup_alarm()
-        except Exception as e:
-            logger.error(f"Failed to arm doorbell {index}: {e}")
-            del doorbell_registry[index]
-            # Also start retry if arming fails
-            asyncio.create_task(retry_connection(index, config.doorbells[index], sdk, doorbell_registry, mqtt_inst))
-
-    # Create reader to receive commands from STDIN
-    input_reader = InputReader(doorbell_registry)
-
-    input_task = asyncio.create_task(input_reader.loop_forever(), name="Input reader")
-
-    # Register signal callback for graceful shutdown on CTRL+C or docker stopping the container
-    asyncio.get_event_loop().add_signal_handler(signal.SIGINT, signal_handler, input_task)
-    asyncio.get_event_loop().add_signal_handler(signal.SIGTERM, signal_handler, input_task)
-
-    # Wait indefinitely (until we receive EOF or SIGINT and the task is cancelled)
-    try:
-        await input_task
-    except asyncio.CancelledError:
-        # The task has been cancelled by the signal handler
-        pass
-
-    logger.info("Shutting down")
-    shutdownSDK(sdk)
+            await input_task
+        except asyncio.CancelledError:
+            # The task has been cancelled by the signal handler
+            pass
+    finally:
+        logger.info("Shutting down")
+        for task in retry_tasks:
+            task.cancel()
+        if retry_tasks:
+            await asyncio.gather(*retry_tasks, return_exceptions=True)
+        if mqtt_inst is not None:
+            mqtt_inst.close()
+        if mqtt_input is not None:
+            mqtt_input.close()
+        for doorbell in list(doorbell_registry.values()):
+            try:
+                doorbell.logout()
+            except Exception as logout_err:
+                logger.debug(f"Error logging out doorbell: {logout_err}")
+        doorbell_registry.clear()
+        shutdownSDK(sdk)
 
 
 def signal_handler(task: asyncio.Task):
@@ -267,7 +286,7 @@ async def main_loop():
             logger.error(f"MQTT/Network error: {e}. Retrying in 30 seconds...")
             await asyncio.sleep(30)
         except Exception as e:
-            logger.error(f"Unexpected error: {e}. Restarting in 15 seconds...")
+            logger.exception(f"Unexpected error: {e}. Restarting in 15 seconds...")
             await asyncio.sleep(15)
 
 if __name__ == "__main__":

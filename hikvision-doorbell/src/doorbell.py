@@ -77,6 +77,7 @@ class Doorbell():
         self._sdk = sdk
         self._config = config
         self._id = id
+        self.user_id = -1
         self._previouse_audio_out_volume = "5"
 
         '''
@@ -129,7 +130,11 @@ class Doorbell():
             raise SDKError(self._sdk, f"Error while listening to events in {self._config.name}")
 
     def logout(self):
-        logout_result = self._sdk.NET_DVR_Logout_V30(self.user_id)
+        user_id = getattr(self, "user_id", -1)
+        if not isinstance(user_id, int) or user_id < 0:
+            return
+        self.user_id = -1
+        logout_result = self._sdk.NET_DVR_Logout_V30(user_id)
         if not logout_result:
             logger.debug("SDK logout result {}", logout_result)
 
@@ -967,7 +972,7 @@ class Doorbell():
             # Invoke the endpoint, if it errors out try another one
             try:
                 return endpoint()
-            except RuntimeError:
+            except (RuntimeError, ET.ParseError):
                 # This endpoint failed, try the next one
                 pass
 
@@ -1056,7 +1061,7 @@ class Doorbell():
             # Invoke the endpoint, if it errors out try another one
             try:
                 return endpoint()
-            except RuntimeError:
+            except (RuntimeError, ET.ParseError):
                 # This endpoint failed, try the next one
                 pass
         # We have run out of available endpoints to call, dont ro a runtime error, just continue with 0 outputs
@@ -1088,7 +1093,7 @@ class Doorbell():
             # Invoke the endpoint, if it errors out try another one
             try:
                 return endpoint()
-            except RuntimeError:
+            except (RuntimeError, ET.ParseError):
                 # This endpoint failed, try the next one
                 pass
 

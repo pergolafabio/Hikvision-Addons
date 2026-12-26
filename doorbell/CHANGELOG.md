@@ -1,5 +1,15 @@
 # Changelog
 
+## 3.0.40 - 2026-12-26
+
+### Fix
+
+- Fixed SDK login session leaks (`SDK error 52: The number of login user has reached the maximum limit`) by logging out failed/armed devices and calling `shutdownSDK()` inside a `try...finally` block on restarts, and cancelling background retry/polling/event-restore timers during shutdown (#433)
+- Fixed duplicate event storms (`records=128` / `records=256`) by making `EventManager._handlers`, `EventManager._background_tasks`, and `MQTTHandler._sensors` instance attributes instead of shared class attributes (#433)
+- Fixed `retry_connection()` re-initializing already-online doorbells and replaying their last events every 30 seconds by introducing per-doorbell `setup_doorbell()` on `MQTTHandler` and `MQTTInput` (#433)
+- Clamped initial `Audio output volume`, `Talk volume`, and `Motion sensitivity` slider values into `[min, max]` before calling `Number.set_value()` so out-of-range device values (such as `sensitivityLevel=0` when motion detection is disabled) cannot crash startup before alarm arming (#433)
+- Guarded `extract_device_info()` and door/COM relay count discovery against `ET.ParseError` on empty or malformed XML responses, guarded `Doorbell.logout()` against invalid/uninitialized `user_id`, and switched `main_loop()` to `logger.exception()` so unexpected startup errors log full tracebacks (#433)
+
 ## 3.0.39 - 2026-12-18
 
 ### Fix

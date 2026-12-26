@@ -43,6 +43,7 @@ class MQTTInput():
         global _current_instance
         _current_instance = self
 
+        self._mqtt_config = config
         self._doorbells = doorbells
         logger.debug("Setting up MQTTInput")
 
@@ -54,6 +55,23 @@ class MQTTInput():
         self._user_managers: dict[Doorbell, UserManager] = {}
 
         for doorbell in doorbells.values():
+            self.setup_doorbell(doorbell)
+
+    def close(self) -> None:
+        """Cancel background scene and alarm polling tasks."""
+        for task_dict in (self._scene_sensor_tasks, self._alarm_sensor_tasks):
+            for task in list(task_dict.values()):
+                task.cancel()
+            task_dict.clear()
+
+    def setup_doorbell(self, doorbell: Doorbell) -> None:
+        """Create MQTT input entities and polling tasks for a single doorbell."""
+        config = self._mqtt_config
+        for task_dict in (self._scene_sensor_tasks, self._alarm_sensor_tasks):
+            prev_task = task_dict.pop(doorbell, None)
+            if prev_task is not None:
+                prev_task.cancel()
+        for doorbell in (doorbell,):
             self._sensors[doorbell] = {}
 
             doorbell_name = doorbell._config.name
@@ -150,10 +168,18 @@ class MQTTInput():
                     settings = Settings(mqtt=mqtt_settings, entity=number_info, manual_availability=True, user_data=doorbell)
                     slider = Number(settings, self._volume_callback(tag, key))
                     slider.set_availability(True)
-                    slider.set_value(cap["value"])
+                    initial_val = cap["value"]
+                    if not cap["min"] <= initial_val <= cap["max"]:
+                        clamped_val = max(cap["min"], min(cap["max"], initial_val))
+                        logger.warning(
+                            "Initial {} value {} for {} is outside [{}, {}], clamping to {}",
+                            label, initial_val, doorbell._config.name, cap["min"], cap["max"], clamped_val,
+                        )
+                        initial_val = clamped_val
+                    slider.set_value(initial_val)
                     _register_reconnect_handler(slider)
                     self._sensors[doorbell][key] = slider
-                    logger.info("Initial {} for {}: {} (range {}-{})", label, doorbell._config.name, cap["value"], cap["min"], cap["max"])
+                    logger.info("Initial {} for {}: {} (range {}-{})", label, doorbell._config.name, initial_val, cap["min"], cap["max"])
 
             ###########
             # ISAPI request input text
@@ -279,13 +305,15 @@ class MQTTInput():
                     logger.info("Initial motion detection for {}: {}", doorbell._config.name, "ON" if initial_motion else "OFF")
 
                     if "sensitivity" in motion_settings:
+                        sens_min = motion_settings["sensitivity_min"]
+                        sens_max = motion_settings["sensitivity_max"]
                         sens_info = NumberInfo(
                             name="Motion sensitivity",
                             unique_id=f"{sanitized_doorbell_name}_motion_sensitivity",
                             device=device,
                             icon="mdi:tune-variant",
-                            min=motion_settings["sensitivity_min"],
-                            max=motion_settings["sensitivity_max"],
+                            min=sens_min,
+                            max=sens_max,
                             step=1,
                             mode="slider",
                             default_entity_id=f"{sanitized_doorbell_name}_motion_sensitivity",
@@ -293,12 +321,19 @@ class MQTTInput():
                         settings = Settings(mqtt=mqtt_settings, entity=sens_info, manual_availability=True, user_data=doorbell)
                         sens_slider = Number(settings, self._motion_sensitivity_callback)
                         sens_slider.set_availability(True)
-                        sens_slider.set_value(motion_settings["sensitivity"])
+                        sens_val = motion_settings["sensitivity"]
+                        if not sens_min <= sens_val <= sens_max:
+                            clamped_sens = max(sens_min, min(sens_max, sens_val))
+                            logger.warning(
+                                "Initial motion sensitivity {} for {} is outside [{}, {}], clamping to {}",
+                                sens_val, doorbell._config.name, sens_min, sens_max, clamped_sens,
+                            )
+                            sens_val = clamped_sens
+                        sens_slider.set_value(sens_val)
                         _register_reconnect_handler(sens_slider)
                         self._sensors[doorbell]['motion_sensitivity'] = sens_slider
                         logger.info("Initial motion sensitivity for {}: {} (range {}-{})",
-                                    doorbell._config.name, motion_settings["sensitivity"],
-                                    motion_settings["sensitivity_min"], motion_settings["sensitivity_max"])
+                                    doorbell._config.name, sens_val, sens_min, sens_max)
 
 
             ##################

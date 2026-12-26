@@ -247,7 +247,7 @@ def extract_device_info(doorbell: Doorbell) -> DeviceInfo:
     """Build and instance of DeviceInfo from the ISAPI /deviceinfo endpoint, if available, otherwise skip populating additional fields"""
     try:
         device_info = doorbell.get_device_info()
-    except SDKError:
+    except (SDKError, ET.ParseError):
         # Cannot get device info using ISAPI, fallback to empty `device_info` XML element
         device_info = ET.Element("")
 
@@ -332,8 +332,6 @@ known in advance. The other types, like the zone alarms, are added when they are
 
 class MQTTHandler(EventHandler):
     name = 'MQTT'
-    _sensors: dict[Doorbell, dict[str, Discoverable[Any]]] = {}
-    """Keep references to the Discoverable entities created for each doorbell, indexed by their name"""
 
     def __init__(self, config: AppConfig.MQTT, doorbells: Registry) -> None:
         super().__init__()
@@ -342,211 +340,235 @@ class MQTTHandler(EventHandler):
         global _current_mqtt_handler
         _current_mqtt_handler = self
 
+        # Keep references to the Discoverable entities created for each doorbell, indexed by their name
+        self._sensors: dict[Doorbell, dict[str, Discoverable[Any]]] = {}
         # Initialize task storage at the start
         self._call_sensor_tasks: dict[Doorbell, asyncio.Task] = {}
         self._call_states: dict[Doorbell, str] = {}
         self._call_state_versions: dict[Doorbell, int] = {}
         self._snapshot_tasks: dict[Doorbell, asyncio.Task] = {}
         self._motion_clear_tasks: dict[Doorbell, asyncio.Task] = {}
+        self._restore_timers: list[threading.Timer] = []
         self._poll_error_logged: set[Doorbell] = set()
         
         # Save the MQTT config, needed when a doorbell that was offline is set up later
         self._mqtt_config = config
         # Create the sensors for each doorbell:
         for doorbell in doorbells.values():
+            self.setup_doorbell(doorbell)
 
-            logger.debug("Setting up entities for {}", doorbell._config.name)
-            # Create an empty dict to hold the sensors
-            self._sensors[doorbell] = {}
-            doorbell_name = doorbell._config.name
-            mqtt_settings = get_mqtt_settings(config, doorbell)
-            # Get the device information using ISAPI
-            device = extract_device_info(doorbell)
+    def setup_doorbell(self, doorbell: Doorbell) -> None:
+        """Create MQTT discovery entities and polling tasks for a single doorbell."""
+        config = self._mqtt_config
+        # Cancel any previous call polling task for this doorbell before recreating it
+        prev_task = self._call_sensor_tasks.pop(doorbell, None)
+        if prev_task is not None:
+            prev_task.cancel()
 
-            # Remove spaces and - from doorbell name
-            sanitized_doorbell_name = sanitize_doorbell_name(doorbell_name)
+        logger.debug("Setting up entities for {}", doorbell._config.name)
+        # Create an empty dict to hold the sensors
+        self._sensors[doorbell] = {}
+        doorbell_name = doorbell._config.name
+        mqtt_settings = get_mqtt_settings(config, doorbell)
+        # Get the device information using ISAPI
+        device = extract_device_info(doorbell)
 
-            # No Callsensor for indoor
-            # if not doorbell._type is DeviceType.INDOOR:
-                
-            ##################
-            # Call state
-            call_sensor_info = SensorInfo(
-                name="Call state",
-                unique_id=f"{device.identifiers}-call_state",
-                device=device,
-                default_entity_id=f"{sanitized_doorbell_name}_call_state",
-                icon="mdi:bell")
+        # Remove spaces and - from doorbell name
+        sanitized_doorbell_name = sanitize_doorbell_name(doorbell_name)
 
-            settings = Settings(mqtt=mqtt_settings, entity=call_sensor_info, manual_availability=True)
-            call_sensor = Sensor(settings)
-            call_sensor.set_state("idle")
-            call_sensor.set_availability(True)
-            _register_reconnect_handler(call_sensor)
-            self._sensors[doorbell]['call'] = call_sensor
-
-            ##################
-            # Last activity (diagnostic sensor)
-            activity_sensor_info = SensorInfo(
-                name="Last activity",
-                unique_id=f"{device.identifiers}-last_activity",
-                device=device,
-                default_entity_id=f"{sanitized_doorbell_name}_last_activity",
-                icon="mdi:history",
-                entity_category="diagnostic",
-                force_update=True,
-            )
-            activity_settings = Settings(mqtt=mqtt_settings, entity=activity_sensor_info, manual_availability=True)
-            activity_sensor = Sensor(activity_settings)
-            activity_sensor.set_availability(True)
-            _register_reconnect_handler(activity_sensor)
-            self._sensors[doorbell]['last_activity'] = activity_sensor
-            self.record_activity(
-                doorbell,
-                f"Connected ({doorbell._type.name}, {device.model or doorbell._config.ip})",
-                level="info",
-            )
-
-            # Motion binary sensor (outdoor stations only)
-            if doorbell._type is not DeviceType.INDOOR:
-                motion_sensor_info = BinarySensorInfo(
-                    name="Motion",
-                    unique_id=f"{device.identifiers}-motion",
-                    device=device,
-                    device_class="motion",
-                    default_entity_id=f"{sanitized_doorbell_name}_motion",
-                )
-                motion_sensor = BinarySensor(Settings(mqtt=mqtt_settings, entity=motion_sensor_info, manual_availability=True))
-                motion_sensor.off()
-                motion_sensor.set_availability(True)
-                _register_reconnect_handler(motion_sensor)
-                self._sensors[doorbell]['motion'] = motion_sensor
-
-            # Event entities, one for each category of events, fired together with the device triggers
-            for category, (event_name, device_class, event_types) in EVENT_ENTITIES.items():
-                event_unique_id = f"{device.identifiers}-event_{category}"
-                # Keep the event types learned at runtime, otherwise the discovery config changes at every restart
-                known_types = list(event_types)
-                known_types += [t for t in _load_last_event(device.name, event_unique_id).get("event_types", []) if t not in known_types]
-                if device_class == "doorbell":
-                    known_types = [event_type for event_type in known_types if event_type in ("ring", "ringing")]
-                event_info = EventInfo(name=event_name, device=device, device_class=device_class, event_types=known_types,
-                                       unique_id=event_unique_id)
-                event_entity = Event(Settings(mqtt=mqtt_settings, entity=event_info, manual_availability=True))
-                event_entity.set_availability(True)
-                _register_reconnect_handler(event_entity)
-                self._sensors[doorbell][f'event_{category}'] = event_entity
-                self._schedule_restore_last_event(event_entity)
-
-            # If polling is defined, create a loop to update the call state periodically
-
-            if not doorbell._config.call_state_poll is None:
-
-                call_state_poll_sec = doorbell._config.call_state_poll
-
-                if call_state_poll_sec == 0:
-                    logger.warning("call_state_poll_sec is 0. Automatically setting it to 15 seconds.")
-                    call_state_poll_sec = 15
-
-                async def poll_call_sensor(d=doorbell, c=call_sensor, poll_interval=call_state_poll_sec):
-
-                    url = "/ISAPI/VideoIntercom/callStatus?format=json"
-                    requestBody = ""
-                    poll_error_logged = False
-                    while True:
-                        try:
-                            logger.debug("Trying to get call status for doorbell: {} every {} sec", d._config.name, poll_interval)
-                            response = d._call_isapi("GET", url, requestBody)
-                            data = json.loads(response)
-                            
-                            # Use .get() to avoid KeyErrors if the device returns an error object
-                            call_status_obj = data.get("CallStatus")
-                            if call_status_obj:
-                                call_state = call_status_obj.get("status")
-                                if call_state:
-                                    self._set_call_state(d, call_state)
-                                    logger.info("Call sensor polling for : {} changed to {}", d._config.name, call_state)
-                            else:
-                                logger.warning("Unexpected ISAPI response from {}: {}", d._config.name, response)
-                            poll_error_logged = False
-                                
-                        except (SDKError, json.JSONDecodeError) as err:
-                            logger.error("Communication error with {}: {}", d._config.name, err)
-                            if not poll_error_logged:
-                                poll_error_logged = True
-                                if hasattr(self, "record_activity"):
-                                    self.record_activity(d, f"Warning: Error polling call state ({format_sdk_error(err)})", level="warning")
-                        except Exception as e:
-                            logger.exception("Unexpected error in polling loop: {}", e)
-                            if not poll_error_logged:
-                                poll_error_logged = True
-                                if hasattr(self, "record_activity"):
-                                    self.record_activity(d, f"Warning: Error polling call state ({e})", level="warning")
-                            
-                        await asyncio.sleep(poll_interval)
-                        
-                loop = asyncio.get_event_loop()
-                self._call_sensor_tasks[doorbell] = loop.create_task(poll_call_sensor())
-
-            if doorbell._config.online_sensor:
-                online_sensor_info = SensorInfo(
-                    name="Online state",
-                    unique_id=f"{device.identifiers}-online_state",
-                    device=device,
-                    default_entity_id=f"{sanitized_doorbell_name}_online_state",
-                    icon="mdi:cloud-check"
-                )
-
-                online_settings = Settings(mqtt=mqtt_settings, entity=online_sensor_info, manual_availability=True)
-                online_sensor = Sensor(online_settings)
-                online_sensor.set_state("online")
-                online_sensor.set_availability(True)
-                _register_reconnect_handler(online_sensor)
-                self._sensors[doorbell]['online'] = online_sensor
+        # No Callsensor for indoor
+        # if not doorbell._type is DeviceType.INDOOR:
             
-            ##################
-            # Doors
-            # Create switches for output relays used to open doors
+        ##################
+        # Call state
+        call_sensor_info = SensorInfo(
+            name="Call state",
+            unique_id=f"{device.identifiers}-call_state",
+            device=device,
+            default_entity_id=f"{sanitized_doorbell_name}_call_state",
+            icon="mdi:bell")
 
-            if not doorbell._type is DeviceType.INDOOR:
-                num_doors = doorbell.get_num_outputs()
-            else:
-                num_doors = doorbell.get_num_outputs_indoor()
-            logger.debug("Configuring {} door switches", num_doors)
-            for door_id in range(num_doors):
-                door_switch_info = SwitchInfo(
-                    name=f"Door {door_id+1} relay",
-                    unique_id=f"{device.identifiers}-door_relay_{door_id}",
+        settings = Settings(mqtt=mqtt_settings, entity=call_sensor_info, manual_availability=True)
+        call_sensor = Sensor(settings)
+        call_sensor.set_state("idle")
+        call_sensor.set_availability(True)
+        _register_reconnect_handler(call_sensor)
+        self._sensors[doorbell]['call'] = call_sensor
+
+        ##################
+        # Last activity (diagnostic sensor)
+        activity_sensor_info = SensorInfo(
+            name="Last activity",
+            unique_id=f"{device.identifiers}-last_activity",
+            device=device,
+            default_entity_id=f"{sanitized_doorbell_name}_last_activity",
+            icon="mdi:history",
+            entity_category="diagnostic",
+            force_update=True,
+        )
+        activity_settings = Settings(mqtt=mqtt_settings, entity=activity_sensor_info, manual_availability=True)
+        activity_sensor = Sensor(activity_settings)
+        activity_sensor.set_availability(True)
+        _register_reconnect_handler(activity_sensor)
+        self._sensors[doorbell]['last_activity'] = activity_sensor
+        self.record_activity(
+            doorbell,
+            f"Connected ({doorbell._type.name}, {device.model or doorbell._config.ip})",
+            level="info",
+        )
+
+        # Motion binary sensor (outdoor stations only)
+        if doorbell._type is not DeviceType.INDOOR:
+            motion_sensor_info = BinarySensorInfo(
+                name="Motion",
+                unique_id=f"{device.identifiers}-motion",
+                device=device,
+                device_class="motion",
+                default_entity_id=f"{sanitized_doorbell_name}_motion",
+            )
+            motion_sensor = BinarySensor(Settings(mqtt=mqtt_settings, entity=motion_sensor_info, manual_availability=True))
+            motion_sensor.off()
+            motion_sensor.set_availability(True)
+            _register_reconnect_handler(motion_sensor)
+            self._sensors[doorbell]['motion'] = motion_sensor
+
+        # Event entities, one for each category of events, fired together with the device triggers
+        for category, (event_name, device_class, event_types) in EVENT_ENTITIES.items():
+            event_unique_id = f"{device.identifiers}-event_{category}"
+            # Keep the event types learned at runtime, otherwise the discovery config changes at every restart
+            known_types = list(event_types)
+            known_types += [t for t in _load_last_event(device.name, event_unique_id).get("event_types", []) if t not in known_types]
+            if device_class == "doorbell":
+                known_types = [event_type for event_type in known_types if event_type in ("ring", "ringing")]
+            event_info = EventInfo(name=event_name, device=device, device_class=device_class, event_types=known_types,
+                                   unique_id=event_unique_id)
+            event_entity = Event(Settings(mqtt=mqtt_settings, entity=event_info, manual_availability=True))
+            event_entity.set_availability(True)
+            _register_reconnect_handler(event_entity)
+            self._sensors[doorbell][f'event_{category}'] = event_entity
+            timer = self._schedule_restore_last_event(event_entity)
+            if timer is not None:
+                self._restore_timers.append(timer)
+
+        # If polling is defined, create a loop to update the call state periodically
+
+        if not doorbell._config.call_state_poll is None:
+
+            call_state_poll_sec = doorbell._config.call_state_poll
+
+            if call_state_poll_sec == 0:
+                logger.warning("call_state_poll_sec is 0. Automatically setting it to 15 seconds.")
+                call_state_poll_sec = 15
+
+            async def poll_call_sensor(d=doorbell, c=call_sensor, poll_interval=call_state_poll_sec):
+
+                url = "/ISAPI/VideoIntercom/callStatus?format=json"
+                requestBody = ""
+                poll_error_logged = False
+                while True:
+                    try:
+                        logger.debug("Trying to get call status for doorbell: {} every {} sec", d._config.name, poll_interval)
+                        response = d._call_isapi("GET", url, requestBody)
+                        data = json.loads(response)
+                        
+                        # Use .get() to avoid KeyErrors if the device returns an error object
+                        call_status_obj = data.get("CallStatus")
+                        if call_status_obj:
+                            call_state = call_status_obj.get("status")
+                            if call_state:
+                                self._set_call_state(d, call_state)
+                                logger.info("Call sensor polling for : {} changed to {}", d._config.name, call_state)
+                        else:
+                            logger.warning("Unexpected ISAPI response from {}: {}", d._config.name, response)
+                        poll_error_logged = False
+                            
+                    except (SDKError, json.JSONDecodeError) as err:
+                        logger.error("Communication error with {}: {}", d._config.name, err)
+                        if not poll_error_logged:
+                            poll_error_logged = True
+                            if hasattr(self, "record_activity"):
+                                self.record_activity(d, f"Warning: Error polling call state ({format_sdk_error(err)})", level="warning")
+                    except Exception as e:
+                        logger.exception("Unexpected error in polling loop: {}", e)
+                        if not poll_error_logged:
+                            poll_error_logged = True
+                            if hasattr(self, "record_activity"):
+                                self.record_activity(d, f"Warning: Error polling call state ({e})", level="warning")
+                        
+                    await asyncio.sleep(poll_interval)
+                    
+            loop = asyncio.get_event_loop()
+            self._call_sensor_tasks[doorbell] = loop.create_task(poll_call_sensor())
+
+        if doorbell._config.online_sensor:
+            online_sensor_info = SensorInfo(
+                name="Online state",
+                unique_id=f"{device.identifiers}-online_state",
+                device=device,
+                default_entity_id=f"{sanitized_doorbell_name}_online_state",
+                icon="mdi:cloud-check"
+            )
+
+            online_settings = Settings(mqtt=mqtt_settings, entity=online_sensor_info, manual_availability=True)
+            online_sensor = Sensor(online_settings)
+            online_sensor.set_state("online")
+            online_sensor.set_availability(True)
+            _register_reconnect_handler(online_sensor)
+            self._sensors[doorbell]['online'] = online_sensor
+        
+        ##################
+        # Doors
+        # Create switches for output relays used to open doors
+
+        if not doorbell._type is DeviceType.INDOOR:
+            num_doors = doorbell.get_num_outputs()
+        else:
+            num_doors = doorbell.get_num_outputs_indoor()
+        logger.debug("Configuring {} door switches", num_doors)
+        for door_id in range(num_doors):
+            door_switch_info = SwitchInfo(
+                name=f"Door {door_id+1} relay",
+                unique_id=f"{device.identifiers}-door_relay_{door_id}",
+                device=device,
+                default_entity_id=f"{sanitized_doorbell_name}_door_relay_{door_id}")
+            settings = Settings(mqtt=mqtt_settings, entity=door_switch_info, manual_availability=True)
+            door_switch = Switch(settings, lambda client, _, message, d=doorbell, i=door_id: self.door_switch_callback(client, (d, i), message))
+            door_switch.off()
+            door_switch.set_availability(True)
+            _register_reconnect_handler(door_switch)
+            self._sensors[doorbell][f'door_{door_id}'] = door_switch
+
+        ##################
+        # Output ports
+        # Create com1 and com2 ports for indoor stations
+
+        if doorbell._type is DeviceType.INDOOR:
+            
+            num_coms = doorbell.get_num_coms_indoor()
+            logger.debug("Configuring {} door switches", num_coms)
+            for com_id in range(num_coms):
+                com_switch_info = SwitchInfo(
+                    name=f"Com {com_id+1} relay",
+                    unique_id=f"{device.identifiers}-com_relay_{com_id}",
                     device=device,
-                    default_entity_id=f"{sanitized_doorbell_name}_door_relay_{door_id}")
-                settings = Settings(mqtt=mqtt_settings, entity=door_switch_info, manual_availability=True)
-                door_switch = Switch(settings, lambda client, _, message, d=doorbell, i=door_id: self.door_switch_callback(client, (d, i), message))
-                door_switch.off()
-                door_switch.set_availability(True)
-                _register_reconnect_handler(door_switch)
-                self._sensors[doorbell][f'door_{door_id}'] = door_switch
+                    default_entity_id=f"{sanitized_doorbell_name}_com_relay_{com_id}")
+                settings = Settings(mqtt=mqtt_settings, entity=com_switch_info, manual_availability=True, assume_state=False)
+                # Change the lambda to capture doorbell and com_id as defaults
+                com_switch = Switch(settings, lambda client, _, message, d=doorbell, i=com_id: self.com_switch_callback(client, (d, i), message))
+                com_switch.off()
+                com_switch.set_availability(True)
+                _register_reconnect_handler(com_switch)
+                self._sensors[doorbell][f'com_{com_id}'] = com_switch
 
-            ##################
-            # Output ports
-            # Create com1 and com2 ports for indoor stations
-
-            if doorbell._type is DeviceType.INDOOR:
-                
-                num_coms = doorbell.get_num_coms_indoor()
-                logger.debug("Configuring {} door switches", num_coms)
-                for com_id in range(num_coms):
-                    com_switch_info = SwitchInfo(
-                        name=f"Com {com_id+1} relay",
-                        unique_id=f"{device.identifiers}-com_relay_{com_id}",
-                        device=device,
-                        default_entity_id=f"{sanitized_doorbell_name}_com_relay_{com_id}")
-                    settings = Settings(mqtt=mqtt_settings, entity=com_switch_info, manual_availability=True, assume_state=False)
-                    # Change the lambda to capture doorbell and com_id as defaults
-                    com_switch = Switch(settings, lambda client, _, message, d=doorbell, i=com_id: self.com_switch_callback(client, (d, i), message))
-                    com_switch.off()
-                    com_switch.set_availability(True)
-                    _register_reconnect_handler(com_switch)
-                    self._sensors[doorbell][f'com_{com_id}'] = com_switch
+    def close(self) -> None:
+        """Cancel background polling tasks, motion timers, and pending event-restore timers."""
+        for task_dict in (self._call_sensor_tasks, self._snapshot_tasks, self._motion_clear_tasks):
+            for task in list(task_dict.values()):
+                task.cancel()
+            task_dict.clear()
+        for timer in self._restore_timers:
+            timer.cancel()
+        self._restore_timers.clear()
 
     def record_activity(
         self,
@@ -581,7 +603,7 @@ class MQTTHandler(EventHandler):
             logger.debug("Unable to publish last_activity for {}: {}", doorbell._config.name, err)
 
     @staticmethod
-    def _schedule_restore_last_event(event_entity: Event) -> None:
+    def _schedule_restore_last_event(event_entity: Event) -> threading.Timer:
         def restore():
             try:
                 if event_entity.restore_last_event():
@@ -591,6 +613,7 @@ class MQTTHandler(EventHandler):
         timer = threading.Timer(RESTORE_LAST_EVENT_DELAY_SECONDS, restore)
         timer.daemon = True
         timer.start()
+        return timer
 
     def _set_call_state(self, doorbell: Doorbell, state: str) -> int:
         """Keep public state values and take one opt-in snapshot per ring edge."""

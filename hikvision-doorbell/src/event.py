@@ -179,14 +179,14 @@ class EventManager:
 
     Call `start`, then put each device in `alarm mode`.
     """
-    _handlers: set[EventHandler] = set()
-    _background_tasks = set()
     _offline_debounce_seconds = 2.0
 
     def __init__(self, sdk: CDLL, doorbells: Registry, enable_exception_callback: bool = False):
         self._sdk = sdk
         self._doorbells = doorbells
         self._enable_exception_callback = enable_exception_callback
+        self._handlers: set[EventHandler] = set()
+        self._background_tasks: set[asyncio.Task] = set()
         self._pending_offline_tasks: dict[int, asyncio.Task] = {}
         self._online_sensor_states: dict[Doorbell, str] = {}
         # Save a reference to the main asyncio loop to schedule from another thread
