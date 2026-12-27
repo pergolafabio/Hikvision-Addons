@@ -718,7 +718,7 @@ class Doorbell():
                 return
             logger.info("Using local audio file path: {}", file_path_or_url)
         else:
-            logger.info("Streaming audio from URL: {}", file_path_or_url)
+            logger.info("Streaming audio from URL")
 
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
@@ -751,6 +751,7 @@ class Doorbell():
             )
             if conversion.returncode:
                 detail = conversion.stderr.decode("utf-8", errors="replace").strip()
+                detail = detail.replace(file_path_or_url, "<audio source>")
                 raise RuntimeError(
                     f"ffmpeg conversion failed (exit {conversion.returncode}): {detail[:500]}"
                 )
@@ -791,7 +792,10 @@ class Doorbell():
             logger.info("Audio streaming completed")
             time.sleep(0.2)
         except (OSError, subprocess.TimeoutExpired, RuntimeError) as err:
-            logger.error("Audio streaming failed: {}", err)
+            logger.error(
+                "Audio streaming failed: {}",
+                str(err).replace(file_path_or_url, "<audio source>"),
+            )
         finally:
             self.stop_voice_talk()
 

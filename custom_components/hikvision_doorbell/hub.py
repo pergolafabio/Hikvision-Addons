@@ -17,6 +17,8 @@ import xml.etree.ElementTree as ET
 import requests
 from requests.auth import HTTPDigestAuth
 
+from homeassistant.components import media_source
+from homeassistant.components.media_player import async_process_play_media_url
 from homeassistant.const import ATTR_DEVICE_ID, EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
@@ -47,7 +49,7 @@ from .sdk.hcnetsdk import (
     VideoInterComAlarmType,
     VideoInterComEventType,
 )
-from .sdk.utils import SDKLogLevel, get_sdk_lib_dir, redact_card_numbers
+from .sdk.utils import SDKLogLevel, get_sdk_lib_dir, redact_card_numbers, redact_url
 from .user_manager import UserManager
 
 _LOGGER = logging.getLogger(__name__)
@@ -1489,11 +1491,15 @@ class DoorbellHub:
             raise HomeAssistantError(
                 f"No broadcast audio path configured for {self.config.name}"
             )
-        _LOGGER.info("Starting audio broadcast on %s (%s)", self.config.name, path)
+        source = redact_url(path)
+        if media_source.is_media_source_id(path):
+            media = await media_source.async_resolve_media(self.hass, path, None)
+            path = async_process_play_media_url(self.hass, media.url)
+        _LOGGER.info("Starting audio broadcast on %s (%s)", self.config.name, source)
         await self._runtime.async_call(
             "start_voice_forwarding", {"entry_id": self.entry_id, "audio_file_path": path}
         )
-        self.log_activity("info", f"Audio broadcast started ({path})", icon="mdi:bullhorn")
+        self.log_activity("info", f"Audio broadcast started ({source})", icon="mdi:bullhorn")
 
     async def async_broadcast_off(self) -> None:
         _LOGGER.info("Stopping audio broadcast on %s", self.config.name)

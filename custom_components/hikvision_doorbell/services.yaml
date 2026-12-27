@@ -81,7 +81,7 @@ broadcast_audio:
         text:
     audio_path:
       name: Audio file path
-      description: Path to the audio file (uses saved Broadcast Audio Path if omitted).
+      description: Path, URL or media-source:// ID of the audio (uses saved Broadcast Audio Path if omitted).
       selector:
         text:
 

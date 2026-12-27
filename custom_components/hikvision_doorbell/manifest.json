@@ -1,7 +1,7 @@
 {
   "domain": "hikvision_doorbell",
   "name": "Hikvision Doorbell",
-  "after_dependencies": ["go2rtc"],
+  "after_dependencies": ["go2rtc", "media_source"],
   "categories": [
     "security_safety.doorbells_intercoms",
     "security_safety.cameras",
