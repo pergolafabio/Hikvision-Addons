@@ -1,5 +1,16 @@
 # Changelog (Custom Component)
 
+## 2026.12.4 - 2026-12-27
+
+### Added
+
+- Play Home Assistant media sources, including Piper TTS, through `broadcast_audio` or the saved Broadcast Audio Path and Broadcast On button. Thanks to @zampierilucas for [#437](https://github.com/pergolafabio/Hikvision-Addons/pull/437).
+
+### Fixed
+
+- Omit TTS query text and signed URL parameters from broadcast start logs and activity entries.
+- Convert broadcast audio directly with FFmpeg to avoid OpenSSL conflicts in the SDK worker.
+
 ## 2026.12.4-beta.1 - 2026-12-23
 
 ### Fixed
