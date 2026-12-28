@@ -11,7 +11,7 @@
   "config_flow": true,
   "documentation": "https://github.com/pergolafabio/hikvision-doorbell",
   "iot_class": "local_push",
-  "issue_tracker": "https://github.com/pergolafabio/Hikvision-Addons/issues",
+  "issue_tracker": "https://github.com/pergolafabio/hikvision-doorbell/issues",
   "requirements": [],
-  "version": "2026.12.4"
+  "version": "2026.12.5"
 }

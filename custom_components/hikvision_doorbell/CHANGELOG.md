@@ -1,5 +1,11 @@
 # Changelog (Custom Component)
 
+## 2026.12.5 - 2026-12-28
+
+### Fixed
+
+- Point `issue_tracker` in `manifest.json` (and the README issue link) to `https://github.com/pergolafabio/hikvision-doorbell/issues`
+
 ## 2026.12.4 - 2026-12-27
 
 ### Added

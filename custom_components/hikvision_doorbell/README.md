@@ -67,7 +67,7 @@ The integration runs Hikvision's HCNetSDK inside an **isolated child worker subp
 ## Supported devices
 
 These devices have been reported to be working by other HA users.
-If your device is not on the list, we are happy to include it — just [open an issue here](https://github.com/pergolafabio/Hikvision-Addons/issues) on GitHub and let us know which device you have.
+If your device is not on the list, we are happy to include it — just [open an issue here](https://github.com/pergolafabio/hikvision-doorbell/issues) on GitHub and let us know which device you have.
 
 - DS-KV8413
 - DS-KD8003
