@@ -20,6 +20,7 @@ from .const import (
     CONF_ALARM_STATE_POLL,
     CONF_CALL_STATE_POLL,
     CONF_EVENT_SNAPSHOT,
+    CONF_EXTENSION_REREGISTER_INTERVAL,
     CONF_HOST,
     CONF_NAME,
     CONF_ONLINE_SENSOR,
@@ -27,6 +28,7 @@ from .const import (
     CONF_PASSWORD,
     CONF_PORT,
     CONF_PRIVACY_MODE,
+    CONF_REGISTER_INDOOR_EXTENSION,
     CONF_SCENE_STATE_POLL,
     CONF_SCENES,
     CONF_SDK_LOG_LEVEL,
@@ -34,9 +36,11 @@ from .const import (
     CONF_USERNAME,
     DEFAULT_ALARM_STATE_POLL,
     DEFAULT_EVENT_SNAPSHOT,
+    DEFAULT_EXTENSION_REREGISTER_INTERVAL,
     DEFAULT_ONLINE_SENSOR,
     DEFAULT_PORT,
     DEFAULT_PRIVACY_MODE,
+    DEFAULT_REGISTER_INDOOR_EXTENSION,
     DEFAULT_SCENE_STATE_POLL,
     DEFAULT_SCENES,
     DEFAULT_SDK_LOG_LEVEL,
@@ -55,6 +59,9 @@ _POLL_INTERVAL_SELECTOR = NumberSelector(
 _OUTPUT_RELAY_SELECTOR = NumberSelector(
     NumberSelectorConfig(min=0, max=8, step=1, mode=NumberSelectorMode.BOX)
 )
+_REREGISTER_INTERVAL_SELECTOR = NumberSelector(
+    NumberSelectorConfig(min=1, max=60, step=1, mode=NumberSelectorMode.BOX)
+)
 
 
 def _build_connection_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
@@ -72,31 +79,51 @@ def _build_connection_schema(defaults: dict[str, Any] | None = None) -> vol.Sche
     )
 
 
-def _build_options_schema(defaults: dict[str, Any]) -> vol.Schema:
-    return vol.Schema(
+def _build_options_schema(defaults: dict[str, Any], is_indoor: bool = True) -> vol.Schema:
+    schema: dict[Any, Any] = {
+        vol.Optional(
+            CONF_OUTPUT_RELAYS,
+            description={"suggested_value": defaults.get(CONF_OUTPUT_RELAYS)},
+        ): _OUTPUT_RELAY_SELECTOR,
+        vol.Optional(
+            CONF_SNAPSHOT, default=defaults.get(CONF_SNAPSHOT, DEFAULT_SNAPSHOT)
+        ): bool,
+        vol.Optional(
+            CONF_EVENT_SNAPSHOT,
+            default=defaults.get(CONF_EVENT_SNAPSHOT, DEFAULT_EVENT_SNAPSHOT),
+        ): bool,
+        vol.Optional(
+            CONF_PRIVACY_MODE,
+            default=defaults.get(CONF_PRIVACY_MODE, DEFAULT_PRIVACY_MODE),
+        ): bool,
+        vol.Optional(
+            CONF_SCENES, default=defaults.get(CONF_SCENES, DEFAULT_SCENES)
+        ): bool,
+        vol.Optional(
+            CONF_ONLINE_SENSOR,
+            default=defaults.get(CONF_ONLINE_SENSOR, DEFAULT_ONLINE_SENSOR),
+        ): bool,
+    }
+    if is_indoor:
+        schema[
+            vol.Optional(
+                CONF_REGISTER_INDOOR_EXTENSION,
+                default=defaults.get(
+                    CONF_REGISTER_INDOOR_EXTENSION, DEFAULT_REGISTER_INDOOR_EXTENSION
+                ),
+            )
+        ] = bool
+        schema[
+            vol.Optional(
+                CONF_EXTENSION_REREGISTER_INTERVAL,
+                default=defaults.get(
+                    CONF_EXTENSION_REREGISTER_INTERVAL,
+                    DEFAULT_EXTENSION_REREGISTER_INTERVAL,
+                ),
+            )
+        ] = _REREGISTER_INTERVAL_SELECTOR
+    schema.update(
         {
-            vol.Optional(
-                CONF_OUTPUT_RELAYS,
-                description={"suggested_value": defaults.get(CONF_OUTPUT_RELAYS)},
-            ): _OUTPUT_RELAY_SELECTOR,
-            vol.Optional(
-                CONF_SNAPSHOT, default=defaults.get(CONF_SNAPSHOT, DEFAULT_SNAPSHOT)
-            ): bool,
-            vol.Optional(
-                CONF_EVENT_SNAPSHOT,
-                default=defaults.get(CONF_EVENT_SNAPSHOT, DEFAULT_EVENT_SNAPSHOT),
-            ): bool,
-            vol.Optional(
-                CONF_PRIVACY_MODE,
-                default=defaults.get(CONF_PRIVACY_MODE, DEFAULT_PRIVACY_MODE),
-            ): bool,
-            vol.Optional(
-                CONF_SCENES, default=defaults.get(CONF_SCENES, DEFAULT_SCENES)
-            ): bool,
-            vol.Optional(
-                CONF_ONLINE_SENSOR,
-                default=defaults.get(CONF_ONLINE_SENSOR, DEFAULT_ONLINE_SENSOR),
-            ): bool,
             vol.Optional(
                 CONF_CALL_STATE_POLL,
                 description={"suggested_value": defaults.get(CONF_CALL_STATE_POLL)},
@@ -115,6 +142,7 @@ def _build_options_schema(defaults: dict[str, Any]) -> vol.Schema:
             ): vol.In([level.name for level in SDKLogLevel]),
         }
     )
+    return vol.Schema(schema)
 
 
 class HikvisionDoorbellConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -170,6 +198,8 @@ class HikvisionDoorbellConfigFlow(ConfigFlow, domain=DOMAIN):
                         CONF_PRIVACY_MODE: DEFAULT_PRIVACY_MODE,
                         CONF_SCENES: DEFAULT_SCENES,
                         CONF_ONLINE_SENSOR: DEFAULT_ONLINE_SENSOR,
+                        CONF_REGISTER_INDOOR_EXTENSION: DEFAULT_REGISTER_INDOOR_EXTENSION,
+                        CONF_EXTENSION_REREGISTER_INTERVAL: DEFAULT_EXTENSION_REREGISTER_INTERVAL,
                         CONF_SCENE_STATE_POLL: DEFAULT_SCENE_STATE_POLL,
                         CONF_ALARM_STATE_POLL: DEFAULT_ALARM_STATE_POLL,
                         CONF_SDK_LOG_LEVEL: DEFAULT_SDK_LOG_LEVEL,
@@ -244,7 +274,11 @@ class HikvisionDoorbellOptionsFlow(OptionsFlow):
     ) -> ConfigFlowResult:
         if user_input is not None:
             return self.async_create_entry(title="", data=user_input)
+        hub = getattr(self.config_entry, "runtime_data", None)
+        is_indoor = bool(getattr(hub, "is_indoor", True)) if hub is not None else True
         return self.async_show_form(
             step_id="init",
-            data_schema=_build_options_schema(dict(self.config_entry.options)),
+            data_schema=_build_options_schema(
+                dict(self.config_entry.options), is_indoor=is_indoor
+            ),
         )

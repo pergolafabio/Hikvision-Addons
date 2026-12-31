@@ -1,0 +1,1143 @@
+"""Virtual Hikvision indoor extension (ISAPI IOT channel + SIP client)."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+import datetime
+import hashlib
+import json
+import logging
+import random
+import re
+import socket
+from typing import TYPE_CHECKING, Any, Optional
+import xml.etree.ElementTree as ET
+
+from homeassistant.exceptions import HomeAssistantError
+
+from .const import RING_RESET_SECONDS
+
+if TYPE_CHECKING:
+    from .hub import DoorbellHub
+
+_LOGGER = logging.getLogger(__name__)
+
+SIP_SERVER_PORT = 5065
+LOCAL_SIP_PORT = 5060
+SIP_USER_AGENT = "eXosip/3.6.0"
+DEFAULT_MAX_IOT_CHANNELS = 5
+
+
+class SIPPacket:
+    """Minimal SIP/2.0 message parser and builder."""
+
+    def __init__(self, start_line: str = "", headers: Optional[list[tuple[str, str]]] = None, body: str = "") -> None:
+        self.start_line = start_line
+        self.headers: list[tuple[str, str]] = list(headers) if headers else []
+        self.body = body
+
+    @property
+    def is_response(self) -> bool:
+        return self.start_line.startswith("SIP/2.0 ")
+
+    @property
+    def status_code(self) -> Optional[int]:
+        if not self.is_response:
+            return None
+        parts = self.start_line.split(None, 2)
+        if len(parts) >= 2 and parts[1].isdigit():
+            return int(parts[1])
+        return None
+
+    @property
+    def method(self) -> str:
+        if self.is_response:
+            return ""
+        parts = self.start_line.split(None, 1)
+        return parts[0].upper() if parts else ""
+
+    def get_header(self, name: str, default: str = "") -> str:
+        lower = name.lower()
+        for key, value in self.headers:
+            if key.lower() == lower:
+                return value
+        return default
+
+    def get_all_headers(self, name: str) -> list[str]:
+        lower = name.lower()
+        return [value for key, value in self.headers if key.lower() == lower]
+
+    def set_header(self, name: str, value: str, replace: bool = False) -> None:
+        if replace:
+            lower = name.lower()
+            for idx, (key, _) in enumerate(self.headers):
+                if key.lower() == lower:
+                    self.headers[idx] = (name, value)
+                    return
+        self.headers.append((name, value))
+
+    def to_bytes(self) -> bytes:
+        body_bytes = self.body.encode("utf-8") if self.body else b""
+        self.set_header("Content-Length", str(len(body_bytes)), replace=True)
+        lines = [self.start_line] + [f"{k}: {v}" for k, v in self.headers]
+        header_block = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+        return header_block + body_bytes
+
+    @classmethod
+    def parse(cls, raw: bytes | str) -> SIPPacket:
+        text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+        if "\r\n\r\n" in text:
+            head, body = text.split("\r\n\r\n", 1)
+        elif "\n\n" in text:
+            head, body = text.split("\n\n", 1)
+        else:
+            head, body = text, ""
+        lines = head.splitlines()
+        start_line = lines[0].strip() if lines else ""
+        headers: list[tuple[str, str]] = []
+        for line in lines[1:]:
+            if ":" in line:
+                key, value = line.split(":", 1)
+                headers.append((key.strip(), value.strip()))
+        return cls(start_line=start_line, headers=headers, body=body)
+
+
+def _md5_hex(data: str) -> str:
+    return hashlib.md5(data.encode("utf-8")).hexdigest()
+
+
+def build_digest_auth(
+    auth_header: str,
+    method: str,
+    username: str,
+    password: str,
+    uri: str,
+) -> str:
+    """Compute SIP Digest MD5 Authorization header value."""
+    realm_m = re.search(r'realm="([^"]*)"', auth_header)
+    nonce_m = re.search(r'nonce="([^"]*)"', auth_header)
+    if not realm_m or not nonce_m:
+        raise ValueError(f"Invalid WWW-Authenticate header: {auth_header}")
+    realm = realm_m.group(1)
+    nonce = nonce_m.group(1)
+    opaque_m = re.search(r'opaque="([^"]*)"', auth_header)
+    qop_m = re.search(r'qop="([^"]*)"', auth_header)
+
+    ha1 = _md5_hex(f"{username}:{realm}:{password}")
+    ha2 = _md5_hex(f"{method}:{uri}")
+
+    if qop_m:
+        qop = qop_m.group(1).split(",")[0].strip()
+        nc = "00000001"
+        cnonce = "".join(random.choice("0123456789abcdef") for _ in range(32))
+        response = _md5_hex(f"{ha1}:{nonce}:{nc}:{cnonce}:{qop}:{ha2}")
+        parts = [
+            f'username="{username}"',
+            f'realm="{realm}"',
+            f'nonce="{nonce}"',
+            f'uri="{uri}"',
+            f'response="{response}"',
+            f'cnonce="{cnonce}"',
+            f"nc={nc}",
+            f"qop={qop}",
+            "algorithm=MD5",
+        ]
+    else:
+        response = _md5_hex(f"{ha1}:{nonce}:{ha2}")
+        parts = [
+            f'username="{username}"',
+            f'realm="{realm}"',
+            f'nonce="{nonce}"',
+            f'uri="{uri}"',
+            f'response="{response}"',
+            "algorithm=MD5",
+        ]
+
+    if opaque_m:
+        parts.append(f'opaque="{opaque_m.group(1)}"')
+
+    return "Digest " + ",".join(parts)
+
+
+def parse_max_iot_channels(capabilities_xml: str) -> tuple[bool, int]:
+    """Parse <IOTCap> from /ISAPI/System/capabilities and return (supported, max_channels)."""
+    try:
+        root = ET.fromstring(capabilities_xml)
+    except ET.ParseError:
+        return False, 0
+
+    iot_cap = root.find(".//{*}IOTCap")
+    if iot_cap is None:
+        return False, 0
+
+    cap_flag = iot_cap.findtext("{*}isSupportIOTChannelCap")
+    has_indoor_cfg = any(
+        (el.findtext("{*}unitType") or "").strip().lower() == "indoor"
+        for el in iot_cap.findall(".//{*}channelConfig")
+    )
+    supported = (cap_flag or "").strip().lower() == "true" or has_indoor_cfg
+
+    max_ch = DEFAULT_MAX_IOT_CHANNELS
+    num_el = iot_cap.find("{*}supportChannelNum")
+    if num_el is not None:
+        opt = num_el.attrib.get("opt", "")
+        nums = [int(n) for n in re.findall(r"\d+", opt)]
+        if nums:
+            max_ch = max(nums)
+        elif num_el.text and num_el.text.strip().isdigit():
+            max_ch = max(1, int(num_el.text.strip()))
+
+    return supported, max_ch
+
+
+def parse_iot_channels(raw_json: str) -> list[dict[str, Any]]:
+    """Parse GET /ISAPI/System/IOT/channels?format=json into non-empty channel dicts."""
+    if not raw_json or not raw_json.strip():
+        return []
+    try:
+        data = json.loads(raw_json)
+    except ValueError:
+        return []
+    items = data.get("IOTChannelList")
+    if not isinstance(items, list):
+        return []
+    return [item for item in items if isinstance(item, dict) and item.get("channel") is not None]
+
+
+def select_extension_channel(
+    existing: list[dict[str, Any]],
+    max_channels: int,
+    own_serial: str,
+) -> tuple[int, bool]:
+    """Select an extension channel: reuse own serial if present, else pick highest free slot."""
+    used: set[int] = set()
+    for item in existing:
+        try:
+            ch = int(item["channel"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        used.add(ch)
+        if str(item.get("serialNumber") or "").upper() == own_serial.upper():
+            return ch, True
+
+    for candidate in range(max_channels, 0, -1):
+        if candidate not in used:
+            return candidate, False
+
+    raise RuntimeError(
+        f"All indoor extension channels (1-{max_channels}) are already in use on this indoor station"
+    )
+
+
+def build_reg_number(channel: int, existing: list[dict[str, Any]]) -> str:
+    """Derive SIP registration number matching existing indoor extensions (e.g. 10000000005)."""
+    for item in existing:
+        reg = str(item.get("regNumber") or "").strip()
+        ch_val = item.get("channel")
+        if reg.isdigit() and ch_val is not None:
+            ch_str = str(ch_val)
+            if len(reg) >= 6 and reg.endswith(ch_str):
+                prefix_len = len(reg) - len(str(channel))
+                if prefix_len > 0:
+                    return reg[:prefix_len] + str(channel)
+    if channel >= 10:
+        return f"100000000{channel}"
+    return f"1000000000{channel}"
+
+
+def derive_extension_identity(entry_id: str) -> tuple[str, str, str]:
+    """Generate deterministic (serial_number, mac_address, sip_password) per config entry."""
+    digest = hashlib.sha256(f"ha-hikvision-ext:{entry_id}".encode("utf-8")).hexdigest()
+    # 9-char Hikvision-style serial number (similar to Q12345678)
+    serial = "HA" + digest[:7].upper()
+    # Locally administered unicast MAC address
+    mac = f"02:48:41:{digest[8:10]}:{digest[10:12]}:{digest[12:14]}"
+    # 12-char alphanumeric password compatible with Hikvision registration password rules
+    sip_password = "Ha" + digest[16:24] + "9x"
+    return serial, mac, sip_password
+
+
+def detect_local_ip(target_ip: str, target_port: int = SIP_SERVER_PORT) -> str:
+    """Detect local IPv4 address used to reach target_ip."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect((target_ip, target_port))
+        return str(sock.getsockname()[0])
+    finally:
+        sock.close()
+
+
+def infer_gateway_ip(ip_address: str, existing: list[dict[str, Any]]) -> str:
+    """Reuse existing DefaultGateway if present, else infer x.x.x.1 from the panel IP."""
+    for item in existing:
+        gw = (item.get("DefaultGateway") or {}).get("ipAddress")
+        if isinstance(gw, str) and gw and gw != "0.0.0.0":
+            return gw
+    parts = ip_address.split(".")
+    if len(parts) == 4:
+        return f"{parts[0]}.{parts[1]}.{parts[2]}.1"
+    return "192.168.0.1"
+
+
+def extract_caller_label(from_header: str) -> str:
+    """Extract a human-readable caller name/URI from a SIP From header."""
+    if not from_header:
+        return "unknown"
+    disp_m = re.match(r'\s*"([^"]+)"', from_header)
+    uri_m = re.search(r"<sip:([^>;]+)>", from_header)
+    disp = disp_m.group(1).strip() if disp_m else ""
+    uri = uri_m.group(1).strip() if uri_m else ""
+    if disp and uri and disp != uri:
+        return f"{disp} ({uri})"
+    return disp or uri or from_header
+
+
+@dataclass
+class _ActiveSIPCall:
+    """Tracks an active incoming SIP call dialog."""
+
+    call_id: str
+    remote_addr: tuple[str, int]
+    from_header: str
+    to_header: str
+    via_headers: list[str]
+    record_routes: list[str]
+    invite_cseq: str
+    remote_contact: str
+    caller: str
+    local_tag: str
+    state: str = "ringing"  # ringing | answered
+    out_cseq: int = 1
+    remote_sdp: str = ""
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+class _SIPDatagramProtocol(asyncio.DatagramProtocol):
+    """Asyncio UDP datagram protocol bridging packets to IndoorExtensionManager."""
+
+    def __init__(self, manager: IndoorExtensionManager) -> None:
+        self._manager = manager
+        self.transport: Optional[asyncio.DatagramTransport] = None
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self.transport = transport  # type: ignore[assignment]
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        self._manager._on_sip_datagram(data, addr)
+
+    def error_received(self, exc: Exception) -> None:
+        _LOGGER.debug("SIP UDP socket error: %s", exc)
+
+
+class IndoorExtensionManager:
+    """Manages virtual indoor extension provisioning (ISAPI) and SIP signaling."""
+
+    def __init__(self, hub: DoorbellHub, reregister_interval_minutes: int = 5) -> None:
+        self._hub = hub
+        self._reregister_minutes = max(1, min(60, int(reregister_interval_minutes)))
+        self.reregister_interval: int = self._reregister_minutes * 60
+        self.expires_seconds: int = max(self.reregister_interval * 2, 600)
+
+        self.serial_number, self._mac_address, self._sip_password = derive_extension_identity(
+            hub.entry_id
+        )
+        self.supported: bool = False
+        self.channel: Optional[int] = None
+        self.reg_number: str = ""
+        self.local_ip: str = ""
+        self.sip_port: int = 0
+        self.connected: bool = False
+        self.registration_status: str = "initializing"
+        self.call_state: str = "idle"
+        self.call_attributes: dict[str, Any] = {}
+        self.last_registered: Optional[str] = None
+        self.last_error: Optional[str] = None
+        self.panel_register_status: Optional[str] = None
+
+        self._provisioned: bool = False
+        self._stopping: bool = False
+        self._transport: Optional[asyncio.DatagramTransport] = None
+        self._protocol: Optional[_SIPDatagramProtocol] = None
+        self._reregister_task: Optional[asyncio.Task] = None
+        self._ring_reset_task: Optional[asyncio.Task] = None
+        self._pending_reg_future: Optional[asyncio.Future[bool]] = None
+        self._reg_call_id: str = ""
+        self._reg_cseq: int = 0
+        self._reg_from_tag: str = ""
+        self._active_call: Optional[_ActiveSIPCall] = None
+        self._had_successful_reg: bool = False
+        self._last_error_logged: Optional[str] = None
+
+    @property
+    def status_attributes(self) -> dict[str, Any]:
+        """Diagnostic attributes for registration/connectivity sensors (never exposes password)."""
+        attrs: dict[str, Any] = {
+            "registration_status": self.registration_status,
+            "channel": self.channel,
+            "reg_number": self.reg_number or None,
+            "serial_number": self.serial_number,
+            "local_ip": self.local_ip or None,
+            "sip_port": self.sip_port or None,
+            "panel_ip": self._hub.config.ip,
+            "panel_sip_port": SIP_SERVER_PORT,
+            "reregister_interval_minutes": self._reregister_minutes,
+            "expires_seconds": self.expires_seconds,
+            "last_registered": self.last_registered,
+            "panel_register_status": self.panel_register_status,
+        }
+        if self.last_error:
+            attrs["last_error"] = self.last_error
+        return attrs
+
+    def _notify(self) -> None:
+        self._hub.notify_entities()
+
+    def _set_reg_state(
+        self,
+        status: str,
+        connected: bool,
+        *,
+        error: Optional[str] = None,
+    ) -> None:
+        prev_status = self.registration_status
+        prev_connected = self.connected
+        self.registration_status = status
+        self.connected = connected
+        self.last_error = error
+        if connected:
+            self.last_registered = datetime.datetime.now(datetime.timezone.utc).isoformat(
+                timespec="seconds"
+            )
+            self._last_error_logged = None
+        if prev_status != status or prev_connected != connected or error:
+            self._notify()
+
+    def _set_call_state(self, state: str, attrs: Optional[dict[str, Any]] = None) -> None:
+        prev = self.call_state
+        self.call_state = state
+        if attrs is not None:
+            self.call_attributes = attrs
+        if prev != state or attrs is not None:
+            _LOGGER.info(
+                "Virtual indoor extension call state for %s: %s -> %s",
+                self._hub.config.name,
+                prev,
+                state,
+            )
+            self._notify()
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    async def async_start(self) -> None:
+        """Validate primary indoor panel, provision IOT channel, and start SIP loop."""
+        self._stopping = False
+        try:
+            # 1. Verify this is a primary indoor station (not an indoor extension)
+            try:
+                dev_id_xml = await self._hub.async_isapi("GET", "/ISAPI/VideoIntercom/deviceId")
+                root = ET.fromstring(dev_id_xml)
+                unit_type = (root.findtext("{*}unitType") or "").strip()
+                if unit_type.lower() == "indoorextension":
+                    msg = (
+                        "Virtual indoor extension requires a primary indoor station "
+                        "(this device is configured as an indoorExtension)"
+                    )
+                    _LOGGER.warning("%s: %s", self._hub.config.name, msg)
+                    self._set_reg_state("unsupported", False, error=msg)
+                    self._hub.log_extension_activity("warning", msg)
+                    return
+            except Exception as err:
+                _LOGGER.debug("Could not read deviceId on %s: %s", self._hub.config.name, err)
+
+            # 2. Verify <IOTCap> and determine max extension channels
+            caps_xml = await self._hub.async_isapi("GET", "/ISAPI/System/capabilities")
+            supported, max_channels = parse_max_iot_channels(caps_xml)
+            if not supported:
+                msg = "Indoor station does not advertise IOT channel extension support"
+                _LOGGER.warning("%s: %s", self._hub.config.name, msg)
+                self._set_reg_state("unsupported", False, error=msg)
+                self._hub.log_extension_activity("warning", msg)
+                return
+
+            self.supported = True
+            self._max_channels = max_channels
+
+            # 3. Provision channel on the indoor panel
+            await self._async_provision_channel()
+
+            # 4. Bind UDP SIP socket
+            await self._async_bind_sip_socket()
+
+            # 5. Start background registration & renewal loop
+            self._reregister_task = self._hub.hass.async_create_background_task(
+                self._reregister_loop(),
+                name=f"hikvision_indoor_ext_{self._hub.entry_id}",
+            )
+        except Exception as err:
+            msg = f"Failed to initialize virtual indoor extension: {err}"
+            _LOGGER.error("%s: %s", self._hub.config.name, msg)
+            self._set_reg_state("error", False, error=str(err))
+            self._hub.log_extension_activity("error", msg)
+
+    async def _async_provision_channel(self) -> None:
+        """Provision or refresh our virtual extension slot on the primary indoor station."""
+        raw_channels = await self._hub.async_isapi(
+            "GET", "/ISAPI/System/IOT/channels?format=json"
+        )
+        existing = parse_iot_channels(raw_channels)
+        max_channels = getattr(self, "_max_channels", DEFAULT_MAX_IOT_CHANNELS)
+        channel, reused = select_extension_channel(existing, max_channels, self.serial_number)
+        reg_number = build_reg_number(channel, existing)
+        local_ip = await self._hub.hass.async_add_executor_job(
+            detect_local_ip, self._hub.config.ip, SIP_SERVER_PORT
+        )
+        gateway_ip = infer_gateway_ip(self._hub.config.ip, existing)
+
+        if reused:
+            _LOGGER.debug(
+                "Refreshing existing virtual indoor extension on %s channel %d (%s)",
+                self._hub.config.name,
+                channel,
+                self.serial_number,
+            )
+            try:
+                await self._hub.async_isapi(
+                    "DELETE", f"/ISAPI/System/IOT/channels/{channel}?format=json"
+                )
+            except Exception as err:
+                _LOGGER.debug(
+                    "Could not delete existing channel %d before re-provisioning: %s",
+                    channel,
+                    err,
+                )
+
+        payload = json.dumps(
+            {
+                "IOTChannel": {
+                    "channel": channel,
+                    "IOTProtocolType": "HIKVISION",
+                    "addressingFormatType": "ipaddress",
+                    "ipAddress": local_ip,
+                    "protocol": "tcp",
+                    "portNo": 8000,
+                    "userName": "admin",
+                    "password": self._sip_password,
+                    "passWord": self._sip_password,
+                    "regPassword": self._sip_password,
+                    "deviceChannel": 1,
+                    "inductiveDeviceType": "inductiveType1",
+                    "subnetMask": "255.255.255.0",
+                    "DefaultGateway": {"ipAddress": gateway_ip},
+                    "regNumber": reg_number,
+                    "unitType": "indoor",
+                    "serialNumber": self.serial_number,
+                }
+            }
+        )
+        await self._hub.async_isapi(
+            "POST", "/ISAPI/System/IOT/channels?format=json", payload
+        )
+
+        self.channel = channel
+        self.reg_number = reg_number
+        self.local_ip = local_ip
+        self._provisioned = True
+        _LOGGER.info(
+            "Provisioned virtual indoor extension on %s: channel=%d regNumber=%s serial=%s ip=%s",
+            self._hub.config.name,
+            channel,
+            reg_number,
+            self.serial_number,
+            local_ip,
+        )
+        self._hub.log_extension_activity(
+            "info",
+            f"Provisioned extension on channel {channel} (SIP {reg_number}, serial {self.serial_number})",
+            icon="mdi:phone-plus",
+        )
+        self._notify()
+
+    async def _async_bind_sip_socket(self) -> None:
+        if self._transport is not None and not self._transport.is_closing():
+            return
+        loop = self._hub.hass.loop
+        try:
+            transport, protocol = await loop.create_datagram_endpoint(
+                lambda: _SIPDatagramProtocol(self),
+                local_addr=("0.0.0.0", LOCAL_SIP_PORT),
+            )
+        except OSError as err:
+            raise RuntimeError(
+                f"Unable to bind UDP port {LOCAL_SIP_PORT} for SIP listener "
+                f"(port already in use by another SIP server such as Asterisk?): {err}"
+            ) from err
+        self._transport = transport  # type: ignore[assignment]
+        self._protocol = protocol  # type: ignore[assignment]
+        sockname = transport.get_extra_info("sockname")
+        self.sip_port = int(sockname[1]) if sockname else LOCAL_SIP_PORT
+        _LOGGER.info(
+            "Virtual indoor extension SIP listener bound on UDP port %d for %s",
+            self.sip_port,
+            self._hub.config.name,
+        )
+
+    async def _reregister_loop(self) -> None:
+        retry_delay = 15
+        while not self._stopping:
+            ok = await self._async_perform_register(expires=self.expires_seconds)
+            if ok:
+                retry_delay = 15
+                await self._async_refresh_panel_status()
+                wait_seconds = self.reregister_interval
+            else:
+                wait_seconds = retry_delay
+                retry_delay = min(retry_delay * 2, 60)
+                if self.registration_status == "auth_failed" and self.supported:
+                    # Panel may have rebooted or dropped channel; re-provision before next retry
+                    try:
+                        await self._async_provision_channel()
+                    except Exception as err:
+                        _LOGGER.debug("Channel re-provision retry failed: %s", err)
+            try:
+                await asyncio.sleep(wait_seconds)
+            except asyncio.CancelledError:
+                return
+
+    async def _async_refresh_panel_status(self) -> None:
+        if self.channel is None:
+            return
+        try:
+            raw = await self._hub.async_isapi(
+                "GET", f"/ISAPI/System/IOT/channels/{self.channel}/status?format=json"
+            )
+            data = json.loads(raw)
+            status = (data.get("IOTChannelStatus") or {}).get("registerStatus")
+            if status:
+                self.panel_register_status = str(status)
+                self._notify()
+        except Exception as err:
+            _LOGGER.debug("Panel IOT status refresh failed: %s", err)
+
+    async def async_reregister(self) -> None:
+        """Manually trigger re-registration (invoked by HA button)."""
+        if not self.supported:
+            raise HomeAssistantError(
+                f"Virtual indoor extension is not supported on {self._hub.config.name}"
+            )
+        if not self._provisioned:
+            await self._async_provision_channel()
+        await self._async_bind_sip_socket()
+        ok = await self._async_perform_register(expires=self.expires_seconds)
+        if not ok:
+            # Try re-provisioning channel once if auth failed
+            if self.registration_status == "auth_failed":
+                await self._async_provision_channel()
+                ok = await self._async_perform_register(expires=self.expires_seconds)
+        if not ok:
+            detail = self.last_error or self.registration_status
+            raise HomeAssistantError(
+                f"SIP re-registration failed on {self._hub.config.name}: {detail}"
+            )
+        await self._async_refresh_panel_status()
+        self._hub.log_extension_activity(
+            "info",
+            f"Re-registered SIP extension {self.reg_number} on channel {self.channel}",
+            icon="mdi:phone-check",
+        )
+
+    async def async_shutdown(self) -> None:
+        """Unregister SIP, stop background tasks, and clean up IOT channel on the panel."""
+        self._stopping = True
+        for task in (self._reregister_task, self._ring_reset_task):
+            if task and not task.done():
+                task.cancel()
+        self._reregister_task = None
+        self._ring_reset_task = None
+
+        if self.connected and self._transport is not None and not self._transport.is_closing():
+            try:
+                await asyncio.wait_for(self._async_perform_register(expires=0), timeout=3.0)
+            except Exception:
+                pass
+
+        if self._transport is not None:
+            try:
+                self._transport.close()
+            except Exception:
+                pass
+            self._transport = None
+            self._protocol = None
+
+        self.connected = False
+        self.registration_status = "offline"
+
+        if self._provisioned and self.channel is not None:
+            ch = self.channel
+            self._provisioned = False
+            try:
+                await asyncio.wait_for(
+                    self._hub.async_isapi(
+                        "DELETE", f"/ISAPI/System/IOT/channels/{ch}?format=json"
+                    ),
+                    timeout=5.0,
+                )
+                _LOGGER.info(
+                    "Removed virtual indoor extension channel %d from %s",
+                    ch,
+                    self._hub.config.name,
+                )
+            except Exception as err:
+                _LOGGER.debug(
+                    "Could not delete virtual indoor extension channel %d on shutdown: %s",
+                    ch,
+                    err,
+                )
+
+    # ------------------------------------------------------------------
+    # SIP Registration
+    # ------------------------------------------------------------------
+
+    def _build_reg_xml(self) -> str:
+        safe_name = re.sub(r"[<>&\"']", "", f"HA-{self._hub.config.name}")[:24] or "HomeAssistant"
+        return (
+            "<regXML>\r\n"
+            "<version>V2.0.0</version>\r\n"
+            f"<regDevName>{safe_name}</regDevName>\r\n"
+            f"<regDevSerial>{self.serial_number}</regDevSerial>\r\n"
+            f"<regDevMacAddr>{self._mac_address}</regDevMacAddr>\r\n"
+            "</regXML>"
+        )
+
+    def _build_register_packet(
+        self,
+        cseq: int,
+        expires: int,
+        auth_header: Optional[str] = None,
+    ) -> SIPPacket:
+        branch = f"z9hG4bK{random.randint(100000, 999999)}"
+        domain = self._hub.config.ip
+        pkt = SIPPacket(start_line=f"REGISTER sip:{domain}:{SIP_SERVER_PORT} SIP/2.0")
+        pkt.set_header("Via", f"SIP/2.0/UDP {self.local_ip}:{self.sip_port};rport;branch={branch}")
+        pkt.set_header("Max-Forwards", "70")
+        pkt.set_header("Contact", f"<sip:{self.reg_number}@{self.local_ip}:{self.sip_port}>")
+        pkt.set_header("To", f'""<sip:{self.reg_number}@{domain}:{SIP_SERVER_PORT}>')
+        pkt.set_header(
+            "From",
+            f'"HomeAssistant"<sip:{self.reg_number}@{domain}:{SIP_SERVER_PORT}>;tag={self._reg_from_tag}',
+        )
+        pkt.set_header("Call-ID", self._reg_call_id)
+        pkt.set_header("CSeq", f"{cseq} REGISTER")
+        pkt.set_header("Expires", str(expires))
+        pkt.set_header("Allow", "NOTIFY, INVITE, ACK, CANCEL, BYE, REFER, INFO, OPTIONS, MESSAGE")
+        pkt.set_header("Content-Type", "text/xml")
+        pkt.set_header("User-Agent", SIP_USER_AGENT)
+        if auth_header:
+            pkt.set_header("Authorization", auth_header)
+        pkt.body = self._build_reg_xml()
+        return pkt
+
+    def _send_sip(self, pkt: SIPPacket, addr: Optional[tuple[str, int]] = None) -> None:
+        if self._transport is None or self._transport.is_closing():
+            raise RuntimeError("SIP UDP transport is not open")
+        target = addr or (self._hub.config.ip, SIP_SERVER_PORT)
+        raw = pkt.to_bytes()
+        _LOGGER.debug("SIP >>> %s:%d %s", target[0], target[1], pkt.start_line)
+        self._transport.sendto(raw, target)
+
+    async def _async_perform_register(self, expires: int) -> bool:
+        if self._transport is None or self._transport.is_closing():
+            return False
+
+        if expires > 0 and not self.connected:
+            self._set_reg_state("registering", False)
+
+        self._reg_call_id = "".join(random.choice("0123456789") for _ in range(10))
+        self._reg_from_tag = "".join(random.choice("0123456789abcdef") for _ in range(8))
+        self._reg_cseq = 1
+        self._pending_expires = expires
+
+        fut: asyncio.Future[bool] = self._hub.hass.loop.create_future()
+        self._pending_reg_future = fut
+
+        try:
+            pkt = self._build_register_packet(self._reg_cseq, expires)
+            self._send_sip(pkt)
+            result = await asyncio.wait_for(fut, timeout=8.0)
+            return result
+        except TimeoutError:
+            err = f"SIP REGISTER timed out waiting for {self._hub.config.ip}:{SIP_SERVER_PORT}"
+            _LOGGER.warning("%s: %s", self._hub.config.name, err)
+            if expires > 0:
+                self._set_reg_state("offline", False, error=err)
+                if self._last_error_logged != err:
+                    self._last_error_logged = err
+                    self._hub.fire_extension_event("registration_failed", {"reason": "timeout"})
+            return False
+        except Exception as err:
+            if expires > 0:
+                self._set_reg_state("error", False, error=str(err))
+                self._hub.log_extension_activity("error", f"SIP registration error: {err}")
+            return False
+        finally:
+            if self._pending_reg_future is fut:
+                self._pending_reg_future = None
+
+    # ------------------------------------------------------------------
+    # Incoming SIP datagram dispatch
+    # ------------------------------------------------------------------
+
+    def _on_sip_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
+        try:
+            pkt = SIPPacket.parse(data)
+        except Exception as err:
+            _LOGGER.debug("Ignoring malformed SIP packet from %s: %s", addr, err)
+            return
+
+        _LOGGER.debug("SIP <<< %s:%d %s", addr[0], addr[1], pkt.start_line)
+
+        if pkt.is_response:
+            self._handle_sip_response(pkt, addr)
+        else:
+            self._handle_sip_request(pkt, addr)
+
+    def _handle_sip_response(self, pkt: SIPPacket, addr: tuple[str, int]) -> None:
+        code = pkt.status_code
+        cseq_hdr = pkt.get_header("CSeq")
+        cseq_parts = cseq_hdr.split(None, 1)
+        cseq_method = cseq_parts[1].upper() if len(cseq_parts) == 2 else ""
+
+        # Learn NAT-observed IP if the panel reports received=<ip>
+        via = pkt.get_header("Via")
+        recv_m = re.search(r"received=([0-9.]+)", via)
+        if recv_m and recv_m.group(1) != self.local_ip:
+            _LOGGER.debug(
+                "SIP server observed IP %s (local socket %s)", recv_m.group(1), self.local_ip
+            )
+
+        if cseq_method == "REGISTER":
+            if code == 401:
+                www_auth = pkt.get_header("WWW-Authenticate")
+                if not www_auth:
+                    self._finish_reg_future(False)
+                    return
+                try:
+                    uri = f"sip:{self.reg_number}@{self._hub.config.ip}:{SIP_SERVER_PORT}"
+                    auth_val = build_digest_auth(
+                        www_auth, "REGISTER", self.reg_number, self._sip_password, uri
+                    )
+                    self._reg_cseq += 1
+                    auth_pkt = self._build_register_packet(
+                        self._reg_cseq, self._pending_expires, auth_header=auth_val
+                    )
+                    self._send_sip(auth_pkt, addr)
+                except Exception as err:
+                    _LOGGER.error("Failed to compute SIP Digest auth: %s", err)
+                    self._set_reg_state("error", False, error=str(err))
+                    self._finish_reg_future(False)
+                return
+
+            if code == 200:
+                if self._pending_expires == 0:
+                    self._set_reg_state("offline", False)
+                    self._hub.fire_extension_event("unregistered", {"channel": self.channel})
+                    self._finish_reg_future(True)
+                    return
+
+                was_connected = self.connected
+                self._set_reg_state("registered", True, error=None)
+                if not was_connected:
+                    self._had_successful_reg = True
+                    self._hub.fire_extension_event(
+                        "registered",
+                        {"channel": self.channel, "reg_number": self.reg_number},
+                    )
+                self._finish_reg_future(True)
+                return
+
+            if code in (403, 404):
+                err = f"SIP REGISTER rejected ({pkt.start_line})"
+                _LOGGER.warning("%s: %s", self._hub.config.name, err)
+                self._set_reg_state("auth_failed", False, error=err)
+                if self._last_error_logged != err:
+                    self._last_error_logged = err
+                    self._hub.fire_extension_event(
+                        "registration_failed", {"status_code": code, "reason": pkt.start_line}
+                    )
+                self._finish_reg_future(False)
+                return
+
+            if code is not None and code >= 400:
+                err = f"SIP REGISTER error ({pkt.start_line})"
+                self._set_reg_state("error", False, error=err)
+                self._finish_reg_future(False)
+
+    def _finish_reg_future(self, ok: bool) -> None:
+        fut = self._pending_reg_future
+        if fut is not None and not fut.done():
+            fut.set_result(ok)
+
+    def _handle_sip_request(self, pkt: SIPPacket, addr: tuple[str, int]) -> None:
+        method = pkt.method
+        if method == "INVITE":
+            self._handle_sip_invite(pkt, addr)
+        elif method == "CANCEL":
+            self._handle_sip_cancel(pkt, addr)
+        elif method == "BYE":
+            self._handle_sip_bye(pkt, addr)
+        elif method == "OPTIONS":
+            self._send_simple_response(pkt, addr, "SIP/2.0 200 OK")
+        elif method == "ACK":
+            _LOGGER.debug("SIP ACK received for Call-ID %s", pkt.get_header("Call-ID"))
+
+    def _send_simple_response(
+        self,
+        req: SIPPacket,
+        addr: tuple[str, int],
+        status_line: str,
+        *,
+        to_header: Optional[str] = None,
+        cseq_override: Optional[str] = None,
+        body: str = "",
+        content_type: Optional[str] = None,
+    ) -> None:
+        reply = SIPPacket(start_line=status_line)
+        for via in req.get_all_headers("Via"):
+            reply.set_header("Via", via)
+        for rr in req.get_all_headers("Record-Route"):
+            reply.set_header("Record-Route", rr)
+        reply.set_header("From", req.get_header("From"))
+        reply.set_header("To", to_header or req.get_header("To"))
+        reply.set_header("Call-ID", req.get_header("Call-ID"))
+        reply.set_header("CSeq", cseq_override or req.get_header("CSeq"))
+        reply.set_header("Contact", f"<sip:{self.reg_number}@{self.local_ip}:{self.sip_port}>")
+        reply.set_header("User-Agent", SIP_USER_AGENT)
+        if content_type:
+            reply.set_header("Content-Type", content_type)
+        reply.body = body
+        self._send_sip(reply, addr)
+
+    def _handle_sip_invite(self, pkt: SIPPacket, addr: tuple[str, int]) -> None:
+        call_id = pkt.get_header("Call-ID")
+        from_hdr = pkt.get_header("From")
+        to_hdr = pkt.get_header("To")
+        cseq = pkt.get_header("CSeq") or "1 INVITE"
+        local_tag = "".join(random.choice("0123456789abcdef") for _ in range(8))
+        if ";tag=" not in to_hdr.lower():
+            to_hdr_tagged = f"{to_hdr};tag={local_tag}"
+        else:
+            to_hdr_tagged = to_hdr
+
+        # Reply 100 Trying + 180 Ringing immediately
+        self._send_simple_response(pkt, addr, "SIP/2.0 100 Trying", to_header=to_hdr)
+        self._send_simple_response(pkt, addr, "SIP/2.0 180 Ringing", to_header=to_hdr_tagged)
+
+        # Ignore retransmission of an already-tracked call
+        if self._active_call and self._active_call.call_id == call_id:
+            return
+
+        contact_m = re.search(r"<(sip:[^>]+)>", pkt.get_header("Contact"))
+        remote_contact = (
+            contact_m.group(1)
+            if contact_m
+            else f"sip:{self._hub.config.ip}:{SIP_SERVER_PORT}"
+        )
+        caller = extract_caller_label(from_hdr)
+
+        self._active_call = _ActiveSIPCall(
+            call_id=call_id,
+            remote_addr=addr,
+            from_header=from_hdr,
+            to_header=to_hdr_tagged,
+            via_headers=pkt.get_all_headers("Via"),
+            record_routes=pkt.get_all_headers("Record-Route"),
+            invite_cseq=cseq,
+            remote_contact=remote_contact,
+            caller=caller,
+            local_tag=local_tag,
+            remote_sdp=pkt.body,
+        )
+
+        attrs = {
+            "caller": caller,
+            "call_id": call_id,
+            "channel": self.channel,
+            "last_event": "ringing",
+        }
+        self._set_call_state("ringing", attrs)
+        self._hub.fire_extension_ring(attrs)
+        self._hub.fire_extension_event("ringing", attrs, fire_bus=False)
+
+        # Safety reset in case CANCEL is missed
+        if self._ring_reset_task and not self._ring_reset_task.done():
+            self._ring_reset_task.cancel()
+
+        async def _reset_stale_ring(expected_call_id: str) -> None:
+            try:
+                await asyncio.sleep(RING_RESET_SECONDS)
+                if (
+                    self._active_call
+                    and self._active_call.call_id == expected_call_id
+                    and self.call_state == "ringing"
+                ):
+                    self._active_call = None
+                    self._set_call_state("idle", {**self.call_attributes, "last_event": "timeout"})
+            except asyncio.CancelledError:
+                pass
+
+        self._ring_reset_task = self._hub.hass.async_create_task(_reset_stale_ring(call_id))
+
+    def _handle_sip_cancel(self, pkt: SIPPacket, addr: tuple[str, int]) -> None:
+        call_id = pkt.get_header("Call-ID")
+        active = self._active_call
+        to_hdr = active.to_header if active and active.call_id == call_id else pkt.get_header("To")
+
+        # 200 OK for CANCEL
+        self._send_simple_response(pkt, addr, "SIP/2.0 200 OK", to_header=to_hdr)
+
+        # 487 Request Terminated for the original INVITE (RFC 3261)
+        if active and active.call_id == call_id:
+            resp487 = SIPPacket(start_line="SIP/2.0 487 Request Terminated")
+            for via in active.via_headers:
+                resp487.set_header("Via", via)
+            resp487.set_header("From", active.from_header)
+            resp487.set_header("To", active.to_header)
+            resp487.set_header("Call-ID", active.call_id)
+            resp487.set_header("CSeq", active.invite_cseq)
+            resp487.set_header("User-Agent", SIP_USER_AGENT)
+            self._send_sip(resp487, addr)
+            self._clear_active_call("cancelled", "Incoming call cancelled / answered elsewhere")
+
+    def _handle_sip_bye(self, pkt: SIPPacket, addr: tuple[str, int]) -> None:
+        self._send_simple_response(pkt, addr, "SIP/2.0 200 OK")
+        self._clear_active_call("call_ended", "Call ended by remote party")
+
+    def _clear_active_call(self, event_name: str, _activity_msg: str) -> None:
+        if self._ring_reset_task and not self._ring_reset_task.done():
+            self._ring_reset_task.cancel()
+        prev_attrs = dict(self.call_attributes)
+        self._active_call = None
+        attrs = {**prev_attrs, "last_event": event_name}
+        self._set_call_state("idle", attrs)
+        self._hub.fire_extension_event(event_name, attrs)
+
+    # ------------------------------------------------------------------
+    # Call control actions (Answer / Reject / Hangup)
+    # ------------------------------------------------------------------
+
+    def _build_answer_sdp(self) -> str:
+        session_id = str(random.randint(1000000, 9999999))
+        rtp_port = 10000 + (self.channel or 5) * 2
+        return (
+            "v=0\r\n"
+            f"o=HomeAssistant {session_id} {session_id} IN IP4 {self.local_ip}\r\n"
+            "s=HomeAssistant\r\n"
+            f"c=IN IP4 {self.local_ip}\r\n"
+            "t=0 0\r\n"
+            f"m=audio {rtp_port} RTP/AVP 0 8\r\n"
+            "a=rtpmap:0 PCMU/8000\r\n"
+            "a=rtpmap:8 PCMA/8000\r\n"
+            "a=sendrecv\r\n"
+        )
+
+    def _send_invite_final_response(
+        self,
+        call: _ActiveSIPCall,
+        status_line: str,
+        *,
+        sdp: str = "",
+    ) -> None:
+        reply = SIPPacket(start_line=status_line)
+        for via in call.via_headers:
+            reply.set_header("Via", via)
+        for rr in call.record_routes:
+            reply.set_header("Record-Route", rr)
+        reply.set_header("From", call.from_header)
+        reply.set_header("To", call.to_header)
+        reply.set_header("Call-ID", call.call_id)
+        reply.set_header("CSeq", call.invite_cseq)
+        reply.set_header("Contact", f"<sip:{self.reg_number}@{self.local_ip}:{self.sip_port}>")
+        reply.set_header("Allow", "SUBSCRIBE, NOTIFY, INVITE, ACK, CANCEL, BYE, REFER, INFO, OPTIONS, MESSAGE")
+        reply.set_header("User-Agent", SIP_USER_AGENT)
+        if sdp:
+            reply.set_header("Content-Type", "application/sdp")
+            reply.body = sdp
+        self._send_sip(reply, call.remote_addr)
+
+    def _send_sip_bye(self, call: _ActiveSIPCall) -> None:
+        branch = f"z9hG4bK{random.randint(100000, 999999)}"
+        call.out_cseq += 1
+        bye = SIPPacket(start_line=f"BYE {call.remote_contact} SIP/2.0")
+        bye.set_header("Via", f"SIP/2.0/UDP {self.local_ip}:{self.sip_port};rport;branch={branch}")
+        bye.set_header("Max-Forwards", "70")
+        # Swap From/To since we (the callee) are initiating BYE
+        bye.set_header("From", call.to_header)
+        bye.set_header("To", call.from_header)
+        bye.set_header("Call-ID", call.call_id)
+        bye.set_header("CSeq", f"{call.out_cseq} BYE")
+        bye.set_header("Contact", f"<sip:{self.reg_number}@{self.local_ip}:{self.sip_port}>")
+        bye.set_header("User-Agent", SIP_USER_AGENT)
+        self._send_sip(bye, call.remote_addr)
+
+    async def async_answer(self) -> None:
+        """Answer an active incoming SIP call (or fall back to panel callSignal)."""
+        call = self._active_call
+        if call is not None and call.state == "ringing":
+            if self._ring_reset_task and not self._ring_reset_task.done():
+                self._ring_reset_task.cancel()
+            self._send_invite_final_response(call, "SIP/2.0 200 OK", sdp=self._build_answer_sdp())
+            call.state = "answered"
+            attrs = {**self.call_attributes, "last_event": "answered"}
+            self._set_call_state("answered", attrs)
+            self._hub.fire_extension_event("answered", attrs)
+            return
+
+        await self._hub.async_call_signal("answer", 2)
+        self._hub.log_extension_activity(
+            "info", "Answer signal sent to primary indoor panel", icon="mdi:phone-check"
+        )
+
+    async def async_reject(self) -> None:
+        """Reject an active incoming SIP call (or fall back to panel callSignal)."""
+        call = self._active_call
+        if call is not None and call.state == "ringing":
+            if self._ring_reset_task and not self._ring_reset_task.done():
+                self._ring_reset_task.cancel()
+            self._send_invite_final_response(call, "SIP/2.0 603 Decline")
+            attrs = {**self.call_attributes, "last_event": "rejected"}
+            self._active_call = None
+            self._set_call_state("rejected", attrs)
+            self._hub.fire_extension_event("rejected", attrs)
+            self._set_call_state("idle", attrs)
+            return
+
+        await self._hub.async_call_signal("reject", 3)
+        self._hub.log_extension_activity(
+            "info", "Reject signal sent to primary indoor panel", icon="mdi:phone-cancel"
+        )
+
+    async def async_hangup(self) -> None:
+        """Hang up an active SIP call (or answer+BYE if ringing, else panel callSignal)."""
+        call = self._active_call
+        if call is not None:
+            if self._ring_reset_task and not self._ring_reset_task.done():
+                self._ring_reset_task.cancel()
+            if call.state == "ringing":
+                self._send_invite_final_response(
+                    call, "SIP/2.0 200 OK", sdp=self._build_answer_sdp()
+                )
+                await asyncio.sleep(0.15)
+            self._send_sip_bye(call)
+            attrs = {**self.call_attributes, "last_event": "hangup"}
+            self._active_call = None
+            self._set_call_state("hangup", attrs)
+            self._hub.fire_extension_event("hangup", attrs)
+            self._set_call_state("idle", attrs)
+            return
+
+        await self._hub.async_call_signal("hangUp", 5)
+        self._hub.log_extension_activity(
+            "info", "Hangup signal sent to primary indoor panel", icon="mdi:phone-hangup"
+        )

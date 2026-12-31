@@ -154,6 +154,35 @@ def _describe_isapi_alarm(event_type: str, data: dict[str, Any]) -> tuple[str, s
     return msg, "mdi:bell-alert"
 
 
+def _describe_indoor_extension_event(event_type: str, data: dict[str, Any]) -> tuple[str, str]:
+    caller = data.get("caller")
+    channel = data.get("channel")
+    reg_number = data.get("reg_number")
+    if event_type == "registered":
+        detail = f"channel {channel}, SIP {reg_number}" if channel and reg_number else ""
+        msg = f"Indoor extension registered ({detail})" if detail else "Indoor extension registered"
+        return msg, "mdi:lan-connect"
+    if event_type == "unregistered":
+        return "Indoor extension unregistered", "mdi:lan-disconnect"
+    if event_type == "registration_failed":
+        reason = data.get("reason")
+        msg = f"Indoor extension registration failed ({reason})" if reason else "Indoor extension registration failed"
+        return msg, "mdi:alert-circle"
+    if event_type == "ringing":
+        msg = f"Incoming call from {caller}" if caller else "Incoming call"
+        return msg, "mdi:bell-ring"
+    if event_type == "answered":
+        msg = f"Call answered ({caller})" if caller else "Call answered"
+        return msg, "mdi:phone-in-talk"
+    if event_type == "rejected":
+        msg = f"Call rejected ({caller})" if caller else "Call rejected"
+        return msg, "mdi:phone-cancel"
+    if event_type in ("hangup", "cancelled", "call_ended"):
+        label = {"hangup": "Call hung up", "cancelled": "Call cancelled", "call_ended": "Call ended"}[event_type]
+        return label, "mdi:phone-hangup"
+    return f"Indoor extension: {_humanize(event_type)}", "mdi:phone"
+
+
 @callback
 def async_describe_events(
     hass: HomeAssistant,
@@ -186,13 +215,17 @@ def async_describe_events(
             message, icon = _describe_acs_alarm(event_type, data)
         elif category == "isapi_alarm":
             message, icon = _describe_isapi_alarm(event_type, data)
+        elif category == "indoor_extension":
+            message, icon = _describe_indoor_extension_event(event_type, data)
         elif category == "ring":
+            caller = data.get("caller")
             dev_num = data.get("device_number")
-            message = (
-                f"Doorbell ringing (device {dev_num})"
-                if dev_num and dev_num != "unknown_device"
-                else "Doorbell ringing"
-            )
+            if caller:
+                message = f"Doorbell ringing ({caller})"
+            elif dev_num and dev_num != "unknown_device":
+                message = f"Doorbell ringing (device {dev_num})"
+            else:
+                message = "Doorbell ringing"
             icon = "mdi:bell-ring"
         elif category == "motion_detection":
             message = "Motion detected"

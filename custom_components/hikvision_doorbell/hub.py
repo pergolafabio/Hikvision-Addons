@@ -36,6 +36,7 @@ from .const import (
     DeviceTriggerMetadata,
 )
 from .doorbell import DoorbellConfig
+from .indoor_extension import IndoorExtensionManager
 from .sdk.acsalarminfo import (
     AcsAlarmInfoMajor,
     AcsAlarmInfoMajorAlarm,
@@ -465,6 +466,7 @@ class DoorbellHub:
         # Discovered hardware metadata & capabilities
         self.serial_number: str = ""
         self.parent_device_id: Optional[str] = None
+        self.extension_device_id: Optional[str] = None
         self.device_type: str = "OUTDOOR"
         self.is_indoor: bool = False
         self.outdoor_ip: Optional[str] = config.ip
@@ -479,6 +481,7 @@ class DoorbellHub:
         self.motion_detection_enabled: Optional[bool] = None
         self.motion_sensitivity: Optional[int] = None
         self.user_manager: Optional[UserManager] = None
+        self.indoor_extension: Optional[IndoorExtensionManager] = None
 
         # Live entity state
         self.call_state: str = "idle"
@@ -557,6 +560,25 @@ class DoorbellHub:
             sw_version=self.sw_version,
         )
 
+    @property
+    def extension_device_info(self) -> DeviceInfo:
+        if self.parent_device_id:
+            return DeviceInfo(
+                identifiers={(DOMAIN, f"{self.serial_number}_indoor_extension")},
+                name=f"{self.config.name} Indoor Extension",
+                manufacturer="Hikvision",
+                model="Virtual Indoor Extension",
+                sw_version=self.sw_version,
+                via_device_id=self.parent_device_id,
+            )
+        return DeviceInfo(
+            identifiers={(DOMAIN, f"{self.serial_number}_indoor_extension")},
+            name=f"{self.config.name} Indoor Extension",
+            manufacturer="Hikvision",
+            model="Virtual Indoor Extension",
+            sw_version=self.sw_version,
+        )
+
     def notify_entities(self) -> None:
         self.hass.loop.call_soon_threadsafe(
             async_dispatcher_send, self.hass, signal_hub_update(self.entry_id)
@@ -577,6 +599,79 @@ class DoorbellHub:
         self.hass.loop.call_soon_threadsafe(
             self.hass.bus.async_fire, EVENT_HIKVISION_DOORBELL_ACTIVITY, bus_data
         )
+
+    def log_extension_activity(
+        self, level: str, message: str, *, icon: Optional[str] = None
+    ) -> None:
+        """Record a virtual indoor extension Activity entry on the linked child device."""
+        bus_data: dict[str, Any] = {
+            "doorbell": f"{self.config.name} Indoor Extension",
+            "serial_number": f"{self.serial_number}_indoor_extension",
+            "level": level,
+            "message": message,
+        }
+        if icon:
+            bus_data["icon"] = icon
+        target_device_id = self.extension_device_id or self.parent_device_id
+        if target_device_id:
+            bus_data[ATTR_DEVICE_ID] = target_device_id
+        self.hass.loop.call_soon_threadsafe(
+            self.hass.bus.async_fire, EVENT_HIKVISION_DOORBELL_ACTIVITY, bus_data
+        )
+
+    def fire_extension_ring(self, attributes: Optional[dict[str, Any]] = None) -> None:
+        """Fire Ring event on the linked virtual indoor extension device."""
+        attrs = attributes or {}
+        async_dispatcher_send(
+            self.hass, signal_event_fired(self.entry_id, "extension_ring"), "ring", attrs
+        )
+        bus_data: dict[str, Any] = {
+            "doorbell": f"{self.config.name} Indoor Extension",
+            "serial_number": f"{self.serial_number}_indoor_extension",
+            "category": "ring",
+            "event_type": "ring",
+            **attrs,
+        }
+        target_device_id = self.extension_device_id or self.parent_device_id
+        if target_device_id:
+            bus_data[ATTR_DEVICE_ID] = target_device_id
+        self.hass.bus.async_fire(EVENT_HIKVISION_DOORBELL, bus_data)
+
+    def fire_extension_event(
+        self,
+        event_type: str,
+        attributes: Optional[dict[str, Any]] = None,
+        *,
+        fire_bus: bool = True,
+    ) -> None:
+        """Fire a virtual indoor extension lifecycle/call event on the linked child device."""
+        attrs = attributes or {}
+        async_dispatcher_send(
+            self.hass, signal_event_fired(self.entry_id, "extension_event"), event_type, attrs
+        )
+        if not fire_bus:
+            return
+        bus_data: dict[str, Any] = {
+            "doorbell": f"{self.config.name} Indoor Extension",
+            "serial_number": f"{self.serial_number}_indoor_extension",
+            "category": "indoor_extension",
+            "event_type": event_type,
+            **attrs,
+        }
+        target_device_id = self.extension_device_id or self.parent_device_id
+        if target_device_id:
+            bus_data[ATTR_DEVICE_ID] = target_device_id
+        self.hass.bus.async_fire(EVENT_HIKVISION_DOORBELL, bus_data)
+
+    async def async_start_indoor_extension(self) -> None:
+        """Create and start the virtual indoor extension manager if enabled on an indoor panel."""
+        if not self.is_indoor or not self.config.register_indoor_extension:
+            return
+        if self.indoor_extension is not None:
+            await self.indoor_extension.async_shutdown()
+        interval = self.config.extension_reregister_interval or 5
+        self.indoor_extension = IndoorExtensionManager(self, reregister_interval_minutes=interval)
+        await self.indoor_extension.async_start()
 
     async def async_run_sdk(self, func: Callable[..., _T], *args: Any) -> _T:
         """Run UserManager blocking methods in HA's executor (ISAPI calls go to worker)."""
@@ -806,6 +901,14 @@ class DoorbellHub:
 
     async def async_shutdown(self) -> None:
         _LOGGER.info("Shutting down Hikvision Doorbell %s", self.config.name)
+        if self.indoor_extension is not None:
+            try:
+                await self.indoor_extension.async_shutdown()
+            except Exception as err:
+                _LOGGER.debug(
+                    "Indoor extension shutdown error for %s: %s", self.config.name, err
+                )
+            self.indoor_extension = None
         for task in self._tasks:
             task.cancel()
         self._tasks.clear()

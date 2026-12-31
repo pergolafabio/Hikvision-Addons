@@ -159,4 +159,32 @@ async def async_setup_entry(
                 )
             )
 
+    ext = hub.indoor_extension
+    if ext is not None:
+        entities.extend(
+            [
+                HikvisionDoorbellSensor(
+                    hub,
+                    "indoor_ext_registration",
+                    "Registration status",
+                    lambda: ext.registration_status,
+                    attrs_fn=lambda: ext.status_attributes,
+                    device_info=hub.extension_device_info,
+                    icon="mdi:phone-check",
+                    entity_category=EntityCategory.DIAGNOSTIC,
+                    always_available=True,
+                ),
+                HikvisionDoorbellSensor(
+                    hub,
+                    "indoor_ext_call_state",
+                    "Call state",
+                    lambda: ext.call_state,
+                    attrs_fn=lambda: ext.call_attributes,
+                    device_info=hub.extension_device_info,
+                    icon="mdi:bell-ring",
+                    always_available=True,
+                ),
+            ]
+        )
+
     async_add_entities(entities)

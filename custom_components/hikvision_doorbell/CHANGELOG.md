@@ -1,5 +1,18 @@
 # Changelog (Custom Component)
 
+## 2026.12.6-beta.1 - 2026-12-31
+
+### Added
+
+- Optional **Register virtual indoor extension** checkbox (plus configurable **re-register interval** in minutes, default 5 min) in the Options Flow for primary indoor panels
+- Automatically selects the highest available IOT extension channel (e.g. channel 5 on DS-KH9310/9510 so physical indoor panels on lower channels are preserved), provisions it via `/ISAPI/System/IOT/channels?format=json`, and keeps a built-in pure-Python SIP extension registered on panel port 5065 (listening on UDP port 5060, cleaned up automatically on unload)
+- Creates a linked `<name> Indoor Extension` child device with:
+  - Diagnostic **Connected** binary sensor and **Registration status** sensor (exposing channel, SIP number, serial, local IP/port, and panel registration status)
+  - Instant push **Call state** sensor (`idle`, `ringing`, `answered`, `rejected`, `hangup`) driven by incoming SIP `INVITE`/`CANCEL`/`BYE`
+  - **Answer call**, **Reject call**, **Hangup call**, and **Re-register** buttons
+  - Native **Ring** and **Extension event** event entities plus Home Assistant **Activity (Logbook)** integration
+- Redacted `regPassword` in SDK ISAPI debug logs and Diagnostics
+
 ## 2026.12.5 - 2026-12-28
 
 ### Fixed

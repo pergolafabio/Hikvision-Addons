@@ -6,11 +6,12 @@ from typing import Any
 
 from homeassistant.components.event import EventDeviceClass, EventEntity
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import HikvisionConfigEntry
-from .const import EVENT_ENTITIES
+from .const import EVENT_ENTITIES, EXTENSION_EVENT_TYPES
 from .entity import HikvisionDoorbellEntity
 from .hub import DoorbellHub, signal_event_fired
 
@@ -32,8 +33,17 @@ class HikvisionDoorbellEventEntity(HikvisionDoorbellEntity, EventEntity):
         name: str,
         device_class: str | None,
         event_types: list[str],
+        *,
+        device_info: DeviceInfo | None = None,
+        always_available: bool = False,
     ) -> None:
-        super().__init__(hub, f"event_{category}", name)
+        super().__init__(
+            hub,
+            f"event_{category}",
+            name,
+            device_info=device_info,
+            always_available=always_available,
+        )
         self._category = category
         self._attr_event_types = list(event_types)
         if device_class and device_class in _DEVICE_CLASS_MAP:
@@ -68,4 +78,27 @@ async def async_setup_entry(
         HikvisionDoorbellEventEntity(hub, category, name, device_class, event_types)
         for category, (name, device_class, event_types) in EVENT_ENTITIES.items()
     ]
+    if hub.indoor_extension is not None:
+        entities.extend(
+            [
+                HikvisionDoorbellEventEntity(
+                    hub,
+                    "extension_ring",
+                    "Ring",
+                    "doorbell",
+                    ["ring", "ringing"],
+                    device_info=hub.extension_device_info,
+                    always_available=True,
+                ),
+                HikvisionDoorbellEventEntity(
+                    hub,
+                    "extension_event",
+                    "Extension event",
+                    None,
+                    EXTENSION_EVENT_TYPES,
+                    device_info=hub.extension_device_info,
+                    always_available=True,
+                ),
+            ]
+        )
     async_add_entities(entities)

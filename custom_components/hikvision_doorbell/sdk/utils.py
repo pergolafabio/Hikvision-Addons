@@ -312,7 +312,7 @@ def call_ISAPI(
     inUrl = f"{http_method} {url}"
 
     logged_body = re.sub(
-        r'("(?:newPassword|password)"\s*:\s*")(?:[^"\\]|\\.)*',
+        r'("(?:newPassword|regPassword|password)"\s*:\s*")(?:[^"\\]|\\.)*',
         r"\1***",
         requestBody,
         flags=re.IGNORECASE,

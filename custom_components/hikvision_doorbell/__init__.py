@@ -20,6 +20,7 @@ from .const import (
     CONF_ALARM_STATE_POLL,
     CONF_CALL_STATE_POLL,
     CONF_EVENT_SNAPSHOT,
+    CONF_EXTENSION_REREGISTER_INTERVAL,
     CONF_HOST,
     CONF_NAME,
     CONF_ONLINE_SENSOR,
@@ -27,6 +28,7 @@ from .const import (
     CONF_PASSWORD,
     CONF_PORT,
     CONF_PRIVACY_MODE,
+    CONF_REGISTER_INDOOR_EXTENSION,
     CONF_SCENE_STATE_POLL,
     CONF_SCENES,
     CONF_SDK_LOG_LEVEL,
@@ -34,9 +36,11 @@ from .const import (
     CONF_USERNAME,
     DEFAULT_ALARM_STATE_POLL,
     DEFAULT_EVENT_SNAPSHOT,
+    DEFAULT_EXTENSION_REREGISTER_INTERVAL,
     DEFAULT_ONLINE_SENSOR,
     DEFAULT_PORT,
     DEFAULT_PRIVACY_MODE,
+    DEFAULT_REGISTER_INDOOR_EXTENSION,
     DEFAULT_SCENE_STATE_POLL,
     DEFAULT_SCENES,
     DEFAULT_SDK_LOG_LEVEL,
@@ -98,6 +102,16 @@ def _positive_poll_interval(value: Any, default: int | None) -> int | None:
     return interval if 1 <= interval <= 3600 else default
 
 
+def _reregister_interval_minutes(value: Any) -> int:
+    if isinstance(value, bool):
+        return DEFAULT_EXTENSION_REREGISTER_INTERVAL
+    try:
+        minutes = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_EXTENSION_REREGISTER_INTERVAL
+    return minutes if 1 <= minutes <= 60 else DEFAULT_EXTENSION_REREGISTER_INTERVAL
+
+
 def _config_from_entry(entry: HikvisionConfigEntry) -> tuple[DoorbellConfig, SDKLogLevel]:
     data = entry.data
     opts = entry.options
@@ -119,6 +133,12 @@ def _config_from_entry(entry: HikvisionConfigEntry) -> tuple[DoorbellConfig, SDK
         ),
         alarm_state_poll=_positive_poll_interval(
             opts.get(CONF_ALARM_STATE_POLL), DEFAULT_ALARM_STATE_POLL
+        ),
+        register_indoor_extension=bool(
+            opts.get(CONF_REGISTER_INDOOR_EXTENSION, DEFAULT_REGISTER_INDOOR_EXTENSION)
+        ),
+        extension_reregister_interval=_reregister_interval_minutes(
+            opts.get(CONF_EXTENSION_REREGISTER_INTERVAL)
         ),
     )
     sdk_level_name = opts.get(CONF_SDK_LOG_LEVEL, DEFAULT_SDK_LOG_LEVEL)
@@ -366,6 +386,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: HikvisionConfigEntry) ->
     )
     hub.parent_device_id = parent_device.id
     hub.log_activity("info", f"Connected ({hub.device_type}, {hub.model or hub.config.ip})")
+
+    if hub.is_indoor and hub.config.register_indoor_extension:
+        ext_device = device_registry.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, f"{hub.serial_number}_indoor_extension")},
+            name=f"{hub.config.name} Indoor Extension",
+            manufacturer="Hikvision",
+            model="Virtual Indoor Extension",
+            sw_version=hub.sw_version,
+            via_device=(DOMAIN, hub.serial_number),
+        )
+        hub.extension_device_id = ext_device.id
+        await hub.async_start_indoor_extension()
 
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     _register_services(hass, runtime)

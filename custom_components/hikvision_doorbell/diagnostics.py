@@ -10,7 +10,17 @@ from homeassistant.core import HomeAssistant
 from . import HikvisionConfigEntry
 from .const import CONF_PASSWORD, CONF_USERNAME
 
-TO_REDACT = {CONF_USERNAME, CONF_PASSWORD, "badges", "card_no", "cardNo", "control_source", "number"}
+TO_REDACT = {
+    CONF_USERNAME,
+    CONF_PASSWORD,
+    "regPassword",
+    "passWord",
+    "badges",
+    "card_no",
+    "cardNo",
+    "control_source",
+    "number",
+}
 
 
 async def async_get_config_entry_diagnostics(
@@ -19,6 +29,7 @@ async def async_get_config_entry_diagnostics(
     """Return diagnostics for a Hikvision Doorbell config entry."""
     hub = entry.runtime_data
     um = hub.user_manager
+    ext = hub.indoor_extension
     data: dict[str, Any] = {
         "entry": {
             "data": dict(entry.data),
@@ -50,6 +61,13 @@ async def async_get_config_entry_diagnostics(
             "passwords_supported": um.passwords_supported if um else False,
             "users_count": um.users_count if um else 0,
             "passwords_count": um.passwords_count if um else 0,
+        },
+        "indoor_extension": {
+            "enabled": ext is not None,
+            "supported": ext.supported if ext else False,
+            "connected": ext.connected if ext else False,
+            "call_state": ext.call_state if ext else None,
+            **(ext.status_attributes if ext else {}),
         },
     }
     return async_redact_data(data, TO_REDACT)

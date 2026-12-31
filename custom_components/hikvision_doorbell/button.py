@@ -229,4 +229,44 @@ async def async_setup_entry(
                 ]
             )
 
+    ext = hub.indoor_extension
+    if ext is not None:
+        entities.extend(
+            [
+                HikvisionDoorbellButton(
+                    hub,
+                    "indoor_ext_answer_call",
+                    "Answer call",
+                    ext.async_answer,
+                    device_info=hub.extension_device_info,
+                    icon="mdi:phone-check",
+                ),
+                HikvisionDoorbellButton(
+                    hub,
+                    "indoor_ext_reject_call",
+                    "Reject call",
+                    ext.async_reject,
+                    device_info=hub.extension_device_info,
+                    icon="mdi:phone-cancel",
+                ),
+                HikvisionDoorbellButton(
+                    hub,
+                    "indoor_ext_hangup_call",
+                    "Hangup call",
+                    ext.async_hangup,
+                    device_info=hub.extension_device_info,
+                    icon="mdi:phone-hangup",
+                ),
+                HikvisionDoorbellButton(
+                    hub,
+                    "indoor_ext_reregister",
+                    "Re-register",
+                    ext.async_reregister,
+                    device_info=hub.extension_device_info,
+                    icon="mdi:refresh",
+                    entity_category=EntityCategory.CONFIG,
+                ),
+            ]
+        )
+
     async_add_entities(entities)

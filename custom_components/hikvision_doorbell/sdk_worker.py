@@ -295,6 +295,8 @@ class WorkerApp:
             call_state_poll=raw.get("call_state_poll"),
             scene_state_poll=raw.get("scene_state_poll", 15),
             alarm_state_poll=raw.get("alarm_state_poll", 15),
+            register_indoor_extension=raw.get("register_indoor_extension", False),
+            extension_reregister_interval=raw.get("extension_reregister_interval", 5),
         )
 
     def handle_command(self, cmd: str, args: dict[str, Any]) -> Any:

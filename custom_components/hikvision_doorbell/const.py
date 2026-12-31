@@ -40,6 +40,8 @@ CONF_CALL_STATE_POLL = "call_state_poll"
 CONF_SCENE_STATE_POLL = "scene_state_poll"
 CONF_ALARM_STATE_POLL = "alarm_state_poll"
 CONF_SDK_LOG_LEVEL = "sdk_log_level"
+CONF_REGISTER_INDOOR_EXTENSION = "register_indoor_extension"
+CONF_EXTENSION_REREGISTER_INTERVAL = "extension_reregister_interval"
 
 # Defaults (identical to addon)
 DEFAULT_PORT = 8000
@@ -51,6 +53,8 @@ DEFAULT_ONLINE_SENSOR = False
 DEFAULT_SCENE_STATE_POLL = 15
 DEFAULT_ALARM_STATE_POLL = 15
 DEFAULT_SDK_LOG_LEVEL = "NONE"
+DEFAULT_REGISTER_INDOOR_EXTENSION = False
+DEFAULT_EXTENSION_REREGISTER_INTERVAL = 5
 
 MOTION_CLEAR_SECONDS = 15
 RING_RESET_SECONDS = 60
@@ -243,3 +247,15 @@ EVENT_ENTITIES: dict[str, tuple[str, Optional[str], list[str]]] = {
     "isapi_alarm": ("ISAPI alarm", None, ["ISAPI isapi_event"]),
     "motion_detection": ("Motion detection", "motion", ["motion_detection"]),
 }
+
+EXTENSION_EVENT_TYPES: list[str] = [
+    "registered",
+    "unregistered",
+    "registration_failed",
+    "ringing",
+    "answered",
+    "rejected",
+    "hangup",
+    "cancelled",
+    "call_ended",
+]
