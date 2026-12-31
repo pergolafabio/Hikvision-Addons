@@ -19,6 +19,7 @@ Native Home Assistant custom integration for **Hikvision Video Intercom** outdoo
 - **Numbers (Sliders)**: Audio output volume, Talk volume, Outdoor Motion sensitivity
 - **Texts**: ISAPI request (`METHOD URL [BODY]`), Indoor Notice text/JPEG, Broadcast Audio Path (auto-restored across restarts)
 - **User & Door Password Management** (linked child devices `<name> Users` and `<name> Passwords` for supported outdoor stations): full CRUD for users, multi-badge numbers, Lock 1/2, native HA `datetime` validity start/end, and public door password slots
+- **Virtual Indoor Extension** (linked child device `<name> Indoor Extension` for primary indoor panels): auto-provisions an indoor extension via ISAPI and registers over SIP so devices without SDK/ISAPI ring events or call controls still get instant push ring events and SIP-based Answer/Reject/Hangup
 - **Privacy Mode**: optionally omits badge/card numbers from states, attributes, and logs
 - **Native HA Services**: `hikvision_doorbell.send_notice`, `call_isapi`, `call_signal`, `broadcast_audio`, `stop_broadcast`, `take_snapshot`, `unlock_door`
 
@@ -40,6 +41,29 @@ Native two-way audio in Home Assistant (2026.11+) is a Labs feature and must be 
 
 1. Go to **Settings → System → Labs** and enable **Two-way audio**.
 2. Access Home Assistant over **HTTPS** (required by browsers to grant microphone permission).
+
+## Virtual Indoor Extension (Instant Ring & SIP Call Control)
+
+If your device **does not push ring events** over the SDK/ISAPI (for example apartment setups without access to the outdoor station, or models/firmware where `callStatus` polling is otherwise required) — or if your device **does not support ISAPI/SDK `answer`, `reject`, or `hangUp`** — you can let Home Assistant register itself as a **virtual indoor extension** on your primary indoor panel:
+
+1. Open your **primary indoor station** under **Settings → Devices & Services → Hikvision Doorbell → Configure**.
+2. Enable **Register virtual indoor extension (primary indoor panels only)** (and optionally adjust the **re-register interval** in minutes, default `5`).
+3. Save — the integration automatically:
+   - Selects the **highest free extension channel** (e.g. channel `5` on DS-KH9310/9510, keeping lower channels free for real physical indoor panels).
+   - Provisions the extension via `/ISAPI/System/IOT/channels?format=json` with an auto-generated registration password (no iVMS-4200 or Asterisk needed) and removes the channel cleanly when unloaded or disabled.
+   - Keeps a lightweight built-in SIP client registered to the primary panel (port `5065`), while **keeping Hik-Connect and video preview on your physical indoor panels working**.
+
+### Linked `<name> Indoor Extension` Device Entities
+
+- **Connected** (`binary_sensor`, diagnostic) & **Registration status** (`sensor`, diagnostic): shows live SIP registration state, assigned channel, SIP number, serial, and local port.
+- **Call state** (`sensor`): instant push state (`idle`, `ringing`, `answered`, `rejected`, `hangup`) driven by SIP `INVITE` / `CANCEL` / `BYE`.
+- **Answer call**, **Reject call**, **Hangup call** (`button`): SIP-based call controls (`200 OK` + SDP, `603 Decline`, `BYE`), plus a **Re-register** config button.
+- **Ring** & **Extension event** (`event`) + **Activity (Logbook)**: native HA event entities and timeline entries on the linked device.
+
+### Requirements
+
+- Must be enabled on a **primary indoor station** (not an indoor extension).
+- **UDP port `5060`** must be free on the Home Assistant host — Hikvision indoor panels hardcode sending incoming SIP `INVITE` packets to port `5060` (so this cannot run simultaneously with Asterisk or another SIP server bound to UDP `5060` on the same host).
 
 ## Alpine / Home Assistant OS Support
 
