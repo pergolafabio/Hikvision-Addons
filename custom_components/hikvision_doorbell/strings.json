@@ -3,10 +3,11 @@
     "step": {
       "user": {
         "title": "Add Hikvision Doorbell",
-        "description": "Choose whether to connect a Hikvision device over the SDK (port 8000) or add a standalone SIP virtual indoor extension.",
+        "description": "Choose whether to connect a Hikvision device over the SDK (port 8000), add a standalone SIP virtual indoor extension (on a primary indoor station), or add a standalone SIP virtual indoor station (directly on an outdoor station).",
         "menu_options": {
           "device": "Connect Hikvision Doorbell / Indoor Station",
-          "virtual_indoor": "Add Virtual Indoor Extension (SIP)"
+          "virtual_indoor": "Add Virtual Indoor Extension (SIP, on primary indoor)",
+          "virtual_indoor_station": "Add Virtual Indoor Station (SIP, on outdoor station)"
         }
       },
       "device": {
@@ -22,13 +23,26 @@
       },
       "virtual_indoor": {
         "title": "Add Virtual Indoor Extension (SIP)",
-        "description": "Register Home Assistant directly as a standalone SIP indoor extension on your primary indoor panel (no SDK required; UDP port 5060 must be free). On newer panels, add the extension in iVMS-4200 / Extension Settings first (or enable the checkbox on your primary indoor station for automatic ISAPI setup).",
+        "description": "Register Home Assistant as a standalone SIP indoor extension on your primary indoor station (no SDK required; UDP port 5060 must be free). On newer panels, add the extension in iVMS-4200 first (or enable the checkbox on your primary indoor station for automatic ISAPI setup).",
         "data": {
           "name": "Device name",
           "ip": "Primary indoor station IP address",
           "sip_server_port": "Primary indoor station SIP port",
           "reg_number": "Extension / SIP number (e.g. 10000000005)",
           "serial_number": "Extension serial number (e.g. Q12345678)",
+          "password": "SIP registration password",
+          "extension_reregister_interval": "Re-register interval (minutes)"
+        }
+      },
+      "virtual_indoor_station": {
+        "title": "Add Virtual Indoor Station (SIP)",
+        "description": "Register Home Assistant as a standalone primary indoor station directly on your outdoor station (no SDK required; UDP port 5060 must be free). Register the indoor station manually in iVMS-4200 first (or enable the checkbox on your outdoor station for automatic ISAPI setup).",
+        "data": {
+          "name": "Device name",
+          "ip": "Outdoor station IP address",
+          "sip_server_port": "Outdoor station SIP port",
+          "reg_number": "Primary indoor SIP number (e.g. 10010110001)",
+          "serial_number": "Virtual indoor serial number (e.g. J11222333)",
           "password": "SIP registration password",
           "extension_reregister_interval": "Re-register interval (minutes)"
         }
@@ -42,15 +56,15 @@
           "port": "SDK port",
           "username": "Username",
           "password": "Password",
-          "sip_server_port": "Primary indoor station SIP port",
-          "reg_number": "Extension / SIP number (e.g. 10000000005)",
-          "serial_number": "Extension serial number (e.g. Q12345678)"
+          "sip_server_port": "SIP port",
+          "reg_number": "SIP number",
+          "serial_number": "Serial number"
         }
       }
     },
     "error": {
       "cannot_connect": "Failed to connect to the device. Check the IP address, port, and network reachability.",
-      "invalid_auth": "Authentication failed. Check the extension number, serial number, and SIP registration password.",
+      "invalid_auth": "Authentication failed. Check the SIP number, serial number, and SIP registration password.",
       "sdk_error": "Failed to load the Hikvision SDK shared libraries.",
       "unknown": "Unexpected error occurred."
     },
@@ -72,7 +86,8 @@
           "scenes": "Enable indoor station scenes & alarm controls",
           "online_sensor": "Enable online state sensor (SDK exception callback)",
           "register_indoor_extension": "Register virtual indoor extension (primary indoor panels only)",
-          "extension_reregister_interval": "Virtual indoor extension re-register interval (minutes)",
+          "register_virtual_indoor": "Register virtual indoor station (SIP, on outdoor station)",
+          "extension_reregister_interval": "Virtual indoor SIP re-register interval (minutes)",
           "call_state_poll": "Call state polling interval in seconds (optional)",
           "scene_state_poll": "Scene state polling interval (seconds)",
           "alarm_state_poll": "Alarm state polling interval (seconds)",

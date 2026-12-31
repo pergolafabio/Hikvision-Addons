@@ -195,14 +195,66 @@ def parse_iot_channels(raw_json: str) -> list[dict[str, Any]]:
     """Parse GET /ISAPI/System/IOT/channels?format=json into non-empty channel dicts."""
     if not raw_json or not raw_json.strip():
         return []
+    clean = raw_json.split("\x00", 1)[0].strip()
     try:
-        data = json.loads(raw_json)
+        data = json.loads(clean)
     except ValueError:
         return []
     items = data.get("IOTChannelList")
     if not isinstance(items, list):
         return []
     return [item for item in items if isinstance(item, dict) and item.get("channel") is not None]
+
+
+def parse_outdoor_iot_channels(raw_json: str) -> list[dict[str, Any]]:
+    """Parse POST /ISAPI/System/IOT/channels/status/searchTask?format=json on an outdoor station."""
+    if not raw_json or not raw_json.strip():
+        return []
+    clean = raw_json.split("\x00", 1)[0].strip()
+    try:
+        data = json.loads(clean)
+    except ValueError:
+        return []
+    resp = data.get("SearchTaskResponse") or {}
+    items = resp.get("IOTChannelStatusList")
+    if not isinstance(items, list):
+        return []
+    return [item for item in items if isinstance(item, dict) and item.get("channel") is not None]
+
+
+def select_outdoor_room(
+    existing: list[dict[str, Any]],
+    own_serial: str,
+) -> tuple[int, int, Optional[int]]:
+    """Pick (floor_number, room_number, existing_channel_or_none) for an outdoor station."""
+    used_rooms: set[tuple[int, int]] = set()
+    for item in existing:
+        dev_info = item.get("DeviceInfo") or {}
+        serial = str(dev_info.get("serialNumber") or "").upper()
+        try:
+            floor = int(dev_info.get("floorNumber") or 1)
+            room = int(dev_info.get("roomNumber") or 1)
+        except (TypeError, ValueError):
+            floor, room = 1, 1
+        if serial == own_serial.upper():
+            try:
+                ch = int(item["channel"])
+            except (KeyError, TypeError, ValueError):
+                ch = None
+            return floor, room, ch
+        used_rooms.add((floor, room))
+
+    for room_candidate in range(1, 100):
+        if (1, room_candidate) not in used_rooms:
+            return 1, room_candidate, None
+    raise RuntimeError("No free indoor room number available on outdoor station")
+
+
+def build_outdoor_reg_number(
+    period: int, building: int, unit: int, floor: int, room: int
+) -> str:
+    """Build primary indoor SIP regNumber (e.g. 10010110001, 10010110002)."""
+    return f"{period}{building:03d}{unit:02d}{floor}{room:04d}"
 
 
 def select_extension_channel(
@@ -491,6 +543,7 @@ class IndoorExtensionManager:
         reregister_interval_minutes: int = 5,
         *,
         standalone: bool = False,
+        target_mode: str = "indoor_extension",
         sip_server_port: int = SIP_SERVER_PORT,
         reg_number: Optional[str] = None,
         serial_number: Optional[str] = None,
@@ -498,6 +551,7 @@ class IndoorExtensionManager:
     ) -> None:
         self._hub = hub
         self._standalone = standalone
+        self._target_mode = target_mode  # "indoor_extension" | "outdoor_station"
         self._sip_server_port = int(sip_server_port)
         self._reregister_minutes = max(1, min(60, int(reregister_interval_minutes)))
         self.reregister_interval: int = self._reregister_minutes * 60
@@ -537,8 +591,20 @@ class IndoorExtensionManager:
     @property
     def status_attributes(self) -> dict[str, Any]:
         """Diagnostic attributes for registration/connectivity sensors (never exposes password)."""
+        if self._standalone:
+            mode = (
+                "standalone_virtual_indoor_station"
+                if self._target_mode == "outdoor_station"
+                else "standalone_sip_extension"
+            )
+        else:
+            mode = (
+                "outdoor_isapi_sip_station"
+                if self._target_mode == "outdoor_station"
+                else "indoor_isapi_sip_extension"
+            )
         attrs: dict[str, Any] = {
-            "mode": "standalone_sip" if self._standalone else "linked_isapi_sip",
+            "mode": mode,
             "registration_status": self.registration_status,
             "channel": self.channel,
             "reg_number": self.reg_number or None,
@@ -606,6 +672,16 @@ class IndoorExtensionManager:
                 self.local_ip = await self._hub.hass.async_add_executor_job(
                     detect_local_ip, self._hub.config.ip, self._sip_server_port
                 )
+                await self._async_bind_sip_socket()
+                self._reregister_task = self._hub.hass.async_create_background_task(
+                    self._reregister_loop(),
+                    name=f"hikvision_indoor_ext_{self._hub.entry_id}",
+                )
+                return
+
+            if self._target_mode == "outdoor_station":
+                self.supported = True
+                await self._async_provision_outdoor_channel()
                 await self._async_bind_sip_socket()
                 self._reregister_task = self._hub.hass.async_create_background_task(
                     self._reregister_loop(),
@@ -733,10 +809,135 @@ class IndoorExtensionManager:
         )
         self._hub.log_extension_activity(
             "info",
-            f"Provisioned extension on channel {channel} (SIP {reg_number}, serial {self.serial_number})",
+            f"ISAPI channel {channel} created for virtual indoor extension "
+            f"(SIP {reg_number}, serial {self.serial_number})",
             icon="mdi:phone-plus",
         )
         self._notify()
+
+    async def _async_provision_outdoor_channel(self) -> None:
+        """Provision or refresh a virtual primary indoor station on an outdoor station."""
+        search_body = json.dumps(
+            {
+                "SearchTaskCond": {
+                    "searchID": "1",
+                    "maxResults": 20,
+                    "searchResultPosition": 0,
+                    "unitType": "",
+                    "filterType": "all",
+                }
+            }
+        )
+        raw_channels = await self._hub.async_isapi(
+            "POST", "/ISAPI/System/IOT/channels/status/searchTask?format=json", search_body
+        )
+        existing = parse_outdoor_iot_channels(raw_channels)
+        floor_number, room_number, reused_channel = select_outdoor_room(
+            existing, self.serial_number
+        )
+        local_ip = await self._hub.hass.async_add_executor_job(
+            detect_local_ip, self._hub.config.ip, self._sip_server_port
+        )
+        gateway_ip = infer_gateway_ip(self._hub.config.ip, existing)
+
+        if reused_channel is not None:
+            _LOGGER.debug(
+                "Refreshing existing virtual indoor station on %s channel %d (%s)",
+                self._hub.config.name,
+                reused_channel,
+                self.serial_number,
+            )
+            try:
+                await self._hub.async_isapi(
+                    "DELETE", f"/ISAPI/System/IOT/channels/{reused_channel}?format=json"
+                )
+            except Exception as err:
+                _LOGGER.debug(
+                    "Could not delete existing outdoor channel %d before re-provisioning: %s",
+                    reused_channel,
+                    err,
+                )
+
+        payload = json.dumps(
+            {
+                "IOTChannel": {
+                    "IOTProtocolType": "HIKVISION",
+                    "userName": "admin",
+                    "password": self._sip_password,
+                    "regPassword": self._sip_password,
+                    "ipAddress": local_ip,
+                    "portNo": 8000,
+                    "periodNumber": 1,
+                    "buildingNumber": 1,
+                    "unitNumber": 1,
+                    "floorNumber": floor_number,
+                    "roomNumber": room_number,
+                    "unitType": "indoor",
+                    "industryType": "",
+                    "serialNumber": self.serial_number,
+                    "subnetMask": "255.255.255.0",
+                    "defaultGateway": {"ipAddress": gateway_ip},
+                    "addressingFormatType": "ipaddress",
+                    "priority": 1,
+                    "transportType": "",
+                    "callForwardingEnabled": False,
+                    "callForwardingType": "unconditional",
+                    "callTerminalNumber": "",
+                    "alarmEnabled": False,
+                    "customCommunicationName": "",
+                }
+            }
+        )
+        raw_post = await self._hub.async_isapi(
+            "POST", "/ISAPI/System/IOT/channels?format=json", payload
+        )
+        channel: Optional[int] = None
+        try:
+            post_data = json.loads(raw_post.split("\x00", 1)[0].strip())
+            ch_val = (post_data.get("ChannelInfo") or {}).get("channel")
+            if ch_val is not None:
+                channel = int(ch_val)
+        except (ValueError, TypeError):
+            pass
+
+        if channel is None:
+            raw_after = await self._hub.async_isapi(
+                "POST", "/ISAPI/System/IOT/channels/status/searchTask?format=json", search_body
+            )
+            for item in parse_outdoor_iot_channels(raw_after):
+                dev_info = item.get("DeviceInfo") or {}
+                if str(dev_info.get("serialNumber") or "").upper() == self.serial_number.upper():
+                    channel = int(item["channel"])
+                    break
+
+        reg_number = build_outdoor_reg_number(1, 1, 1, floor_number, room_number)
+        self.channel = channel
+        self.reg_number = reg_number
+        self.local_ip = local_ip
+        self._provisioned = True
+        _LOGGER.info(
+            "Provisioned virtual indoor station on outdoor %s: channel=%s floor=%d room=%d regNumber=%s serial=%s ip=%s",
+            self._hub.config.name,
+            channel,
+            floor_number,
+            room_number,
+            reg_number,
+            self.serial_number,
+            local_ip,
+        )
+        self._hub.log_extension_activity(
+            "info",
+            f"ISAPI channel {channel} created for virtual indoor station "
+            f"(SIP {reg_number}, floor {floor_number}, room {room_number}, serial {self.serial_number})",
+            icon="mdi:phone-plus",
+        )
+        self._notify()
+
+    async def _async_provision_current_target(self) -> None:
+        if self._target_mode == "outdoor_station":
+            await self._async_provision_outdoor_channel()
+        else:
+            await self._async_provision_channel()
 
     async def _async_bind_sip_socket(self) -> None:
         if self._transport is not None and not self._transport.is_closing():
@@ -777,7 +978,7 @@ class IndoorExtensionManager:
                 if not self._standalone and self.registration_status == "auth_failed" and self.supported:
                     # Panel may have rebooted or dropped channel; re-provision before next retry
                     try:
-                        await self._async_provision_channel()
+                        await self._async_provision_current_target()
                     except Exception as err:
                         _LOGGER.debug("Channel re-provision retry failed: %s", err)
             try:
@@ -786,13 +987,13 @@ class IndoorExtensionManager:
                 return
 
     async def _async_refresh_panel_status(self) -> None:
-        if self.channel is None:
+        if self.channel is None or self._target_mode == "outdoor_station":
             return
         try:
             raw = await self._hub.async_isapi(
                 "GET", f"/ISAPI/System/IOT/channels/{self.channel}/status?format=json"
             )
-            data = json.loads(raw)
+            data = json.loads(raw.split("\x00", 1)[0].strip())
             status = (data.get("IOTChannelStatus") or {}).get("registerStatus")
             if status:
                 self.panel_register_status = str(status)
@@ -807,7 +1008,7 @@ class IndoorExtensionManager:
                 f"Virtual indoor extension is not supported on {self._hub.config.name}"
             )
         if not self._standalone and not self._provisioned:
-            await self._async_provision_channel()
+            await self._async_provision_current_target()
         if self._standalone and not self.local_ip:
             self.local_ip = await self._hub.hass.async_add_executor_job(
                 detect_local_ip, self._hub.config.ip, self._sip_server_port
@@ -815,7 +1016,7 @@ class IndoorExtensionManager:
         await self._async_bind_sip_socket()
         ok = await self._async_perform_register(expires=self.expires_seconds)
         if not ok and not self._standalone and self.registration_status == "auth_failed":
-            await self._async_provision_channel()
+            await self._async_provision_current_target()
             ok = await self._async_perform_register(expires=self.expires_seconds)
         if not ok:
             detail = self.last_error or self.registration_status
@@ -1030,7 +1231,14 @@ class IndoorExtensionManager:
             if code == 200:
                 if self._pending_expires == 0:
                     self._set_reg_state("offline", False)
-                    self._hub.fire_extension_event("unregistered", {"channel": self.channel})
+                    self._hub.fire_extension_event(
+                        "unregistered",
+                        {
+                            "channel": self.channel,
+                            "reg_number": self.reg_number,
+                            "target_mode": self._target_mode,
+                        },
+                    )
                     self._finish_reg_future(True)
                     return
 
@@ -1040,7 +1248,12 @@ class IndoorExtensionManager:
                     self._had_successful_reg = True
                     self._hub.fire_extension_event(
                         "registered",
-                        {"channel": self.channel, "reg_number": self.reg_number},
+                        {
+                            "channel": self.channel,
+                            "reg_number": self.reg_number,
+                            "panel_ip": self._hub.config.ip,
+                            "target_mode": self._target_mode,
+                        },
                     )
                 self._finish_reg_future(True)
                 return
@@ -1052,7 +1265,13 @@ class IndoorExtensionManager:
                 if self._last_error_logged != err:
                     self._last_error_logged = err
                     self._hub.fire_extension_event(
-                        "registration_failed", {"status_code": code, "reason": pkt.start_line}
+                        "registration_failed",
+                        {
+                            "status_code": code,
+                            "reason": pkt.start_line,
+                            "reg_number": self.reg_number,
+                            "target_mode": self._target_mode,
+                        },
                     )
                 self._finish_reg_future(False)
                 return

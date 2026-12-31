@@ -1,5 +1,13 @@
 # Changelog (Custom Component)
 
+## 2026.12.6-beta.3 - 2026-12-31
+
+### Added
+
+- Added **Add Virtual Indoor Station (SIP, on outdoor station)** to the Add Device setup menu (prefilled with `10010110001` / `J11222333`, port `5065`) alongside **Add Virtual Indoor Extension (SIP, on primary indoor)** (`10000000005` / `Q12345678`)
+- Added **Register virtual indoor station (SIP, on outdoor station)** option for SDK-connected outdoor stations — automatically discovers existing indoor stations via `/ISAPI/System/IOT/channels/status/searchTask?format=json`, picks the next free room (`10010110001`, `10010110002`, …), provisions the channel via `/ISAPI/System/IOT/channels?format=json`, creates a linked `<name> Virtual Indoor` device, and cleans up automatically on unload or when unchecked
+- Clarified in `README.md` when to register a **Virtual Indoor Extension** (on a primary indoor station) vs a **Virtual Indoor Station** (directly on an outdoor station)
+
 ## 2026.12.6-beta.2 - 2026-12-31
 
 ### Added

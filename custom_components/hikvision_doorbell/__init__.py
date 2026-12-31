@@ -32,6 +32,7 @@ from .const import (
     CONF_PRIVACY_MODE,
     CONF_REG_NUMBER,
     CONF_REGISTER_INDOOR_EXTENSION,
+    CONF_REGISTER_VIRTUAL_INDOOR,
     CONF_SCENE_STATE_POLL,
     CONF_SCENES,
     CONF_SDK_LOG_LEVEL,
@@ -47,13 +48,17 @@ from .const import (
     DEFAULT_PRIVACY_MODE,
     DEFAULT_REG_NUMBER,
     DEFAULT_REGISTER_INDOOR_EXTENSION,
+    DEFAULT_REGISTER_VIRTUAL_INDOOR,
     DEFAULT_SCENE_STATE_POLL,
     DEFAULT_SCENES,
     DEFAULT_SDK_LOG_LEVEL,
     DEFAULT_SIP_SERVER_PORT,
     DEFAULT_SNAPSHOT,
+    DEFAULT_STATION_REG_NUMBER,
+    DEFAULT_STATION_SERIAL,
     DOMAIN,
     ENTRY_TYPE_VIRTUAL_INDOOR,
+    ENTRY_TYPE_VIRTUAL_INDOOR_STATION,
     PLATFORMS,
     SERVICE_BROADCAST_AUDIO,
     SERVICE_CALL_ISAPI,
@@ -145,6 +150,9 @@ def _config_from_entry(entry: HikvisionConfigEntry) -> tuple[DoorbellConfig, SDK
         ),
         register_indoor_extension=bool(
             opts.get(CONF_REGISTER_INDOOR_EXTENSION, DEFAULT_REGISTER_INDOOR_EXTENSION)
+        ),
+        register_virtual_indoor=bool(
+            opts.get(CONF_REGISTER_VIRTUAL_INDOOR, DEFAULT_REGISTER_VIRTUAL_INDOOR)
         ),
         extension_reregister_interval=_reregister_interval_minutes(
             opts.get(CONF_EXTENSION_REREGISTER_INTERVAL)
@@ -358,9 +366,12 @@ async def _async_update_listener(hass: HomeAssistant, entry: HikvisionConfigEntr
     await hass.config_entries.async_reload(entry.entry_id)
 
 
+_STANDALONE_ENTRY_TYPES = (ENTRY_TYPE_VIRTUAL_INDOOR, ENTRY_TYPE_VIRTUAL_INDOOR_STATION)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: HikvisionConfigEntry) -> bool:
     """Set up Hikvision Doorbell from a config entry."""
-    if entry.data.get(CONF_ENTRY_TYPE) == ENTRY_TYPE_VIRTUAL_INDOOR:
+    if entry.data.get(CONF_ENTRY_TYPE) in _STANDALONE_ENTRY_TYPES:
         return await _async_setup_standalone_virtual_indoor(hass, entry)
 
     domain_data: dict[str, Any] = hass.data.setdefault(DOMAIN, {})
@@ -399,13 +410,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: HikvisionConfigEntry) ->
     hub.parent_device_id = parent_device.id
     hub.log_activity("info", f"Connected ({hub.device_type}, {hub.model or hub.config.ip})")
 
-    if hub.is_indoor and hub.config.register_indoor_extension:
+    want_linked_virtual = (hub.is_indoor and hub.config.register_indoor_extension) or (
+        not hub.is_indoor and hub.config.register_virtual_indoor
+    )
+    if want_linked_virtual:
+        ext_name = (
+            f"{hub.config.name} Indoor Extension"
+            if hub.is_indoor
+            else f"{hub.config.name} Virtual Indoor"
+        )
+        ext_model = "Virtual Indoor Extension" if hub.is_indoor else "Virtual Indoor Station"
         ext_device = device_registry.async_get_or_create(
             config_entry_id=entry.entry_id,
             identifiers={(DOMAIN, f"{hub.serial_number}_indoor_extension")},
-            name=f"{hub.config.name} Indoor Extension",
+            name=ext_name,
             manufacturer="Hikvision",
-            model="Virtual Indoor Extension",
+            model=ext_model,
             sw_version=hub.sw_version,
             via_device=(DOMAIN, hub.serial_number),
         )
@@ -428,13 +448,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: HikvisionConfigEntry) ->
 async def _async_setup_standalone_virtual_indoor(
     hass: HomeAssistant, entry: HikvisionConfigEntry
 ) -> bool:
-    """Set up a standalone SIP Virtual Indoor Extension entry without loading HCNetSDK."""
+    """Set up a standalone SIP Virtual Indoor Extension or Station without loading HCNetSDK."""
     data = entry.data
     opts = entry.options
+    is_station = data.get(CONF_ENTRY_TYPE) == ENTRY_TYPE_VIRTUAL_INDOOR_STATION
     rereg_min = _reregister_interval_minutes(opts.get(CONF_EXTENSION_REREGISTER_INTERVAL))
     sip_port = int(data.get(CONF_SIP_SERVER_PORT, DEFAULT_SIP_SERVER_PORT))
-    reg_number = str(data.get(CONF_REG_NUMBER, DEFAULT_REG_NUMBER)).strip()
-    ext_serial = str(data.get(CONF_EXTENSION_SERIAL, DEFAULT_EXTENSION_SERIAL)).strip()
+    default_reg = DEFAULT_STATION_REG_NUMBER if is_station else DEFAULT_REG_NUMBER
+    default_serial = DEFAULT_STATION_SERIAL if is_station else DEFAULT_EXTENSION_SERIAL
+    reg_number = str(data.get(CONF_REG_NUMBER, default_reg)).strip()
+    ext_serial = str(data.get(CONF_EXTENSION_SERIAL, default_serial)).strip()
 
     cfg = DoorbellConfig(
         name=data[CONF_NAME],
@@ -442,14 +465,18 @@ async def _async_setup_standalone_virtual_indoor(
         port=sip_port,
         username=reg_number,
         password=data[CONF_PASSWORD],
-        register_indoor_extension=True,
+        register_indoor_extension=not is_station,
+        register_virtual_indoor=is_station,
         extension_reregister_interval=rereg_min,
     )
     hub = DoorbellHub(hass, entry.entry_id, cfg, None, is_standalone_extension=True)
-    hub.serial_number = entry.unique_id or f"sip_ext_{cfg.ip}_{reg_number}"
-    hub.device_type = "VIRTUAL_INDOOR"
+    prefix = "sip_station" if is_station else "sip_ext"
+    hub.serial_number = entry.unique_id or f"{prefix}_{cfg.ip}_{reg_number}"
+    hub.device_type = "VIRTUAL_INDOOR_STATION" if is_station else "VIRTUAL_INDOOR"
     hub.is_indoor = True
-    hub.model = "Virtual Indoor Extension (SIP)"
+    hub.model = (
+        "Virtual Indoor Station (SIP)" if is_station else "Virtual Indoor Extension (SIP)"
+    )
 
     device_registry = dr.async_get(hass)
     device = device_registry.async_get_or_create(
@@ -468,6 +495,7 @@ async def _async_setup_standalone_virtual_indoor(
         serial_number=ext_serial,
         sip_password=cfg.password,
         reregister_minutes=rereg_min,
+        target_mode="outdoor_station" if is_station else "indoor_extension",
     )
 
     entry.runtime_data = hub
@@ -478,7 +506,7 @@ async def _async_setup_standalone_virtual_indoor(
 
 async def async_unload_entry(hass: HomeAssistant, entry: HikvisionConfigEntry) -> bool:
     """Unload a Hikvision Doorbell config entry."""
-    is_standalone = entry.data.get(CONF_ENTRY_TYPE) == ENTRY_TYPE_VIRTUAL_INDOOR
+    is_standalone = entry.data.get(CONF_ENTRY_TYPE) in _STANDALONE_ENTRY_TYPES
     platforms = VIRTUAL_INDOOR_PLATFORMS if is_standalone else PLATFORMS
     unload_ok = await hass.config_entries.async_unload_platforms(entry, platforms)
     if not unload_ok:

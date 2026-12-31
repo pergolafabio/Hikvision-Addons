@@ -68,6 +68,7 @@ class DoorbellConfig:
     scene_state_poll: Optional[int] = 15
     alarm_state_poll: Optional[int] = 15
     register_indoor_extension: Optional[bool] = False
+    register_virtual_indoor: Optional[bool] = False
     extension_reregister_interval: Optional[int] = 5
 
 class DeviceType(IntEnum):

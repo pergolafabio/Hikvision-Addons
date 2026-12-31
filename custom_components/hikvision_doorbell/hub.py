@@ -567,20 +567,26 @@ class DoorbellHub:
     def extension_device_info(self) -> DeviceInfo:
         if self.is_standalone_extension:
             return self.device_info
+        ext_name = (
+            f"{self.config.name} Indoor Extension"
+            if self.is_indoor
+            else f"{self.config.name} Virtual Indoor"
+        )
+        ext_model = "Virtual Indoor Extension" if self.is_indoor else "Virtual Indoor Station"
         if self.parent_device_id:
             return DeviceInfo(
                 identifiers={(DOMAIN, f"{self.serial_number}_indoor_extension")},
-                name=f"{self.config.name} Indoor Extension",
+                name=ext_name,
                 manufacturer="Hikvision",
-                model="Virtual Indoor Extension",
+                model=ext_model,
                 sw_version=self.sw_version,
                 via_device_id=self.parent_device_id,
             )
         return DeviceInfo(
             identifiers={(DOMAIN, f"{self.serial_number}_indoor_extension")},
-            name=f"{self.config.name} Indoor Extension",
+            name=ext_name,
             manufacturer="Hikvision",
-            model="Virtual Indoor Extension",
+            model=ext_model,
             sw_version=self.sw_version,
         )
 
@@ -675,13 +681,21 @@ class DoorbellHub:
         self.hass.bus.async_fire(EVENT_HIKVISION_DOORBELL, bus_data)
 
     async def async_start_indoor_extension(self) -> None:
-        """Create and start the virtual indoor extension manager if enabled on an indoor panel."""
-        if not self.is_indoor or not self.config.register_indoor_extension:
+        """Create and start the virtual indoor extension/station manager when enabled."""
+        if self.is_indoor and self.config.register_indoor_extension:
+            target_mode = "indoor_extension"
+        elif not self.is_indoor and self.config.register_virtual_indoor:
+            target_mode = "outdoor_station"
+        else:
             return
         if self.indoor_extension is not None:
             await self.indoor_extension.async_shutdown()
         interval = self.config.extension_reregister_interval or 5
-        self.indoor_extension = IndoorExtensionManager(self, reregister_interval_minutes=interval)
+        self.indoor_extension = IndoorExtensionManager(
+            self,
+            reregister_interval_minutes=interval,
+            target_mode=target_mode,
+        )
         await self.indoor_extension.async_start()
 
     async def async_setup_standalone_extension(
@@ -692,14 +706,16 @@ class DoorbellHub:
         serial_number: str,
         sip_password: str,
         reregister_minutes: int,
+        target_mode: str = "indoor_extension",
     ) -> None:
-        """Start a standalone SIP-only virtual indoor extension (no SDK)."""
+        """Start a standalone SIP-only virtual indoor extension or station (no SDK)."""
         if self.indoor_extension is not None:
             await self.indoor_extension.async_shutdown()
         self.indoor_extension = IndoorExtensionManager(
             self,
             reregister_interval_minutes=reregister_minutes,
             standalone=True,
+            target_mode=target_mode,
             sip_server_port=sip_server_port,
             reg_number=reg_number,
             serial_number=serial_number,

@@ -158,16 +158,33 @@ def _describe_indoor_extension_event(event_type: str, data: dict[str, Any]) -> t
     caller = data.get("caller")
     channel = data.get("channel")
     reg_number = data.get("reg_number")
+    panel_ip = data.get("panel_ip")
+    is_station = data.get("target_mode") == "outdoor_station"
+    role = "virtual indoor station" if is_station else "indoor extension"
+
     if event_type == "registered":
-        detail = f"channel {channel}, SIP {reg_number}" if channel and reg_number else ""
-        msg = f"Indoor extension registered ({detail})" if detail else "Indoor extension registered"
+        parts: list[str] = []
+        if channel is not None:
+            parts.append(f"channel {channel}")
+        if reg_number:
+            parts.append(f"SIP {reg_number}")
+        detail = ", ".join(parts)
+        if panel_ip:
+            detail = f"{detail} on {panel_ip}" if detail else f"on {panel_ip}"
+        msg = f"SIP registered {role} ({detail})" if detail else f"SIP registered {role}"
         return msg, "mdi:lan-connect"
     if event_type == "unregistered":
-        return "Indoor extension unregistered", "mdi:lan-disconnect"
+        detail = f" (SIP {reg_number})" if reg_number else ""
+        return f"SIP unregistered {role}{detail}", "mdi:lan-disconnect"
     if event_type == "registration_failed":
         reason = data.get("reason")
-        msg = f"Indoor extension registration failed ({reason})" if reason else "Indoor extension registration failed"
-        return msg, "mdi:alert-circle"
+        parts = []
+        if reg_number:
+            parts.append(f"SIP {reg_number}")
+        if reason:
+            parts.append(str(reason))
+        detail = f" ({', '.join(parts)})" if parts else ""
+        return f"SIP {role} registration failed{detail}", "mdi:alert-circle"
     if event_type == "ringing":
         msg = f"Incoming call from {caller}" if caller else "Incoming call"
         return msg, "mdi:bell-ring"
@@ -180,7 +197,7 @@ def _describe_indoor_extension_event(event_type: str, data: dict[str, Any]) -> t
     if event_type in ("hangup", "cancelled", "call_ended"):
         label = {"hangup": "Call hung up", "cancelled": "Call cancelled", "call_ended": "Call ended"}[event_type]
         return label, "mdi:phone-hangup"
-    return f"Indoor extension: {_humanize(event_type)}", "mdi:phone"
+    return f"Virtual indoor: {_humanize(event_type)}", "mdi:phone"
 
 
 @callback

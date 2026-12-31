@@ -42,38 +42,38 @@ Native two-way audio in Home Assistant (2026.11+) is a Labs feature and must be 
 1. Go to **Settings → System → Labs** and enable **Two-way audio**.
 2. Access Home Assistant over **HTTPS** (required by browsers to grant microphone permission).
 
-## Virtual Indoor Extension (Instant Ring & SIP Call Control)
+## Virtual Indoor Station / Extension (Instant Ring & SIP Call Control)
 
-If your device **does not push ring events** over the SDK/ISAPI (for example apartment setups without access to the outdoor station, or models/firmware where `callStatus` polling is otherwise required) — or if your device **does not support ISAPI/SDK `answer`, `reject`, or `hangUp`** — you can let Home Assistant register itself as a **virtual indoor extension** on your primary indoor panel in either of two ways:
+If your device **does not push ring events** over the SDK/ISAPI (for example apartment setups without access to the outdoor station, or models/firmware where `callStatus` polling is otherwise required) — or if your device **does not support ISAPI/SDK `answer`, `reject`, or `hangUp`** — Home Assistant can register itself over SIP in two roles depending on which device you target:
 
-#### Option A: Linked to a primary indoor station (automatic ISAPI provisioning)
+| Mode | Registers on | Typical SIP number | When to use |
+| --- | --- | --- | --- |
+| **Virtual Indoor Extension** | **Primary indoor station** (e.g. DS-KH9310 / DS-KH9510) | `10000000005` (ext. 5) | You have a primary indoor station — all calls to your indoor station also ring HA while keeping Hik-Connect & physical panel video working. |
+| **Virtual Indoor Station** *(not extension)* | **Outdoor station** (e.g. DS-KD8003) | `10010110001` (1st primary indoor), `10010110002` (2nd) | You want to register directly on the outdoor station (e.g. no physical indoor station, or a separate room on the outdoor station). |
 
-1. Open your **primary indoor station** under **Settings → Devices & Services → Hikvision Doorbell → Configure**.
-2. Enable **Register virtual indoor extension (primary indoor panels only)** (and optionally adjust the **re-register interval** in minutes, default `5`).
-3. Save — the integration automatically:
-   - Selects the **highest free extension channel** (e.g. channel `5` on DS-KH9310/9510, keeping lower channels free for real physical indoor panels).
-   - Provisions the extension via `/ISAPI/System/IOT/channels?format=json` with an auto-generated registration password (no iVMS-4200 or Asterisk needed) and removes the channel cleanly when unloaded or disabled.
-   - Keeps a lightweight built-in SIP client registered to the primary panel (port `5065`), while **keeping Hik-Connect and video preview on your physical indoor panels working**.
+#### Option A: Automatic ISAPI + SIP provisioning (recommended, no iVMS-4200 needed)
 
-#### Option B: Standalone Virtual Indoor Extension (SIP only, no SDK)
+- **On a primary indoor station:** Open **Settings → Devices & Services → Hikvision Doorbell → Configure** and enable **Register virtual indoor extension (primary indoor panels only)**. HA picks the highest free extension channel (e.g. channel `5`, `10000000005`), provisions it via `/ISAPI/System/IOT/channels?format=json`, creates a linked `<name> Indoor Extension` device, and cleans it up automatically when unchecked or unloaded.
+- **On an outdoor station:** Open **Configure** on your outdoor station and enable **Register virtual indoor station (SIP, on outdoor station)**. HA queries existing indoor stations via `/ISAPI/System/IOT/channels/status/searchTask?format=json`, picks the next free room (e.g. Room 1 → `10010110001`, Room 2 → `10010110002`), provisions it via `/ISAPI/System/IOT/channels?format=json`, creates a linked `<name> Virtual Indoor` device, and cleans it up automatically when unchecked or unloaded.
 
-1. Go to **Settings → Devices & Services → Add Integration → Hikvision Doorbell** (or **Add Device**) and choose **Add Virtual Indoor Extension (SIP)**.
-2. Enter your primary indoor station (or outdoor station) IP, SIP port (`5065`), extension/SIP number, serial number (e.g. `Q12345678`), and SIP registration password:
-   - **As an extension on a primary indoor station:** use an extension SIP number such as `10000000005` (configured in iVMS-4200 or panel Extension Settings).
-   - **As a primary indoor station directly on an outdoor station:** use a primary indoor SIP number such as `10010110001` (first primary indoor) or `10010110002` (second primary indoor), registered manually in iVMS-4200 first.
-3. Runs pure Python SIP with **no HCNetSDK connection** required.
+#### Option B: Standalone SIP device (no SDK required)
 
-### Linked `<name> Indoor Extension` Device Entities
+Go to **Settings → Devices & Services → Add Integration → Hikvision Doorbell** (or **Add Device**) and choose:
+
+- **Add Virtual Indoor Extension (SIP, on primary indoor)** — registers on your **primary indoor station** (prefilled with `10000000005` / `Q12345678`, port `5065`). Register the extension manually in iVMS-4200 first on newer panels.
+- **Add Virtual Indoor Station (SIP, on outdoor station)** — registers directly on your **outdoor station** (prefilled with `10010110001` / `J11222333`, port `5065`; use `10010110002` if a first primary indoor station already exists). Register it manually in iVMS-4200 first.
+
+### Virtual Indoor Device Entities
 
 - **Connected** (`binary_sensor`, diagnostic) & **Registration status** (`sensor`, diagnostic): shows live SIP registration state, assigned channel, SIP number, serial, and local port.
 - **Call state** (`sensor`): instant push state (`idle`, `ringing`, `answered`, `rejected`, `hangup`) driven by SIP `INVITE` / `CANCEL` / `BYE`.
 - **Answer call**, **Reject call**, **Hangup call** (`button`): SIP-based call controls (`200 OK` + SDP, `603 Decline`, `BYE`), plus a **Re-register** config button.
-- **Ring** & **Extension event** (`event`) + **Activity (Logbook)**: native HA event entities and timeline entries on the linked device.
+- **Ring** & **Extension event** (`event`) + **Activity (Logbook)**: native HA event entities and timeline entries on the device.
 
 ### Requirements
 
-- **Option A (automatic ISAPI provisioning)** must be enabled on a **primary indoor station** (not an indoor extension). **Option B (standalone SIP)** can register against either a primary indoor station or directly against an outdoor station.
-- **UDP port `5060`** must be free on the Home Assistant host — Hikvision intercom panels hardcode sending incoming SIP `INVITE` packets to port `5060` (so this cannot run simultaneously with Asterisk or another SIP server bound to UDP `5060` on the same host).
+- **Virtual Indoor Extension** must target a **primary indoor station** (not an indoor extension). **Virtual Indoor Station** targets an **outdoor station** directly.
+- **UDP port `5060`** must be free on the Home Assistant host — Hikvision intercom devices hardcode sending incoming SIP `INVITE` packets to port `5060` (so this cannot run simultaneously with Asterisk or another SIP server bound to UDP `5060` on the same host).
 
 ## Alpine / Home Assistant OS Support
 

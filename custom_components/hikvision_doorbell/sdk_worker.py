@@ -296,6 +296,7 @@ class WorkerApp:
             scene_state_poll=raw.get("scene_state_poll", 15),
             alarm_state_poll=raw.get("alarm_state_poll", 15),
             register_indoor_extension=raw.get("register_indoor_extension", False),
+            register_virtual_indoor=raw.get("register_virtual_indoor", False),
             extension_reregister_interval=raw.get("extension_reregister_interval", 5),
         )
 
