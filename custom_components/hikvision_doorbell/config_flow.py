@@ -112,20 +112,7 @@ def _build_virtual_indoor_schema(
     )
     default_reg = DEFAULT_STATION_REG_NUMBER if is_station else DEFAULT_REG_NUMBER
     default_serial = DEFAULT_STATION_SERIAL if is_station else DEFAULT_EXTENSION_SERIAL
-    schema: dict[Any, Any] = {
-        vol.Required(CONF_NAME, default=defaults.get(CONF_NAME, default_name)): str,
-        vol.Required(CONF_HOST, default=defaults.get(CONF_HOST, "")): str,
-        vol.Optional(
-            CONF_SIP_SERVER_PORT,
-            default=defaults.get(CONF_SIP_SERVER_PORT, DEFAULT_SIP_SERVER_PORT),
-        ): vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
-        vol.Required(CONF_REG_NUMBER, default=defaults.get(CONF_REG_NUMBER, default_reg)): str,
-        vol.Required(
-            CONF_EXTENSION_SERIAL,
-            default=defaults.get(CONF_EXTENSION_SERIAL, default_serial),
-        ): str,
-        vol.Required(CONF_PASSWORD, default=defaults.get(CONF_PASSWORD, "")): str,
-    }
+    schema: dict[Any, Any] = {}
     if is_station:
         schema[
             vol.Optional(
@@ -133,6 +120,24 @@ def _build_virtual_indoor_schema(
                 default=defaults.get(CONF_AUTO_PROVISION_HTTP, DEFAULT_AUTO_PROVISION_HTTP),
             )
         ] = bool
+    schema.update(
+        {
+            vol.Required(CONF_NAME, default=defaults.get(CONF_NAME, default_name)): str,
+            vol.Required(CONF_HOST, default=defaults.get(CONF_HOST, "")): str,
+            vol.Optional(
+                CONF_SIP_SERVER_PORT,
+                default=defaults.get(CONF_SIP_SERVER_PORT, DEFAULT_SIP_SERVER_PORT),
+            ): vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
+            vol.Required(
+                CONF_REG_NUMBER, default=defaults.get(CONF_REG_NUMBER, default_reg)
+            ): str,
+            vol.Required(
+                CONF_EXTENSION_SERIAL,
+                default=defaults.get(CONF_EXTENSION_SERIAL, default_serial),
+            ): str,
+            vol.Required(CONF_PASSWORD, default=defaults.get(CONF_PASSWORD, "")): str,
+        }
+    )
     if include_interval:
         schema[
             vol.Optional(

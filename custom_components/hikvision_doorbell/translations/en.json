@@ -36,16 +36,19 @@
       },
       "virtual_indoor_station": {
         "title": "Add Virtual Indoor Station (SIP)",
-        "description": "Register Home Assistant as a standalone primary indoor station directly on your outdoor station (no SDK required; UDP port 5060 must be free). Either register the indoor station manually in iVMS-4200 first, or check auto-register below to create it automatically over the outdoor station's HTTP port 80.",
+        "description": "Register Home Assistant as a standalone primary indoor station directly on your outdoor station (no SDK required; UDP port 5060 must be free).",
         "data": {
+          "auto_provision_http": "Auto-register on outdoor station (no iVMS-4200 needed)",
           "name": "Device name",
           "ip": "Outdoor station IP address",
           "sip_server_port": "Outdoor station SIP port",
           "reg_number": "Primary indoor SIP number (e.g. 10010110001)",
           "serial_number": "Virtual indoor serial number (e.g. J11222333)",
           "password": "SIP registration password",
-          "auto_provision_http": "Auto-register on outdoor station via HTTP ISAPI (port 80, no iVMS-4200 needed)",
           "extension_reregister_interval": "Re-register interval (minutes)"
+        },
+        "data_description": {
+          "auto_provision_http": "Automatically creates the virtual indoor station on your outdoor unit over HTTP (port 80) and picks the next free room if 10010110001 is already taken. You will enter your outdoor station's admin login on the next step. Leave unchecked if you already added it manually in iVMS-4200."
         }
       },
       "virtual_indoor_station_http": {
@@ -61,6 +64,7 @@
         "title": "Reconfigure Hikvision Doorbell / Indoor Station",
         "description": "Update connection details for your Hikvision device.",
         "data": {
+          "auto_provision_http": "Auto-register on outdoor station (no iVMS-4200 needed)",
           "name": "Device name",
           "ip": "IP address",
           "port": "SDK port",
@@ -68,8 +72,10 @@
           "password": "Password",
           "sip_server_port": "SIP port",
           "reg_number": "SIP number",
-          "serial_number": "Serial number",
-          "auto_provision_http": "Auto-register on outdoor station via HTTP ISAPI (port 80)"
+          "serial_number": "Serial number"
+        },
+        "data_description": {
+          "auto_provision_http": "Automatically creates and cleans up the virtual indoor station on your outdoor unit over HTTP (port 80). Leave unchecked if registered manually in iVMS-4200."
         }
       }
     },

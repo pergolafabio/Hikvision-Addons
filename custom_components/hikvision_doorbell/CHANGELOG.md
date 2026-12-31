@@ -1,5 +1,11 @@
 # Changelog (Custom Component)
 
+## 2026.12.6-beta.7 - 2026-12-31
+
+### Improved
+
+- Moved **Auto-register on outdoor station (no iVMS-4200 needed)** to the top of the **Add Virtual Indoor Station (SIP)** form and added clear inline helper text (`data_description`) explaining what it does
+
 ## 2026.12.6-beta.6 - 2026-12-31
 
 ### Improved
