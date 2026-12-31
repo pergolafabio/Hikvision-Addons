@@ -19,8 +19,10 @@ from homeassistant.helpers.selector import (
 from .const import (
     CONF_ALARM_STATE_POLL,
     CONF_CALL_STATE_POLL,
+    CONF_ENTRY_TYPE,
     CONF_EVENT_SNAPSHOT,
     CONF_EXTENSION_REREGISTER_INTERVAL,
+    CONF_EXTENSION_SERIAL,
     CONF_HOST,
     CONF_NAME,
     CONF_ONLINE_SENSOR,
@@ -28,27 +30,35 @@ from .const import (
     CONF_PASSWORD,
     CONF_PORT,
     CONF_PRIVACY_MODE,
+    CONF_REG_NUMBER,
     CONF_REGISTER_INDOOR_EXTENSION,
     CONF_SCENE_STATE_POLL,
     CONF_SCENES,
     CONF_SDK_LOG_LEVEL,
+    CONF_SIP_SERVER_PORT,
     CONF_SNAPSHOT,
     CONF_USERNAME,
     DEFAULT_ALARM_STATE_POLL,
     DEFAULT_EVENT_SNAPSHOT,
     DEFAULT_EXTENSION_REREGISTER_INTERVAL,
+    DEFAULT_EXTENSION_SERIAL,
     DEFAULT_ONLINE_SENSOR,
     DEFAULT_PORT,
     DEFAULT_PRIVACY_MODE,
+    DEFAULT_REG_NUMBER,
     DEFAULT_REGISTER_INDOOR_EXTENSION,
     DEFAULT_SCENE_STATE_POLL,
     DEFAULT_SCENES,
     DEFAULT_SDK_LOG_LEVEL,
+    DEFAULT_SIP_SERVER_PORT,
     DEFAULT_SNAPSHOT,
     DOMAIN,
+    ENTRY_TYPE_DEVICE,
+    ENTRY_TYPE_VIRTUAL_INDOOR,
 )
 from .doorbell import DoorbellConfig
 from .hub import SDKRuntime, WorkerSDKError
+from .indoor_extension import async_test_sip_registration
 from .sdk.utils import SDKLogLevel
 
 _LOGGER = logging.getLogger(__name__)
@@ -75,6 +85,56 @@ def _build_connection_schema(defaults: dict[str, Any] | None = None) -> vol.Sche
             ),
             vol.Required(CONF_USERNAME, default=defaults.get(CONF_USERNAME, "admin")): str,
             vol.Required(CONF_PASSWORD, default=defaults.get(CONF_PASSWORD, "")): str,
+        }
+    )
+
+
+def _build_virtual_indoor_schema(
+    defaults: dict[str, Any] | None = None, *, include_interval: bool = True
+) -> vol.Schema:
+    defaults = defaults or {}
+    schema: dict[Any, Any] = {
+        vol.Required(
+            CONF_NAME, default=defaults.get(CONF_NAME, "Hikvision Virtual Indoor")
+        ): str,
+        vol.Required(CONF_HOST, default=defaults.get(CONF_HOST, "")): str,
+        vol.Optional(
+            CONF_SIP_SERVER_PORT,
+            default=defaults.get(CONF_SIP_SERVER_PORT, DEFAULT_SIP_SERVER_PORT),
+        ): vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
+        vol.Required(
+            CONF_REG_NUMBER,
+            default=defaults.get(CONF_REG_NUMBER, DEFAULT_REG_NUMBER),
+        ): str,
+        vol.Required(
+            CONF_EXTENSION_SERIAL,
+            default=defaults.get(CONF_EXTENSION_SERIAL, DEFAULT_EXTENSION_SERIAL),
+        ): str,
+        vol.Required(CONF_PASSWORD, default=defaults.get(CONF_PASSWORD, "")): str,
+    }
+    if include_interval:
+        schema[
+            vol.Optional(
+                CONF_EXTENSION_REREGISTER_INTERVAL,
+                default=defaults.get(
+                    CONF_EXTENSION_REREGISTER_INTERVAL,
+                    DEFAULT_EXTENSION_REREGISTER_INTERVAL,
+                ),
+            )
+        ] = _REREGISTER_INTERVAL_SELECTOR
+    return vol.Schema(schema)
+
+
+def _build_virtual_indoor_options_schema(defaults: dict[str, Any]) -> vol.Schema:
+    return vol.Schema(
+        {
+            vol.Optional(
+                CONF_EXTENSION_REREGISTER_INTERVAL,
+                default=defaults.get(
+                    CONF_EXTENSION_REREGISTER_INTERVAL,
+                    DEFAULT_EXTENSION_REREGISTER_INTERVAL,
+                ),
+            ): _REREGISTER_INTERVAL_SELECTOR,
         }
     )
 
@@ -172,9 +232,31 @@ class HikvisionDoorbellConfigFlow(ConfigFlow, domain=DOMAIN):
         res = await runtime.async_call("probe", {"config": asdict(cfg)})
         return str(res["serial_number"])
 
+    async def _async_validate_virtual_indoor(self, user_input: dict[str, Any]) -> tuple[bool, str]:
+        """Validate standalone SIP extension registration against primary indoor panel."""
+        return await async_test_sip_registration(
+            loop=self.hass.loop,
+            host=str(user_input[CONF_HOST]).strip(),
+            server_port=int(user_input.get(CONF_SIP_SERVER_PORT, DEFAULT_SIP_SERVER_PORT)),
+            reg_number=str(user_input[CONF_REG_NUMBER]).strip(),
+            serial_number=str(user_input[CONF_EXTENSION_SERIAL]).strip(),
+            password=str(user_input[CONF_PASSWORD]),
+            display_name=str(user_input[CONF_NAME]),
+        )
+
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
+        """Choose between a standard SDK device or a standalone SIP virtual indoor extension."""
+        return self.async_show_menu(
+            step_id="user",
+            menu_options=["device", "virtual_indoor"],
+        )
+
+    async def async_step_device(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Connect a Hikvision Doorbell or Indoor Station over SDK port 8000."""
         errors: dict[str, str] = {}
 
         if user_input is not None:
@@ -186,6 +268,7 @@ class HikvisionDoorbellConfigFlow(ConfigFlow, domain=DOMAIN):
                 return self.async_create_entry(
                     title=user_input[CONF_NAME],
                     data={
+                        CONF_ENTRY_TYPE: ENTRY_TYPE_DEVICE,
                         CONF_NAME: user_input[CONF_NAME],
                         CONF_HOST: user_input[CONF_HOST],
                         CONF_PORT: user_input[CONF_PORT],
@@ -216,16 +299,70 @@ class HikvisionDoorbellConfigFlow(ConfigFlow, domain=DOMAIN):
                 errors["base"] = "unknown"
 
         return self.async_show_form(
-            step_id="user",
+            step_id="device",
             data_schema=_build_connection_schema(user_input),
+            errors=errors,
+        )
+
+    async def async_step_virtual_indoor(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Add a standalone SIP Virtual Indoor Extension (no SDK connection required)."""
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            host = str(user_input[CONF_HOST]).strip()
+            reg_number = str(user_input[CONF_REG_NUMBER]).strip()
+            serial_number = str(user_input[CONF_EXTENSION_SERIAL]).strip()
+            sip_port = int(user_input.get(CONF_SIP_SERVER_PORT, DEFAULT_SIP_SERVER_PORT))
+            rereg_min = int(
+                user_input.get(
+                    CONF_EXTENSION_REREGISTER_INTERVAL, DEFAULT_EXTENSION_REREGISTER_INTERVAL
+                )
+            )
+
+            try:
+                ok, reason = await self._async_validate_virtual_indoor(user_input)
+                if not ok:
+                    errors["base"] = reason
+                else:
+                    unique_id = f"sip_ext_{host}_{reg_number}"
+                    await self.async_set_unique_id(unique_id)
+                    self._abort_if_unique_id_configured()
+
+                    return self.async_create_entry(
+                        title=user_input[CONF_NAME],
+                        data={
+                            CONF_ENTRY_TYPE: ENTRY_TYPE_VIRTUAL_INDOOR,
+                            CONF_NAME: user_input[CONF_NAME],
+                            CONF_HOST: host,
+                            CONF_SIP_SERVER_PORT: sip_port,
+                            CONF_REG_NUMBER: reg_number,
+                            CONF_EXTENSION_SERIAL: serial_number,
+                            CONF_PASSWORD: user_input[CONF_PASSWORD],
+                        },
+                        options={
+                            CONF_EXTENSION_REREGISTER_INTERVAL: rereg_min,
+                        },
+                    )
+            except Exception as err:
+                _LOGGER.exception("Unexpected error during virtual indoor setup: %s", err)
+                errors["base"] = "unknown"
+
+        return self.async_show_form(
+            step_id="virtual_indoor",
+            data_schema=_build_virtual_indoor_schema(user_input),
             errors=errors,
         )
 
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Allow updating IP, port, username, password, or name without removing the device."""
+        """Allow updating connection details without removing the device."""
         reconfigure_entry = self._get_reconfigure_entry()
+        if reconfigure_entry.data.get(CONF_ENTRY_TYPE) == ENTRY_TYPE_VIRTUAL_INDOOR:
+            return await self._async_reconfigure_virtual_indoor(reconfigure_entry, user_input)
+
         errors: dict[str, str] = {}
 
         if user_input is not None:
@@ -237,6 +374,7 @@ class HikvisionDoorbellConfigFlow(ConfigFlow, domain=DOMAIN):
                     reconfigure_entry,
                     title=user_input[CONF_NAME],
                     data_updates={
+                        CONF_ENTRY_TYPE: ENTRY_TYPE_DEVICE,
                         CONF_NAME: user_input[CONF_NAME],
                         CONF_HOST: user_input[CONF_HOST],
                         CONF_PORT: user_input[CONF_PORT],
@@ -260,6 +398,46 @@ class HikvisionDoorbellConfigFlow(ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
+    async def _async_reconfigure_virtual_indoor(
+        self, reconfigure_entry: ConfigEntry, user_input: dict[str, Any] | None
+    ) -> ConfigFlowResult:
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            host = str(user_input[CONF_HOST]).strip()
+            reg_number = str(user_input[CONF_REG_NUMBER]).strip()
+            serial_number = str(user_input[CONF_EXTENSION_SERIAL]).strip()
+            sip_port = int(user_input.get(CONF_SIP_SERVER_PORT, DEFAULT_SIP_SERVER_PORT))
+            try:
+                ok, reason = await self._async_validate_virtual_indoor(user_input)
+                if not ok:
+                    errors["base"] = reason
+                else:
+                    return self.async_update_reload_and_abort(
+                        reconfigure_entry,
+                        title=user_input[CONF_NAME],
+                        data_updates={
+                            CONF_ENTRY_TYPE: ENTRY_TYPE_VIRTUAL_INDOOR,
+                            CONF_NAME: user_input[CONF_NAME],
+                            CONF_HOST: host,
+                            CONF_SIP_SERVER_PORT: sip_port,
+                            CONF_REG_NUMBER: reg_number,
+                            CONF_EXTENSION_SERIAL: serial_number,
+                            CONF_PASSWORD: user_input[CONF_PASSWORD],
+                        },
+                    )
+            except Exception as err:
+                _LOGGER.exception("Unexpected error during virtual indoor reconfigure: %s", err)
+                errors["base"] = "unknown"
+
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=_build_virtual_indoor_schema(
+                dict(reconfigure_entry.data), include_interval=False
+            ),
+            errors=errors,
+        )
+
     @staticmethod
     @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> HikvisionDoorbellOptionsFlow:
@@ -274,6 +452,11 @@ class HikvisionDoorbellOptionsFlow(OptionsFlow):
     ) -> ConfigFlowResult:
         if user_input is not None:
             return self.async_create_entry(title="", data=user_input)
+        if self.config_entry.data.get(CONF_ENTRY_TYPE) == ENTRY_TYPE_VIRTUAL_INDOOR:
+            return self.async_show_form(
+                step_id="init",
+                data_schema=_build_virtual_indoor_options_schema(dict(self.config_entry.options)),
+            )
         hub = getattr(self.config_entry, "runtime_data", None)
         is_indoor = bool(getattr(hub, "is_indoor", True)) if hub is not None else True
         return self.async_show_form(

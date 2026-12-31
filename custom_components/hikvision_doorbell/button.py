@@ -63,61 +63,65 @@ async def async_setup_entry(
         if not data:
             raise HomeAssistantError(f"Failed to capture snapshot from {hub.config.name}")
 
-    entities: list[ButtonEntity] = [
-        HikvisionDoorbellButton(
-            hub,
-            "reboot",
-            "Reboot",
-            hub.async_reboot,
-            device_class=ButtonDeviceClass.RESTART,
-        ),
-        HikvisionDoorbellButton(
-            hub,
-            "reject_call",
-            "Reject call",
-            lambda: hub.async_call_signal("reject", 3),
-            icon="mdi:phone-cancel",
-        ),
-        HikvisionDoorbellButton(
-            hub,
-            "hangup_call",
-            "Hangup call",
-            lambda: hub.async_call_signal("hangUp", 5),
-            icon="mdi:phone-cancel",
-        ),
-        HikvisionDoorbellButton(
-            hub,
-            "answer_call",
-            "Answer call",
-            lambda: hub.async_call_signal("answer", 2),
-            icon="mdi:phone-check",
-        ),
-        HikvisionDoorbellButton(
-            hub,
-            "caller_info",
-            "Caller info",
-            hub.async_caller_info,
-            attrs_fn=lambda: hub.caller_info_attributes,
-            icon="mdi:phone-log",
-        ),
-        HikvisionDoorbellButton(
-            hub,
-            "call_status",
-            "Call status",
-            hub.async_call_status,
-            attrs_fn=lambda: hub.call_status_attributes,
-            icon="mdi:phone-log",
-        ),
-        HikvisionDoorbellButton(
-            hub,
-            "take_snapshot",
-            "Take Snapshot",
-            _press_take_snapshot,
-            icon="mdi:camera",
-        ),
-    ]
+    entities: list[ButtonEntity] = []
+    if not hub.is_standalone_extension:
+        entities.extend(
+            [
+                HikvisionDoorbellButton(
+                    hub,
+                    "reboot",
+                    "Reboot",
+                    hub.async_reboot,
+                    device_class=ButtonDeviceClass.RESTART,
+                ),
+                HikvisionDoorbellButton(
+                    hub,
+                    "reject_call",
+                    "Reject call",
+                    lambda: hub.async_call_signal("reject", 3),
+                    icon="mdi:phone-cancel",
+                ),
+                HikvisionDoorbellButton(
+                    hub,
+                    "hangup_call",
+                    "Hangup call",
+                    lambda: hub.async_call_signal("hangUp", 5),
+                    icon="mdi:phone-cancel",
+                ),
+                HikvisionDoorbellButton(
+                    hub,
+                    "answer_call",
+                    "Answer call",
+                    lambda: hub.async_call_signal("answer", 2),
+                    icon="mdi:phone-check",
+                ),
+                HikvisionDoorbellButton(
+                    hub,
+                    "caller_info",
+                    "Caller info",
+                    hub.async_caller_info,
+                    attrs_fn=lambda: hub.caller_info_attributes,
+                    icon="mdi:phone-log",
+                ),
+                HikvisionDoorbellButton(
+                    hub,
+                    "call_status",
+                    "Call status",
+                    hub.async_call_status,
+                    attrs_fn=lambda: hub.call_status_attributes,
+                    icon="mdi:phone-log",
+                ),
+                HikvisionDoorbellButton(
+                    hub,
+                    "take_snapshot",
+                    "Take Snapshot",
+                    _press_take_snapshot,
+                    icon="mdi:camera",
+                ),
+            ]
+        )
 
-    if hub.is_indoor:
+    if hub.is_indoor and not hub.is_standalone_extension:
         if hub.config.scenes:
             entities.extend(
                 [

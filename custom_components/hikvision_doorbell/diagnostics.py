@@ -39,6 +39,7 @@ async def async_get_config_entry_diagnostics(
             "name": hub.config.name,
             "type": hub.device_type,
             "is_indoor": hub.is_indoor,
+            "is_standalone_extension": hub.is_standalone_extension,
             "model": hub.model,
             "sw_version": hub.sw_version,
             "hw_version": hub.hw_version,

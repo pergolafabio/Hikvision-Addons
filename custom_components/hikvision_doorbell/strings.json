@@ -2,6 +2,14 @@
   "config": {
     "step": {
       "user": {
+        "title": "Add Hikvision Doorbell",
+        "description": "Choose whether to connect a Hikvision device over the SDK (port 8000) or add a standalone SIP virtual indoor extension.",
+        "menu_options": {
+          "device": "Connect Hikvision Doorbell / Indoor Station",
+          "virtual_indoor": "Add Virtual Indoor Extension (SIP)"
+        }
+      },
+      "device": {
         "title": "Connect Hikvision Doorbell / Indoor Station",
         "description": "Enter your Hikvision intercom credentials (SDK port 8000).",
         "data": {
@@ -12,6 +20,19 @@
           "password": "Password"
         }
       },
+      "virtual_indoor": {
+        "title": "Add Virtual Indoor Extension (SIP)",
+        "description": "Register Home Assistant directly as a standalone SIP indoor extension on your primary indoor panel (no SDK required; UDP port 5060 must be free). On newer panels, add the extension in iVMS-4200 / Extension Settings first (or enable the checkbox on your primary indoor station for automatic ISAPI setup).",
+        "data": {
+          "name": "Device name",
+          "ip": "Primary indoor station IP address",
+          "sip_server_port": "Primary indoor station SIP port",
+          "reg_number": "Extension / SIP number (e.g. 10000000005)",
+          "serial_number": "Extension serial number (e.g. Q12345678)",
+          "password": "SIP registration password",
+          "extension_reregister_interval": "Re-register interval (minutes)"
+        }
+      },
       "reconfigure": {
         "title": "Reconfigure Hikvision Doorbell / Indoor Station",
         "description": "Update connection details for your Hikvision device.",
@@ -20,12 +41,16 @@
           "ip": "IP address",
           "port": "SDK port",
           "username": "Username",
-          "password": "Password"
+          "password": "Password",
+          "sip_server_port": "Primary indoor station SIP port",
+          "reg_number": "Extension / SIP number (e.g. 10000000005)",
+          "serial_number": "Extension serial number (e.g. Q12345678)"
         }
       }
     },
     "error": {
-      "cannot_connect": "Failed to connect or authenticate with the device via Hikvision SDK.",
+      "cannot_connect": "Failed to connect to the device. Check the IP address, port, and network reachability.",
+      "invalid_auth": "Authentication failed. Check the extension number, serial number, and SIP registration password.",
       "sdk_error": "Failed to load the Hikvision SDK shared libraries.",
       "unknown": "Unexpected error occurred."
     },

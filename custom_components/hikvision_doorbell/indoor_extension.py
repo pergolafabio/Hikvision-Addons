@@ -330,21 +330,186 @@ class _SIPDatagramProtocol(asyncio.DatagramProtocol):
         _LOGGER.debug("SIP UDP socket error: %s", exc)
 
 
+class _SIPProbeProtocol(asyncio.DatagramProtocol):
+    """Short-lived UDP protocol for validating SIP REGISTER credentials in config flow."""
+
+    def __init__(
+        self,
+        host: str,
+        server_port: int,
+        reg_number: str,
+        serial_number: str,
+        password: str,
+        display_name: str,
+        local_ip: str,
+        mac_address: str,
+        result_future: asyncio.Future[tuple[bool, str]],
+    ) -> None:
+        self._host = host
+        self._server_port = server_port
+        self._reg_number = reg_number
+        self._serial_number = serial_number
+        self._password = password
+        self._display_name = re.sub(r"[<>&\"']", "", display_name)[:24] or "HomeAssistant"
+        self._local_ip = local_ip
+        self._mac_address = mac_address
+        self._future = result_future
+        self.transport: Optional[asyncio.DatagramTransport] = None
+        self._local_port = 0
+        self._call_id = "".join(random.choice("0123456789") for _ in range(10))
+        self._from_tag = "".join(random.choice("0123456789abcdef") for _ in range(8))
+        self._cseq = 1
+        self._unregistering = False
+
+    def _build_reg(self, expires: int, auth_header: Optional[str] = None) -> bytes:
+        branch = f"z9hG4bK{random.randint(100000, 999999)}"
+        pkt = SIPPacket(start_line=f"REGISTER sip:{self._host}:{self._server_port} SIP/2.0")
+        pkt.set_header(
+            "Via", f"SIP/2.0/UDP {self._local_ip}:{self._local_port};rport;branch={branch}"
+        )
+        pkt.set_header("Max-Forwards", "70")
+        pkt.set_header(
+            "Contact", f"<sip:{self._reg_number}@{self._local_ip}:{self._local_port}>"
+        )
+        pkt.set_header("To", f'""<sip:{self._reg_number}@{self._host}:{self._server_port}>')
+        pkt.set_header(
+            "From",
+            f'"{self._display_name}"<sip:{self._reg_number}@{self._host}:{self._server_port}>;tag={self._from_tag}',
+        )
+        pkt.set_header("Call-ID", self._call_id)
+        pkt.set_header("CSeq", f"{self._cseq} REGISTER")
+        pkt.set_header("Expires", str(expires))
+        pkt.set_header(
+            "Allow", "NOTIFY, INVITE, ACK, CANCEL, BYE, REFER, INFO, OPTIONS, MESSAGE"
+        )
+        pkt.set_header("Content-Type", "text/xml")
+        pkt.set_header("User-Agent", SIP_USER_AGENT)
+        if auth_header:
+            pkt.set_header("Authorization", auth_header)
+        pkt.body = (
+            "<regXML>\r\n"
+            "<version>V2.0.0</version>\r\n"
+            f"<regDevName>{self._display_name}</regDevName>\r\n"
+            f"<regDevSerial>{self._serial_number}</regDevSerial>\r\n"
+            f"<regDevMacAddr>{self._mac_address}</regDevMacAddr>\r\n"
+            "</regXML>"
+        )
+        return pkt.to_bytes()
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self.transport = transport  # type: ignore[assignment]
+        sockname = transport.get_extra_info("sockname")
+        self._local_port = int(sockname[1]) if sockname else 0
+        self.transport.sendto(self._build_reg(expires=60), (self._host, self._server_port))
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        if self._future.done():
+            return
+        pkt = SIPPacket.parse(data)
+        if not pkt.is_response:
+            return
+        code = pkt.status_code
+        if code == 401 and self.transport is not None:
+            www_auth = pkt.get_header("WWW-Authenticate")
+            if not www_auth:
+                self._future.set_result((False, "cannot_connect"))
+                return
+            try:
+                uri = f"sip:{self._reg_number}@{self._host}:{self._server_port}"
+                auth_val = build_digest_auth(
+                    www_auth, "REGISTER", self._reg_number, self._password, uri
+                )
+                self._cseq += 1
+                self.transport.sendto(
+                    self._build_reg(expires=0 if self._unregistering else 60, auth_header=auth_val),
+                    addr,
+                )
+            except Exception:
+                self._future.set_result((False, "cannot_connect"))
+        elif code == 200:
+            if not self._unregistering and self.transport is not None:
+                # Immediately send best-effort Expires: 0 so probe leaves no stale registration
+                self._unregistering = True
+                self._cseq += 1
+                try:
+                    self.transport.sendto(self._build_reg(expires=0), addr)
+                except Exception:
+                    pass
+            self._future.set_result((True, "ok"))
+        elif code in (403, 404):
+            self._future.set_result((False, "invalid_auth"))
+        elif code is not None and code >= 400:
+            self._future.set_result((False, "cannot_connect"))
+
+
+async def async_test_sip_registration(
+    loop: asyncio.AbstractEventLoop,
+    host: str,
+    server_port: int,
+    reg_number: str,
+    serial_number: str,
+    password: str,
+    display_name: str = "HomeAssistant",
+    timeout: float = 5.0,
+) -> tuple[bool, str]:
+    """Validate SIP extension credentials against a primary indoor panel (ephemeral UDP port)."""
+    try:
+        local_ip = await loop.run_in_executor(None, detect_local_ip, host, server_port)
+    except OSError:
+        return False, "cannot_connect"
+
+    _, mac, _ = derive_extension_identity(f"{host}:{reg_number}")
+    fut: asyncio.Future[tuple[bool, str]] = loop.create_future()
+    transport, _ = await loop.create_datagram_endpoint(
+        lambda: _SIPProbeProtocol(
+            host=host,
+            server_port=server_port,
+            reg_number=reg_number,
+            serial_number=serial_number,
+            password=password,
+            display_name=display_name,
+            local_ip=local_ip,
+            mac_address=mac,
+            result_future=fut,
+        ),
+        local_addr=("0.0.0.0", 0),
+    )
+    try:
+        return await asyncio.wait_for(fut, timeout=timeout)
+    except TimeoutError:
+        return False, "cannot_connect"
+    finally:
+        transport.close()
+
+
 class IndoorExtensionManager:
     """Manages virtual indoor extension provisioning (ISAPI) and SIP signaling."""
 
-    def __init__(self, hub: DoorbellHub, reregister_interval_minutes: int = 5) -> None:
+    def __init__(
+        self,
+        hub: DoorbellHub,
+        reregister_interval_minutes: int = 5,
+        *,
+        standalone: bool = False,
+        sip_server_port: int = SIP_SERVER_PORT,
+        reg_number: Optional[str] = None,
+        serial_number: Optional[str] = None,
+        sip_password: Optional[str] = None,
+    ) -> None:
         self._hub = hub
+        self._standalone = standalone
+        self._sip_server_port = int(sip_server_port)
         self._reregister_minutes = max(1, min(60, int(reregister_interval_minutes)))
         self.reregister_interval: int = self._reregister_minutes * 60
         self.expires_seconds: int = max(self.reregister_interval * 2, 600)
 
-        self.serial_number, self._mac_address, self._sip_password = derive_extension_identity(
-            hub.entry_id
-        )
-        self.supported: bool = False
+        derived_serial, derived_mac, derived_password = derive_extension_identity(hub.entry_id)
+        self.serial_number: str = (serial_number or derived_serial).strip()
+        self._mac_address: str = derived_mac
+        self._sip_password: str = sip_password if sip_password is not None else derived_password
+        self.supported: bool = standalone
         self.channel: Optional[int] = None
-        self.reg_number: str = ""
+        self.reg_number: str = (reg_number or "").strip()
         self.local_ip: str = ""
         self.sip_port: int = 0
         self.connected: bool = False
@@ -373,6 +538,7 @@ class IndoorExtensionManager:
     def status_attributes(self) -> dict[str, Any]:
         """Diagnostic attributes for registration/connectivity sensors (never exposes password)."""
         attrs: dict[str, Any] = {
+            "mode": "standalone_sip" if self._standalone else "linked_isapi_sip",
             "registration_status": self.registration_status,
             "channel": self.channel,
             "reg_number": self.reg_number or None,
@@ -380,7 +546,7 @@ class IndoorExtensionManager:
             "local_ip": self.local_ip or None,
             "sip_port": self.sip_port or None,
             "panel_ip": self._hub.config.ip,
-            "panel_sip_port": SIP_SERVER_PORT,
+            "panel_sip_port": self._sip_server_port,
             "reregister_interval_minutes": self._reregister_minutes,
             "expires_seconds": self.expires_seconds,
             "last_registered": self.last_registered,
@@ -432,9 +598,21 @@ class IndoorExtensionManager:
     # ------------------------------------------------------------------
 
     async def async_start(self) -> None:
-        """Validate primary indoor panel, provision IOT channel, and start SIP loop."""
+        """Start SIP virtual indoor extension (standalone SIP or ISAPI-provisioned)."""
         self._stopping = False
         try:
+            if self._standalone:
+                self.supported = True
+                self.local_ip = await self._hub.hass.async_add_executor_job(
+                    detect_local_ip, self._hub.config.ip, self._sip_server_port
+                )
+                await self._async_bind_sip_socket()
+                self._reregister_task = self._hub.hass.async_create_background_task(
+                    self._reregister_loop(),
+                    name=f"hikvision_indoor_ext_{self._hub.entry_id}",
+                )
+                return
+
             # 1. Verify this is a primary indoor station (not an indoor extension)
             try:
                 dev_id_xml = await self._hub.async_isapi("GET", "/ISAPI/VideoIntercom/deviceId")
@@ -590,12 +768,13 @@ class IndoorExtensionManager:
             ok = await self._async_perform_register(expires=self.expires_seconds)
             if ok:
                 retry_delay = 15
-                await self._async_refresh_panel_status()
+                if not self._standalone:
+                    await self._async_refresh_panel_status()
                 wait_seconds = self.reregister_interval
             else:
                 wait_seconds = retry_delay
                 retry_delay = min(retry_delay * 2, 60)
-                if self.registration_status == "auth_failed" and self.supported:
+                if not self._standalone and self.registration_status == "auth_failed" and self.supported:
                     # Panel may have rebooted or dropped channel; re-provision before next retry
                     try:
                         await self._async_provision_channel()
@@ -627,24 +806,32 @@ class IndoorExtensionManager:
             raise HomeAssistantError(
                 f"Virtual indoor extension is not supported on {self._hub.config.name}"
             )
-        if not self._provisioned:
+        if not self._standalone and not self._provisioned:
             await self._async_provision_channel()
+        if self._standalone and not self.local_ip:
+            self.local_ip = await self._hub.hass.async_add_executor_job(
+                detect_local_ip, self._hub.config.ip, self._sip_server_port
+            )
         await self._async_bind_sip_socket()
         ok = await self._async_perform_register(expires=self.expires_seconds)
-        if not ok:
-            # Try re-provisioning channel once if auth failed
-            if self.registration_status == "auth_failed":
-                await self._async_provision_channel()
-                ok = await self._async_perform_register(expires=self.expires_seconds)
+        if not ok and not self._standalone and self.registration_status == "auth_failed":
+            await self._async_provision_channel()
+            ok = await self._async_perform_register(expires=self.expires_seconds)
         if not ok:
             detail = self.last_error or self.registration_status
             raise HomeAssistantError(
                 f"SIP re-registration failed on {self._hub.config.name}: {detail}"
             )
-        await self._async_refresh_panel_status()
+        if not self._standalone:
+            await self._async_refresh_panel_status()
+        detail = (
+            f"SIP {self.reg_number} on channel {self.channel}"
+            if self.channel is not None
+            else f"SIP {self.reg_number}"
+        )
         self._hub.log_extension_activity(
             "info",
-            f"Re-registered SIP extension {self.reg_number} on channel {self.channel}",
+            f"Re-registered {detail}",
             icon="mdi:phone-check",
         )
 
@@ -719,14 +906,15 @@ class IndoorExtensionManager:
     ) -> SIPPacket:
         branch = f"z9hG4bK{random.randint(100000, 999999)}"
         domain = self._hub.config.ip
-        pkt = SIPPacket(start_line=f"REGISTER sip:{domain}:{SIP_SERVER_PORT} SIP/2.0")
+        port = self._sip_server_port
+        pkt = SIPPacket(start_line=f"REGISTER sip:{domain}:{port} SIP/2.0")
         pkt.set_header("Via", f"SIP/2.0/UDP {self.local_ip}:{self.sip_port};rport;branch={branch}")
         pkt.set_header("Max-Forwards", "70")
         pkt.set_header("Contact", f"<sip:{self.reg_number}@{self.local_ip}:{self.sip_port}>")
-        pkt.set_header("To", f'""<sip:{self.reg_number}@{domain}:{SIP_SERVER_PORT}>')
+        pkt.set_header("To", f'""<sip:{self.reg_number}@{domain}:{port}>')
         pkt.set_header(
             "From",
-            f'"HomeAssistant"<sip:{self.reg_number}@{domain}:{SIP_SERVER_PORT}>;tag={self._reg_from_tag}',
+            f'"HomeAssistant"<sip:{self.reg_number}@{domain}:{port}>;tag={self._reg_from_tag}',
         )
         pkt.set_header("Call-ID", self._reg_call_id)
         pkt.set_header("CSeq", f"{cseq} REGISTER")
@@ -742,7 +930,7 @@ class IndoorExtensionManager:
     def _send_sip(self, pkt: SIPPacket, addr: Optional[tuple[str, int]] = None) -> None:
         if self._transport is None or self._transport.is_closing():
             raise RuntimeError("SIP UDP transport is not open")
-        target = addr or (self._hub.config.ip, SIP_SERVER_PORT)
+        target = addr or (self._hub.config.ip, self._sip_server_port)
         raw = pkt.to_bytes()
         _LOGGER.debug("SIP >>> %s:%d %s", target[0], target[1], pkt.start_line)
         self._transport.sendto(raw, target)
@@ -768,7 +956,7 @@ class IndoorExtensionManager:
             result = await asyncio.wait_for(fut, timeout=8.0)
             return result
         except TimeoutError:
-            err = f"SIP REGISTER timed out waiting for {self._hub.config.ip}:{SIP_SERVER_PORT}"
+            err = f"SIP REGISTER timed out waiting for {self._hub.config.ip}:{self._sip_server_port}"
             _LOGGER.warning("%s: %s", self._hub.config.name, err)
             if expires > 0:
                 self._set_reg_state("offline", False, error=err)
@@ -824,7 +1012,7 @@ class IndoorExtensionManager:
                     self._finish_reg_future(False)
                     return
                 try:
-                    uri = f"sip:{self.reg_number}@{self._hub.config.ip}:{SIP_SERVER_PORT}"
+                    uri = f"sip:{self.reg_number}@{self._hub.config.ip}:{self._sip_server_port}"
                     auth_val = build_digest_auth(
                         www_auth, "REGISTER", self.reg_number, self._sip_password, uri
                     )
@@ -942,7 +1130,7 @@ class IndoorExtensionManager:
         remote_contact = (
             contact_m.group(1)
             if contact_m
-            else f"sip:{self._hub.config.ip}:{SIP_SERVER_PORT}"
+            else f"sip:{self._hub.config.ip}:{self._sip_server_port}"
         )
         caller = extract_caller_label(from_hdr)
 
@@ -1094,6 +1282,9 @@ class IndoorExtensionManager:
             self._hub.fire_extension_event("answered", attrs)
             return
 
+        if self._standalone:
+            raise HomeAssistantError(f"No incoming SIP call to answer on {self._hub.config.name}")
+
         await self._hub.async_call_signal("answer", 2)
         self._hub.log_extension_activity(
             "info", "Answer signal sent to primary indoor panel", icon="mdi:phone-check"
@@ -1112,6 +1303,9 @@ class IndoorExtensionManager:
             self._hub.fire_extension_event("rejected", attrs)
             self._set_call_state("idle", attrs)
             return
+
+        if self._standalone:
+            raise HomeAssistantError(f"No incoming SIP call to reject on {self._hub.config.name}")
 
         await self._hub.async_call_signal("reject", 3)
         self._hub.log_extension_activity(
@@ -1136,6 +1330,9 @@ class IndoorExtensionManager:
             self._hub.fire_extension_event("hangup", attrs)
             self._set_call_state("idle", attrs)
             return
+
+        if self._standalone:
+            raise HomeAssistantError(f"No active SIP call to hang up on {self._hub.config.name}")
 
         await self._hub.async_call_signal("hangUp", 5)
         self._hub.log_extension_activity(

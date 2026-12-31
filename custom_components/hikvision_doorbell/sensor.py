@@ -62,16 +62,18 @@ async def async_setup_entry(
 ) -> None:
     """Set up Hikvision Doorbell sensors."""
     hub: DoorbellHub = entry.runtime_data
-    entities: list[SensorEntity] = [
-        HikvisionDoorbellSensor(
-            hub,
-            "call_state",
-            "Call state",
-            lambda: hub.call_state,
-            attrs_fn=lambda: hub.call_attributes,
-            icon="mdi:bell",
+    entities: list[SensorEntity] = []
+    if not hub.is_standalone_extension:
+        entities.append(
+            HikvisionDoorbellSensor(
+                hub,
+                "call_state",
+                "Call state",
+                lambda: hub.call_state,
+                attrs_fn=lambda: hub.call_attributes,
+                icon="mdi:bell",
+            )
         )
-    ]
 
     if hub.config.online_sensor:
         entities.append(

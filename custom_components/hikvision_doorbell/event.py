@@ -74,10 +74,12 @@ async def async_setup_entry(
 ) -> None:
     """Set up Hikvision Doorbell event entities."""
     hub: DoorbellHub = entry.runtime_data
-    entities = [
-        HikvisionDoorbellEventEntity(hub, category, name, device_class, event_types)
-        for category, (name, device_class, event_types) in EVENT_ENTITIES.items()
-    ]
+    entities: list[HikvisionDoorbellEventEntity] = []
+    if not hub.is_standalone_extension:
+        entities.extend(
+            HikvisionDoorbellEventEntity(hub, category, name, device_class, event_types)
+            for category, (name, device_class, event_types) in EVENT_ENTITIES.items()
+        )
     if hub.indoor_extension is not None:
         entities.extend(
             [

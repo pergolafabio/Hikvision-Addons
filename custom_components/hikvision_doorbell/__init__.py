@@ -19,8 +19,10 @@ from homeassistant.helpers import device_registry as dr
 from .const import (
     CONF_ALARM_STATE_POLL,
     CONF_CALL_STATE_POLL,
+    CONF_ENTRY_TYPE,
     CONF_EVENT_SNAPSHOT,
     CONF_EXTENSION_REREGISTER_INTERVAL,
+    CONF_EXTENSION_SERIAL,
     CONF_HOST,
     CONF_NAME,
     CONF_ONLINE_SENSOR,
@@ -28,24 +30,30 @@ from .const import (
     CONF_PASSWORD,
     CONF_PORT,
     CONF_PRIVACY_MODE,
+    CONF_REG_NUMBER,
     CONF_REGISTER_INDOOR_EXTENSION,
     CONF_SCENE_STATE_POLL,
     CONF_SCENES,
     CONF_SDK_LOG_LEVEL,
+    CONF_SIP_SERVER_PORT,
     CONF_SNAPSHOT,
     CONF_USERNAME,
     DEFAULT_ALARM_STATE_POLL,
     DEFAULT_EVENT_SNAPSHOT,
     DEFAULT_EXTENSION_REREGISTER_INTERVAL,
+    DEFAULT_EXTENSION_SERIAL,
     DEFAULT_ONLINE_SENSOR,
     DEFAULT_PORT,
     DEFAULT_PRIVACY_MODE,
+    DEFAULT_REG_NUMBER,
     DEFAULT_REGISTER_INDOOR_EXTENSION,
     DEFAULT_SCENE_STATE_POLL,
     DEFAULT_SCENES,
     DEFAULT_SDK_LOG_LEVEL,
+    DEFAULT_SIP_SERVER_PORT,
     DEFAULT_SNAPSHOT,
     DOMAIN,
+    ENTRY_TYPE_VIRTUAL_INDOOR,
     PLATFORMS,
     SERVICE_BROADCAST_AUDIO,
     SERVICE_CALL_ISAPI,
@@ -54,6 +62,7 @@ from .const import (
     SERVICE_STOP_BROADCAST,
     SERVICE_TAKE_SNAPSHOT,
     SERVICE_UNLOCK_DOOR,
+    VIRTUAL_INDOOR_PLATFORMS,
 )
 from .doorbell import DoorbellConfig
 from .hub import DoorbellHub, SDKRuntime, WorkerSDKError
@@ -351,6 +360,9 @@ async def _async_update_listener(hass: HomeAssistant, entry: HikvisionConfigEntr
 
 async def async_setup_entry(hass: HomeAssistant, entry: HikvisionConfigEntry) -> bool:
     """Set up Hikvision Doorbell from a config entry."""
+    if entry.data.get(CONF_ENTRY_TYPE) == ENTRY_TYPE_VIRTUAL_INDOOR:
+        return await _async_setup_standalone_virtual_indoor(hass, entry)
+
     domain_data: dict[str, Any] = hass.data.setdefault(DOMAIN, {})
     runtime: SDKRuntime = domain_data.setdefault("runtime", SDKRuntime(hass))
 
@@ -399,6 +411,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: HikvisionConfigEntry) ->
         )
         hub.extension_device_id = ext_device.id
         await hub.async_start_indoor_extension()
+    else:
+        stale_ext_device = device_registry.async_get_device(
+            identifiers={(DOMAIN, f"{hub.serial_number}_indoor_extension")}
+        )
+        if stale_ext_device is not None:
+            device_registry.async_remove_device(stale_ext_device.id)
 
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     _register_services(hass, runtime)
@@ -407,15 +425,72 @@ async def async_setup_entry(hass: HomeAssistant, entry: HikvisionConfigEntry) ->
     return True
 
 
+async def _async_setup_standalone_virtual_indoor(
+    hass: HomeAssistant, entry: HikvisionConfigEntry
+) -> bool:
+    """Set up a standalone SIP Virtual Indoor Extension entry without loading HCNetSDK."""
+    data = entry.data
+    opts = entry.options
+    rereg_min = _reregister_interval_minutes(opts.get(CONF_EXTENSION_REREGISTER_INTERVAL))
+    sip_port = int(data.get(CONF_SIP_SERVER_PORT, DEFAULT_SIP_SERVER_PORT))
+    reg_number = str(data.get(CONF_REG_NUMBER, DEFAULT_REG_NUMBER)).strip()
+    ext_serial = str(data.get(CONF_EXTENSION_SERIAL, DEFAULT_EXTENSION_SERIAL)).strip()
+
+    cfg = DoorbellConfig(
+        name=data[CONF_NAME],
+        ip=data[CONF_HOST],
+        port=sip_port,
+        username=reg_number,
+        password=data[CONF_PASSWORD],
+        register_indoor_extension=True,
+        extension_reregister_interval=rereg_min,
+    )
+    hub = DoorbellHub(hass, entry.entry_id, cfg, None, is_standalone_extension=True)
+    hub.serial_number = entry.unique_id or f"sip_ext_{cfg.ip}_{reg_number}"
+    hub.device_type = "VIRTUAL_INDOOR"
+    hub.is_indoor = True
+    hub.model = "Virtual Indoor Extension (SIP)"
+
+    device_registry = dr.async_get(hass)
+    device = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, hub.serial_number)},
+        name=hub.config.name,
+        manufacturer="Hikvision",
+        model=hub.model,
+    )
+    hub.parent_device_id = device.id
+    hub.extension_device_id = device.id
+
+    await hub.async_setup_standalone_extension(
+        sip_server_port=sip_port,
+        reg_number=reg_number,
+        serial_number=ext_serial,
+        sip_password=cfg.password,
+        reregister_minutes=rereg_min,
+    )
+
+    entry.runtime_data = hub
+    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+    await hass.config_entries.async_forward_entry_setups(entry, VIRTUAL_INDOOR_PLATFORMS)
+    return True
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: HikvisionConfigEntry) -> bool:
     """Unload a Hikvision Doorbell config entry."""
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    is_standalone = entry.data.get(CONF_ENTRY_TYPE) == ENTRY_TYPE_VIRTUAL_INDOOR
+    platforms = VIRTUAL_INDOOR_PLATFORMS if is_standalone else PLATFORMS
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, platforms)
     if not unload_ok:
         return False
 
+    hub: DoorbellHub = entry.runtime_data
+    if is_standalone:
+        await hub.async_shutdown()
+        return True
+
     domain_data = hass.data.get(DOMAIN, {})
     runtime: SDKRuntime | None = domain_data.get("runtime")
-    hub: DoorbellHub = entry.runtime_data
     if runtime is not None:
         runtime.unregister_hub(entry.entry_id)
     await hub.async_shutdown()

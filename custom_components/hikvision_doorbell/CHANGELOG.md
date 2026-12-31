@@ -1,5 +1,18 @@
 # Changelog (Custom Component)
 
+## 2026.12.6-beta.2 - 2026-12-31
+
+### Added
+
+- Added a setup menu when adding a device in Home Assistant:
+  - **Connect Hikvision Doorbell / Indoor Station** (standard SDK port 8000 device)
+  - **Add Virtual Indoor Extension (SIP)** (standalone SIP-only virtual indoor extension device — requires no HCNetSDK connection, validates SIP `REGISTER` credentials during setup, and supports reconfigure & re-register interval options)
+- Documented both linked and standalone Virtual Indoor Extension modes in `README.md`
+
+### Fixed
+
+- Remove the linked `<name> Indoor Extension` device (and its entities) from the Home Assistant Device Registry when **Register virtual indoor extension** is unchecked
+
 ## 2026.12.6-beta.1 - 2026-12-31
 
 ### Added

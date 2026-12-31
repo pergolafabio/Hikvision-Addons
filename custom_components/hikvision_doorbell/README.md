@@ -44,7 +44,9 @@ Native two-way audio in Home Assistant (2026.11+) is a Labs feature and must be 
 
 ## Virtual Indoor Extension (Instant Ring & SIP Call Control)
 
-If your device **does not push ring events** over the SDK/ISAPI (for example apartment setups without access to the outdoor station, or models/firmware where `callStatus` polling is otherwise required) — or if your device **does not support ISAPI/SDK `answer`, `reject`, or `hangUp`** — you can let Home Assistant register itself as a **virtual indoor extension** on your primary indoor panel:
+If your device **does not push ring events** over the SDK/ISAPI (for example apartment setups without access to the outdoor station, or models/firmware where `callStatus` polling is otherwise required) — or if your device **does not support ISAPI/SDK `answer`, `reject`, or `hangUp`** — you can let Home Assistant register itself as a **virtual indoor extension** on your primary indoor panel in either of two ways:
+
+#### Option A: Linked to a primary indoor station (automatic ISAPI provisioning)
 
 1. Open your **primary indoor station** under **Settings → Devices & Services → Hikvision Doorbell → Configure**.
 2. Enable **Register virtual indoor extension (primary indoor panels only)** (and optionally adjust the **re-register interval** in minutes, default `5`).
@@ -52,6 +54,12 @@ If your device **does not push ring events** over the SDK/ISAPI (for example apa
    - Selects the **highest free extension channel** (e.g. channel `5` on DS-KH9310/9510, keeping lower channels free for real physical indoor panels).
    - Provisions the extension via `/ISAPI/System/IOT/channels?format=json` with an auto-generated registration password (no iVMS-4200 or Asterisk needed) and removes the channel cleanly when unloaded or disabled.
    - Keeps a lightweight built-in SIP client registered to the primary panel (port `5065`), while **keeping Hik-Connect and video preview on your physical indoor panels working**.
+
+#### Option B: Standalone Virtual Indoor Extension (SIP only, no SDK)
+
+1. Go to **Settings → Devices & Services → Add Integration → Hikvision Doorbell** (or **Add Device**) and choose **Add Virtual Indoor Extension (SIP)**.
+2. Enter your primary indoor station IP, SIP port (`5065`), extension/SIP number (e.g. `10000000005`), serial number (e.g. `Q12345678`), and SIP registration password (configured in iVMS-4200 or panel Extension Settings).
+3. Runs pure Python SIP with **no HCNetSDK connection** required.
 
 ### Linked `<name> Indoor Extension` Device Entities
 

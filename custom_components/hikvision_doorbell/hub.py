@@ -456,12 +456,15 @@ class DoorbellHub:
         hass: HomeAssistant,
         entry_id: str,
         config: DoorbellConfig,
-        runtime: SDKRuntime,
+        runtime: Optional[SDKRuntime],
+        *,
+        is_standalone_extension: bool = False,
     ) -> None:
         self.hass = hass
         self.entry_id = entry_id
         self.config = config
         self._runtime = runtime
+        self.is_standalone_extension: bool = is_standalone_extension
 
         # Discovered hardware metadata & capabilities
         self.serial_number: str = ""
@@ -562,6 +565,8 @@ class DoorbellHub:
 
     @property
     def extension_device_info(self) -> DeviceInfo:
+        if self.is_standalone_extension:
+            return self.device_info
         if self.parent_device_id:
             return DeviceInfo(
                 identifiers={(DOMAIN, f"{self.serial_number}_indoor_extension")},
@@ -603,10 +608,12 @@ class DoorbellHub:
     def log_extension_activity(
         self, level: str, message: str, *, icon: Optional[str] = None
     ) -> None:
-        """Record a virtual indoor extension Activity entry on the linked child device."""
+        """Record a virtual indoor extension Activity entry on the linked or standalone device."""
+        ext_name = self.config.name if self.is_standalone_extension else f"{self.config.name} Indoor Extension"
+        ext_serial = self.serial_number if self.is_standalone_extension else f"{self.serial_number}_indoor_extension"
         bus_data: dict[str, Any] = {
-            "doorbell": f"{self.config.name} Indoor Extension",
-            "serial_number": f"{self.serial_number}_indoor_extension",
+            "doorbell": ext_name,
+            "serial_number": ext_serial,
             "level": level,
             "message": message,
         }
@@ -620,14 +627,16 @@ class DoorbellHub:
         )
 
     def fire_extension_ring(self, attributes: Optional[dict[str, Any]] = None) -> None:
-        """Fire Ring event on the linked virtual indoor extension device."""
+        """Fire Ring event on the linked or standalone virtual indoor extension device."""
         attrs = attributes or {}
         async_dispatcher_send(
             self.hass, signal_event_fired(self.entry_id, "extension_ring"), "ring", attrs
         )
+        ext_name = self.config.name if self.is_standalone_extension else f"{self.config.name} Indoor Extension"
+        ext_serial = self.serial_number if self.is_standalone_extension else f"{self.serial_number}_indoor_extension"
         bus_data: dict[str, Any] = {
-            "doorbell": f"{self.config.name} Indoor Extension",
-            "serial_number": f"{self.serial_number}_indoor_extension",
+            "doorbell": ext_name,
+            "serial_number": ext_serial,
             "category": "ring",
             "event_type": "ring",
             **attrs,
@@ -644,16 +653,18 @@ class DoorbellHub:
         *,
         fire_bus: bool = True,
     ) -> None:
-        """Fire a virtual indoor extension lifecycle/call event on the linked child device."""
+        """Fire a virtual indoor extension lifecycle/call event on the linked or standalone device."""
         attrs = attributes or {}
         async_dispatcher_send(
             self.hass, signal_event_fired(self.entry_id, "extension_event"), event_type, attrs
         )
         if not fire_bus:
             return
+        ext_name = self.config.name if self.is_standalone_extension else f"{self.config.name} Indoor Extension"
+        ext_serial = self.serial_number if self.is_standalone_extension else f"{self.serial_number}_indoor_extension"
         bus_data: dict[str, Any] = {
-            "doorbell": f"{self.config.name} Indoor Extension",
-            "serial_number": f"{self.serial_number}_indoor_extension",
+            "doorbell": ext_name,
+            "serial_number": ext_serial,
             "category": "indoor_extension",
             "event_type": event_type,
             **attrs,
@@ -671,6 +682,29 @@ class DoorbellHub:
             await self.indoor_extension.async_shutdown()
         interval = self.config.extension_reregister_interval or 5
         self.indoor_extension = IndoorExtensionManager(self, reregister_interval_minutes=interval)
+        await self.indoor_extension.async_start()
+
+    async def async_setup_standalone_extension(
+        self,
+        *,
+        sip_server_port: int,
+        reg_number: str,
+        serial_number: str,
+        sip_password: str,
+        reregister_minutes: int,
+    ) -> None:
+        """Start a standalone SIP-only virtual indoor extension (no SDK)."""
+        if self.indoor_extension is not None:
+            await self.indoor_extension.async_shutdown()
+        self.indoor_extension = IndoorExtensionManager(
+            self,
+            reregister_interval_minutes=reregister_minutes,
+            standalone=True,
+            sip_server_port=sip_server_port,
+            reg_number=reg_number,
+            serial_number=serial_number,
+            sip_password=sip_password,
+        )
         await self.indoor_extension.async_start()
 
     async def async_run_sdk(self, func: Callable[..., _T], *args: Any) -> _T:
@@ -916,10 +950,11 @@ class DoorbellHub:
             self._snapshot_task.cancel()
         if self._motion_clear_task and not self._motion_clear_task.done():
             self._motion_clear_task.cancel()
-        try:
-            await self._runtime.async_call("disconnect", {"entry_id": self.entry_id}, timeout=5.0)
-        except Exception as err:
-            _LOGGER.debug("Disconnect failed during shutdown for %s: %s", self.config.name, err)
+        if not self.is_standalone_extension and self._runtime is not None:
+            try:
+                await self._runtime.async_call("disconnect", {"entry_id": self.entry_id}, timeout=5.0)
+            except Exception as err:
+                _LOGGER.debug("Disconnect failed during shutdown for %s: %s", self.config.name, err)
 
     # ------------------------------------------------------------------
     # Event handling (pushed from isolated worker)

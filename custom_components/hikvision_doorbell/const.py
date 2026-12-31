@@ -42,9 +42,26 @@ CONF_ALARM_STATE_POLL = "alarm_state_poll"
 CONF_SDK_LOG_LEVEL = "sdk_log_level"
 CONF_REGISTER_INDOOR_EXTENSION = "register_indoor_extension"
 CONF_EXTENSION_REREGISTER_INTERVAL = "extension_reregister_interval"
+CONF_ENTRY_TYPE = "entry_type"
+CONF_SIP_SERVER_PORT = "sip_server_port"
+CONF_REG_NUMBER = "reg_number"
+CONF_EXTENSION_SERIAL = "serial_number"
+
+ENTRY_TYPE_DEVICE = "device"
+ENTRY_TYPE_VIRTUAL_INDOOR = "virtual_indoor"
+
+VIRTUAL_INDOOR_PLATFORMS: list[Platform] = [
+    Platform.SENSOR,
+    Platform.BINARY_SENSOR,
+    Platform.BUTTON,
+    Platform.EVENT,
+]
 
 # Defaults (identical to addon)
 DEFAULT_PORT = 8000
+DEFAULT_SIP_SERVER_PORT = 5065
+DEFAULT_REG_NUMBER = "10000000005"
+DEFAULT_EXTENSION_SERIAL = "Q12345678"
 DEFAULT_SNAPSHOT = True
 DEFAULT_EVENT_SNAPSHOT = True
 DEFAULT_PRIVACY_MODE = False
