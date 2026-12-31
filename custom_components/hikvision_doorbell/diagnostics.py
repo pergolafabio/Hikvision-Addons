@@ -8,11 +8,13 @@ from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.core import HomeAssistant
 
 from . import HikvisionConfigEntry
-from .const import CONF_PASSWORD, CONF_USERNAME
+from .const import CONF_HTTP_PASSWORD, CONF_HTTP_USERNAME, CONF_PASSWORD, CONF_USERNAME
 
 TO_REDACT = {
     CONF_USERNAME,
     CONF_PASSWORD,
+    CONF_HTTP_USERNAME,
+    CONF_HTTP_PASSWORD,
     "regPassword",
     "passWord",
     "badges",

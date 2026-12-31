@@ -61,7 +61,7 @@ If your device **does not push ring events** over the SDK/ISAPI (for example apa
 Go to **Settings → Devices & Services → Add Integration → Hikvision Doorbell** (or **Add Device**) and choose:
 
 - **Add Virtual Indoor Extension (SIP, on primary indoor)** — registers on your **primary indoor station** (prefilled with `10000000005` / `Q12345678`, port `5065`). Register the extension manually in iVMS-4200 first on newer panels.
-- **Add Virtual Indoor Station (SIP, on outdoor station)** — registers directly on your **outdoor station** (prefilled with `10010110001` / `J11222333`, port `5065`; use `10010110002` if a first primary indoor station already exists). Register it manually in iVMS-4200 first.
+- **Add Virtual Indoor Station (SIP, on outdoor station)** — registers directly on your **outdoor station** (prefilled with `10010110001` / `J11222333`, port `5065`; use `10010110002` if a first primary indoor station already exists). Either register it manually in iVMS-4200 first, **or** check **Auto-register on outdoor station via HTTP ISAPI (port 80)** to let Home Assistant automatically create and clean up the channel over HTTP port `80` with **no SDK and no iVMS-4200 required** (automatically falling back to the next free room like `10010110002` if Room 1 is already occupied).
 
 ### Virtual Indoor Device Entities
 

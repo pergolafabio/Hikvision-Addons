@@ -14,6 +14,9 @@ import socket
 from typing import TYPE_CHECKING, Any, Optional
 import xml.etree.ElementTree as ET
 
+import requests
+from requests.auth import HTTPDigestAuth
+
 from homeassistant.exceptions import HomeAssistantError
 
 from .const import RING_RESET_SECONDS
@@ -222,9 +225,25 @@ def parse_outdoor_iot_channels(raw_json: str) -> list[dict[str, Any]]:
     return [item for item in items if isinstance(item, dict) and item.get("channel") is not None]
 
 
+def parse_outdoor_reg_number(reg_number: str) -> tuple[int, int, int, int, int]:
+    """Parse 11-digit primary indoor SIP number into (period, building, unit, floor, room)."""
+    raw = (reg_number or "").strip()
+    if len(raw) == 11 and raw.isdigit():
+        period = max(1, int(raw[0]))
+        building = max(1, int(raw[1:4]))
+        unit = max(1, int(raw[4:6]))
+        floor = max(1, int(raw[6]))
+        room = max(1, int(raw[7:11]))
+        return period, building, unit, floor, room
+    return 1, 1, 1, 1, 1
+
+
 def select_outdoor_room(
     existing: list[dict[str, Any]],
     own_serial: str,
+    *,
+    preferred_floor: int = 1,
+    preferred_room: int = 1,
 ) -> tuple[int, int, Optional[int]]:
     """Pick (floor_number, room_number, existing_channel_or_none) for an outdoor station."""
     used_rooms: set[tuple[int, int]] = set()
@@ -244,9 +263,12 @@ def select_outdoor_room(
             return floor, room, ch
         used_rooms.add((floor, room))
 
+    if (preferred_floor, preferred_room) not in used_rooms:
+        return preferred_floor, preferred_room, None
+
     for room_candidate in range(1, 100):
-        if (1, room_candidate) not in used_rooms:
-            return 1, room_candidate, None
+        if (preferred_floor, room_candidate) not in used_rooms:
+            return preferred_floor, room_candidate, None
     raise RuntimeError("No free indoor room number available on outdoor station")
 
 
@@ -255,6 +277,74 @@ def build_outdoor_reg_number(
 ) -> str:
     """Build primary indoor SIP regNumber (e.g. 10010110001, 10010110002)."""
     return f"{period}{building:03d}{unit:02d}{floor}{room:04d}"
+
+
+def _sync_http_isapi(
+    host: str,
+    http_port: int,
+    username: str,
+    password: str,
+    method: str,
+    url: str,
+    body: str = "",
+    timeout: float = 8.0,
+) -> str:
+    """Call an outdoor station ISAPI endpoint directly over HTTP port 80 with Digest Auth."""
+    full_url = f"http://{host}:{http_port}{url}"
+    headers = {"Content-Type": "application/json"} if body else {}
+    resp = requests.request(
+        method.upper(),
+        full_url,
+        data=body.encode("utf-8") if body else None,
+        headers=headers,
+        auth=HTTPDigestAuth(username, password),
+        timeout=timeout,
+    )
+    if resp.status_code == 401:
+        raise PermissionError(f"HTTP ISAPI authentication failed on {host}:{http_port}")
+    if resp.status_code >= 400:
+        raise RuntimeError(
+            f"HTTP ISAPI {method} {url} failed ({resp.status_code}): {resp.text[:200]}"
+        )
+    return resp.text
+
+
+async def async_test_outdoor_http_isapi(
+    loop: asyncio.AbstractEventLoop,
+    host: str,
+    http_port: int,
+    username: str,
+    password: str,
+) -> tuple[bool, str]:
+    """Validate outdoor station HTTP ISAPI credentials via searchTask (read-only)."""
+    search_body = json.dumps(
+        {
+            "SearchTaskCond": {
+                "searchID": "1",
+                "maxResults": 20,
+                "searchResultPosition": 0,
+                "unitType": "",
+                "filterType": "all",
+            }
+        }
+    )
+    try:
+        await loop.run_in_executor(
+            None,
+            _sync_http_isapi,
+            host,
+            http_port,
+            username,
+            password,
+            "POST",
+            "/ISAPI/System/IOT/channels/status/searchTask?format=json",
+            search_body,
+        )
+        return True, "ok"
+    except PermissionError:
+        return False, "invalid_auth"
+    except Exception:
+        return False, "cannot_connect"
 
 
 def select_extension_channel(
@@ -548,11 +638,19 @@ class IndoorExtensionManager:
         reg_number: Optional[str] = None,
         serial_number: Optional[str] = None,
         sip_password: Optional[str] = None,
+        http_auto_provision: bool = False,
+        http_port: int = 80,
+        http_username: str = "admin",
+        http_password: str = "",
     ) -> None:
         self._hub = hub
         self._standalone = standalone
         self._target_mode = target_mode  # "indoor_extension" | "outdoor_station"
         self._sip_server_port = int(sip_server_port)
+        self._http_auto_provision = bool(http_auto_provision and target_mode == "outdoor_station")
+        self._http_port = int(http_port)
+        self._http_username = http_username
+        self._http_password = http_password
         self._reregister_minutes = max(1, min(60, int(reregister_interval_minutes)))
         self.reregister_interval: int = self._reregister_minutes * 60
         self.expires_seconds: int = max(self.reregister_interval * 2, 600)
@@ -564,6 +662,7 @@ class IndoorExtensionManager:
         self.supported: bool = standalone
         self.channel: Optional[int] = None
         self.reg_number: str = (reg_number or "").strip()
+        self._preferred_reg_number: str = self.reg_number
         self.local_ip: str = ""
         self.sip_port: int = 0
         self.connected: bool = False
@@ -589,14 +688,34 @@ class IndoorExtensionManager:
         self._last_error_logged: Optional[str] = None
 
     @property
+    def _can_provision(self) -> bool:
+        return (not self._standalone) or self._http_auto_provision
+
+    async def _async_call_isapi(self, method: str, url: str, body: str = "") -> str:
+        """Call ISAPI either over HTTP port 80 (standalone outdoor HTTP mode) or via SDK hub."""
+        if self._http_auto_provision:
+            return await self._hub.hass.async_add_executor_job(
+                _sync_http_isapi,
+                self._hub.config.ip,
+                self._http_port,
+                self._http_username,
+                self._http_password,
+                method,
+                url,
+                body,
+            )
+        return await self._hub.async_isapi(method, url, body)
+
+    @property
     def status_attributes(self) -> dict[str, Any]:
         """Diagnostic attributes for registration/connectivity sensors (never exposes password)."""
         if self._standalone:
-            mode = (
-                "standalone_virtual_indoor_station"
-                if self._target_mode == "outdoor_station"
-                else "standalone_sip_extension"
-            )
+            if self._http_auto_provision:
+                mode = "standalone_http_isapi_sip_station"
+            elif self._target_mode == "outdoor_station":
+                mode = "standalone_virtual_indoor_station"
+            else:
+                mode = "standalone_sip_extension"
         else:
             mode = (
                 "outdoor_isapi_sip_station"
@@ -667,7 +786,7 @@ class IndoorExtensionManager:
         """Start SIP virtual indoor extension (standalone SIP or ISAPI-provisioned)."""
         self._stopping = False
         try:
-            if self._standalone:
+            if self._standalone and not self._http_auto_provision:
                 self.supported = True
                 self.local_ip = await self._hub.hass.async_add_executor_job(
                     detect_local_ip, self._hub.config.ip, self._sip_server_port
@@ -828,12 +947,18 @@ class IndoorExtensionManager:
                 }
             }
         )
-        raw_channels = await self._hub.async_isapi(
+        raw_channels = await self._async_call_isapi(
             "POST", "/ISAPI/System/IOT/channels/status/searchTask?format=json", search_body
         )
         existing = parse_outdoor_iot_channels(raw_channels)
+        period, building, unit, pref_floor, pref_room = parse_outdoor_reg_number(
+            self._preferred_reg_number
+        )
         floor_number, room_number, reused_channel = select_outdoor_room(
-            existing, self.serial_number
+            existing,
+            self.serial_number,
+            preferred_floor=pref_floor,
+            preferred_room=pref_room,
         )
         local_ip = await self._hub.hass.async_add_executor_job(
             detect_local_ip, self._hub.config.ip, self._sip_server_port
@@ -848,7 +973,7 @@ class IndoorExtensionManager:
                 self.serial_number,
             )
             try:
-                await self._hub.async_isapi(
+                await self._async_call_isapi(
                     "DELETE", f"/ISAPI/System/IOT/channels/{reused_channel}?format=json"
                 )
             except Exception as err:
@@ -867,9 +992,9 @@ class IndoorExtensionManager:
                     "regPassword": self._sip_password,
                     "ipAddress": local_ip,
                     "portNo": 8000,
-                    "periodNumber": 1,
-                    "buildingNumber": 1,
-                    "unitNumber": 1,
+                    "periodNumber": period,
+                    "buildingNumber": building,
+                    "unitNumber": unit,
                     "floorNumber": floor_number,
                     "roomNumber": room_number,
                     "unitType": "indoor",
@@ -888,7 +1013,7 @@ class IndoorExtensionManager:
                 }
             }
         )
-        raw_post = await self._hub.async_isapi(
+        raw_post = await self._async_call_isapi(
             "POST", "/ISAPI/System/IOT/channels?format=json", payload
         )
         channel: Optional[int] = None
@@ -901,7 +1026,7 @@ class IndoorExtensionManager:
             pass
 
         if channel is None:
-            raw_after = await self._hub.async_isapi(
+            raw_after = await self._async_call_isapi(
                 "POST", "/ISAPI/System/IOT/channels/status/searchTask?format=json", search_body
             )
             for item in parse_outdoor_iot_channels(raw_after):
@@ -910,7 +1035,7 @@ class IndoorExtensionManager:
                     channel = int(item["channel"])
                     break
 
-        reg_number = build_outdoor_reg_number(1, 1, 1, floor_number, room_number)
+        reg_number = build_outdoor_reg_number(period, building, unit, floor_number, room_number)
         self.channel = channel
         self.reg_number = reg_number
         self.local_ip = local_ip
@@ -975,7 +1100,7 @@ class IndoorExtensionManager:
             else:
                 wait_seconds = retry_delay
                 retry_delay = min(retry_delay * 2, 60)
-                if not self._standalone and self.registration_status == "auth_failed" and self.supported:
+                if self._can_provision and self.registration_status == "auth_failed" and self.supported:
                     # Panel may have rebooted or dropped channel; re-provision before next retry
                     try:
                         await self._async_provision_current_target()
@@ -1007,7 +1132,7 @@ class IndoorExtensionManager:
             raise HomeAssistantError(
                 f"Virtual indoor extension is not supported on {self._hub.config.name}"
             )
-        if not self._standalone and not self._provisioned:
+        if self._can_provision and not self._provisioned:
             await self._async_provision_current_target()
         if self._standalone and not self.local_ip:
             self.local_ip = await self._hub.hass.async_add_executor_job(
@@ -1015,7 +1140,7 @@ class IndoorExtensionManager:
             )
         await self._async_bind_sip_socket()
         ok = await self._async_perform_register(expires=self.expires_seconds)
-        if not ok and not self._standalone and self.registration_status == "auth_failed":
+        if not ok and self._can_provision and self.registration_status == "auth_failed":
             await self._async_provision_current_target()
             ok = await self._async_perform_register(expires=self.expires_seconds)
         if not ok:
@@ -1067,7 +1192,7 @@ class IndoorExtensionManager:
             self._provisioned = False
             try:
                 await asyncio.wait_for(
-                    self._hub.async_isapi(
+                    self._async_call_isapi(
                         "DELETE", f"/ISAPI/System/IOT/channels/{ch}?format=json"
                     ),
                     timeout=5.0,

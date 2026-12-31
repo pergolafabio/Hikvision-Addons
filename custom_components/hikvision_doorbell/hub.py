@@ -707,6 +707,10 @@ class DoorbellHub:
         sip_password: str,
         reregister_minutes: int,
         target_mode: str = "indoor_extension",
+        http_auto_provision: bool = False,
+        http_port: int = 80,
+        http_username: str = "admin",
+        http_password: str = "",
     ) -> None:
         """Start a standalone SIP-only virtual indoor extension or station (no SDK)."""
         if self.indoor_extension is not None:
@@ -720,6 +724,10 @@ class DoorbellHub:
             reg_number=reg_number,
             serial_number=serial_number,
             sip_password=sip_password,
+            http_auto_provision=http_auto_provision,
+            http_port=http_port,
+            http_username=http_username,
+            http_password=http_password,
         )
         await self.indoor_extension.async_start()
 

@@ -36,7 +36,7 @@
       },
       "virtual_indoor_station": {
         "title": "Add Virtual Indoor Station (SIP)",
-        "description": "Register Home Assistant as a standalone primary indoor station directly on your outdoor station (no SDK required; UDP port 5060 must be free). Register the indoor station manually in iVMS-4200 first (or enable the checkbox on your outdoor station for automatic ISAPI setup).",
+        "description": "Register Home Assistant as a standalone primary indoor station directly on your outdoor station (no SDK required; UDP port 5060 must be free). Either register the indoor station manually in iVMS-4200 first, or check auto-register below to create it automatically over the outdoor station's HTTP port 80.",
         "data": {
           "name": "Device name",
           "ip": "Outdoor station IP address",
@@ -44,7 +44,17 @@
           "reg_number": "Primary indoor SIP number (e.g. 10010110001)",
           "serial_number": "Virtual indoor serial number (e.g. J11222333)",
           "password": "SIP registration password",
+          "auto_provision_http": "Auto-register on outdoor station via HTTP ISAPI (port 80, no iVMS-4200 needed)",
           "extension_reregister_interval": "Re-register interval (minutes)"
+        }
+      },
+      "virtual_indoor_station_http": {
+        "title": "Outdoor Station HTTP ISAPI Credentials",
+        "description": "Enter your outdoor station's admin credentials (HTTP port 80) so Home Assistant can automatically register and clean up the virtual indoor station channel via ISAPI.",
+        "data": {
+          "http_port": "Outdoor station HTTP port",
+          "http_username": "Outdoor station admin username",
+          "http_password": "Outdoor station admin password"
         }
       },
       "reconfigure": {
@@ -58,7 +68,8 @@
           "password": "Password",
           "sip_server_port": "SIP port",
           "reg_number": "SIP number",
-          "serial_number": "Serial number"
+          "serial_number": "Serial number",
+          "auto_provision_http": "Auto-register on outdoor station via HTTP ISAPI (port 80)"
         }
       }
     },

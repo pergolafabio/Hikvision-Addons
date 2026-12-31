@@ -1,5 +1,12 @@
 # Changelog (Custom Component)
 
+## 2026.12.6-beta.4 - 2026-12-31
+
+### Added
+
+- Added **Auto-register on outdoor station via HTTP ISAPI (port 80, no iVMS-4200 needed)** checkbox to the standalone **Add Virtual Indoor Station (SIP, on outdoor station)** flow (followed by an HTTP port 80 admin credentials step) — automatically creates the IOT channel over HTTP Digest Auth (picking the next free room such as `10010110002` if `10010110001` is already occupied), registers over SIP, and deletes the channel cleanly on unload with zero HCNetSDK dependency
+- Redacted `http_username` and `http_password` in Diagnostics
+
 ## 2026.12.6-beta.3 - 2026-12-31
 
 ### Added

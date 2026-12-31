@@ -18,12 +18,16 @@ from homeassistant.helpers import device_registry as dr
 
 from .const import (
     CONF_ALARM_STATE_POLL,
+    CONF_AUTO_PROVISION_HTTP,
     CONF_CALL_STATE_POLL,
     CONF_ENTRY_TYPE,
     CONF_EVENT_SNAPSHOT,
     CONF_EXTENSION_REREGISTER_INTERVAL,
     CONF_EXTENSION_SERIAL,
     CONF_HOST,
+    CONF_HTTP_PASSWORD,
+    CONF_HTTP_PORT,
+    CONF_HTTP_USERNAME,
     CONF_NAME,
     CONF_ONLINE_SENSOR,
     CONF_OUTPUT_RELAYS,
@@ -40,9 +44,11 @@ from .const import (
     CONF_SNAPSHOT,
     CONF_USERNAME,
     DEFAULT_ALARM_STATE_POLL,
+    DEFAULT_AUTO_PROVISION_HTTP,
     DEFAULT_EVENT_SNAPSHOT,
     DEFAULT_EXTENSION_REREGISTER_INTERVAL,
     DEFAULT_EXTENSION_SERIAL,
+    DEFAULT_HTTP_PORT,
     DEFAULT_ONLINE_SENSOR,
     DEFAULT_PORT,
     DEFAULT_PRIVACY_MODE,
@@ -496,6 +502,12 @@ async def _async_setup_standalone_virtual_indoor(
         sip_password=cfg.password,
         reregister_minutes=rereg_min,
         target_mode="outdoor_station" if is_station else "indoor_extension",
+        http_auto_provision=bool(
+            is_station and data.get(CONF_AUTO_PROVISION_HTTP, DEFAULT_AUTO_PROVISION_HTTP)
+        ),
+        http_port=int(data.get(CONF_HTTP_PORT, DEFAULT_HTTP_PORT)),
+        http_username=str(data.get(CONF_HTTP_USERNAME, "admin")),
+        http_password=str(data.get(CONF_HTTP_PASSWORD, "")),
     )
 
     entry.runtime_data = hub
