@@ -58,7 +58,9 @@ If your device **does not push ring events** over the SDK/ISAPI (for example apa
 #### Option B: Standalone Virtual Indoor Extension (SIP only, no SDK)
 
 1. Go to **Settings → Devices & Services → Add Integration → Hikvision Doorbell** (or **Add Device**) and choose **Add Virtual Indoor Extension (SIP)**.
-2. Enter your primary indoor station IP, SIP port (`5065`), extension/SIP number (e.g. `10000000005`), serial number (e.g. `Q12345678`), and SIP registration password (configured in iVMS-4200 or panel Extension Settings).
+2. Enter your primary indoor station (or outdoor station) IP, SIP port (`5065`), extension/SIP number, serial number (e.g. `Q12345678`), and SIP registration password:
+   - **As an extension on a primary indoor station:** use an extension SIP number such as `10000000005` (configured in iVMS-4200 or panel Extension Settings).
+   - **As a primary indoor station directly on an outdoor station:** use a primary indoor SIP number such as `10010110001` (first primary indoor) or `10010110002` (second primary indoor), registered manually in iVMS-4200 first.
 3. Runs pure Python SIP with **no HCNetSDK connection** required.
 
 ### Linked `<name> Indoor Extension` Device Entities
@@ -70,8 +72,8 @@ If your device **does not push ring events** over the SDK/ISAPI (for example apa
 
 ### Requirements
 
-- Must be enabled on a **primary indoor station** (not an indoor extension).
-- **UDP port `5060`** must be free on the Home Assistant host — Hikvision indoor panels hardcode sending incoming SIP `INVITE` packets to port `5060` (so this cannot run simultaneously with Asterisk or another SIP server bound to UDP `5060` on the same host).
+- **Option A (automatic ISAPI provisioning)** must be enabled on a **primary indoor station** (not an indoor extension). **Option B (standalone SIP)** can register against either a primary indoor station or directly against an outdoor station.
+- **UDP port `5060`** must be free on the Home Assistant host — Hikvision intercom panels hardcode sending incoming SIP `INVITE` packets to port `5060` (so this cannot run simultaneously with Asterisk or another SIP server bound to UDP `5060` on the same host).
 
 ## Alpine / Home Assistant OS Support
 
