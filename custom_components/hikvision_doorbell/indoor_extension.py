@@ -693,6 +693,83 @@ class _ActiveSIPCall:
         }
 
 
+def _fill_via_rport(via: str, port: int) -> str:
+    """Populate RFC 3581 ;rport=<src_port> parameter on an echoed Via header."""
+    if not via:
+        return via
+    return re.sub(r"(?i);\s*rport(?![=\w])", f";rport={port}", via, count=1)
+
+
+def _build_sip_message_response_body(
+    req_body: str,
+    *,
+    serial_number: str,
+    local_ip: str,
+    reg_number: str,
+) -> Optional[str]:
+    """Build Hikvision <sipMsg> Success XML body for incoming /SIP/Control/* MESSAGE requests."""
+    if not req_body or "<sipMsg" not in req_body:
+        return None
+    uri_m = re.search(r"<uri>\s*([^<\s]+)\s*</uri>", req_body)
+    if not uri_m:
+        return None
+    uri = uri_m.group(1).strip()
+    if not uri.startswith("/SIP/Control/"):
+        return None
+    msg_id_m = re.search(r"<msgId>\s*([^<\s]+)\s*</msgId>", req_body)
+    msg_id = msg_id_m.group(1).strip() if msg_id_m else "00000000"
+    resp_uri = "/SIP/Response/" + uri[len("/SIP/Control/"):]
+    return (
+        "<sipMsg>\r\n"
+        "<header>\r\n"
+        "<version>V2.0.0</version>\r\n"
+        f"<msgId>{msg_id}</msgId>\r\n"
+        "<encrypt>false</encrypt>\r\n"
+        f"<uri>{resp_uri}</uri>\r\n"
+        "<from>\r\n"
+        f"<deviceSN>{serial_number}</deviceSN>\r\n"
+        f"<ipAddr>{local_ip}</ipAddr>\r\n"
+        f"<phoneNo>{reg_number}</phoneNo>\r\n"
+        "</from>\r\n"
+        "</header>\r\n"
+        "<body><Result>Success</Result>\r\n"
+        "<errorCode>1</errorCode>\r\n"
+        "<errorMsg>success</errorMsg>\r\n"
+        "</body>\r\n"
+        "</sipMsg>\r\n"
+    )
+
+
+def _build_reg_xml_body(
+    *,
+    serial_number: str,
+    mac_address: str,
+    display_name: str,
+    reg_number: str,
+    is_outdoor_station: bool,
+) -> str:
+    """Build Hikvision <regXML> body (uses <floorNum> for outdoor stations, <regDevName> for extensions)."""
+    if is_outdoor_station:
+        _, _, _, floor_num, _ = parse_outdoor_reg_number(reg_number)
+        return (
+            "<regXML>\r\n"
+            "<version>V2.0.0</version>\r\n"
+            f"<floorNum>{floor_num}</floorNum>\r\n"
+            f"<regDevSerial>{serial_number}</regDevSerial>\r\n"
+            f"<regDevMacAddr>{mac_address}</regDevMacAddr>\r\n"
+            "</regXML>"
+        )
+    safe_name = re.sub(r"[<>&\"']", "", display_name)[:24] or "HomeAssistant"
+    return (
+        "<regXML>\r\n"
+        "<version>V2.0.0</version>\r\n"
+        f"<regDevName>{safe_name}</regDevName>\r\n"
+        f"<regDevSerial>{serial_number}</regDevSerial>\r\n"
+        f"<regDevMacAddr>{mac_address}</regDevMacAddr>\r\n"
+        "</regXML>"
+    )
+
+
 class _SIPDatagramProtocol(asyncio.DatagramProtocol):
     """Asyncio UDP datagram protocol bridging packets to IndoorExtensionManager."""
 
@@ -724,6 +801,7 @@ class _SIPProbeProtocol(asyncio.DatagramProtocol):
         local_ip: str,
         mac_address: str,
         result_future: asyncio.Future[tuple[bool, str]],
+        is_outdoor_station: bool = False,
     ) -> None:
         self._host = host
         self._server_port = server_port
@@ -733,6 +811,7 @@ class _SIPProbeProtocol(asyncio.DatagramProtocol):
         self._display_name = re.sub(r"[<>&\"']", "", display_name)[:24] or "HomeAssistant"
         self._local_ip = local_ip
         self._mac_address = mac_address
+        self._is_outdoor_station = is_outdoor_station
         self._future = result_future
         self.transport: Optional[asyncio.DatagramTransport] = None
         self._local_port = 0
@@ -766,13 +845,12 @@ class _SIPProbeProtocol(asyncio.DatagramProtocol):
         pkt.set_header("User-Agent", SIP_USER_AGENT)
         if auth_header:
             pkt.set_header("Authorization", auth_header)
-        pkt.body = (
-            "<regXML>\r\n"
-            "<version>V2.0.0</version>\r\n"
-            f"<regDevName>{self._display_name}</regDevName>\r\n"
-            f"<regDevSerial>{self._serial_number}</regDevSerial>\r\n"
-            f"<regDevMacAddr>{self._mac_address}</regDevMacAddr>\r\n"
-            "</regXML>"
+        pkt.body = _build_reg_xml_body(
+            serial_number=self._serial_number,
+            mac_address=self._mac_address,
+            display_name=self._display_name,
+            reg_number=self._reg_number,
+            is_outdoor_station=self._is_outdoor_station,
         )
         return pkt.to_bytes()
 
@@ -831,8 +909,9 @@ async def async_test_sip_registration(
     password: str,
     display_name: str = "HomeAssistant",
     timeout: float = 5.0,
+    is_outdoor_station: bool = False,
 ) -> tuple[bool, str]:
-    """Validate SIP extension credentials against a primary indoor panel (ephemeral UDP port)."""
+    """Validate SIP extension credentials against a primary indoor panel or outdoor station."""
     try:
         local_ip = await loop.run_in_executor(None, detect_local_ip, host, server_port)
     except OSError:
@@ -851,6 +930,7 @@ async def async_test_sip_registration(
             local_ip=local_ip,
             mac_address=mac,
             result_future=fut,
+            is_outdoor_station=is_outdoor_station,
         ),
         local_addr=("0.0.0.0", 0),
     )
@@ -1520,14 +1600,12 @@ class IndoorExtensionManager:
     # ------------------------------------------------------------------
 
     def _build_reg_xml(self) -> str:
-        safe_name = re.sub(r"[<>&\"']", "", f"HA-{self._hub.config.name}")[:24] or "HomeAssistant"
-        return (
-            "<regXML>\r\n"
-            "<version>V2.0.0</version>\r\n"
-            f"<regDevName>{safe_name}</regDevName>\r\n"
-            f"<regDevSerial>{self.serial_number}</regDevSerial>\r\n"
-            f"<regDevMacAddr>{self._mac_address}</regDevMacAddr>\r\n"
-            "</regXML>"
+        return _build_reg_xml_body(
+            serial_number=self.serial_number,
+            mac_address=self._mac_address,
+            display_name=f"HA-{self._hub.config.name}",
+            reg_number=self.reg_number,
+            is_outdoor_station=self._target_mode == "outdoor_station",
         )
 
     def _build_register_packet(
@@ -1730,11 +1808,25 @@ class IndoorExtensionManager:
             if ";tag=" not in to_hdr.lower():
                 tag = "".join(random.choice("0123456789abcdef") for _ in range(12))
                 to_hdr = f"{to_hdr};tag={tag}"
+            resp_body = ""
+            resp_ct: Optional[str] = None
+            if method == "MESSAGE":
+                xml_resp = _build_sip_message_response_body(
+                    pkt.body,
+                    serial_number=self.serial_number,
+                    local_ip=self.local_ip,
+                    reg_number=self.reg_number,
+                )
+                if xml_resp:
+                    resp_body = xml_resp
+                    resp_ct = "text/xml"
             self._send_simple_response(
                 pkt,
                 addr,
                 "SIP/2.0 200 OK",
                 to_header=to_hdr,
+                body=resp_body,
+                content_type=resp_ct,
                 include_contact=False,
                 include_allow=True,
             )
@@ -1759,8 +1851,8 @@ class IndoorExtensionManager:
         include_allow: bool = False,
     ) -> None:
         reply = SIPPacket(start_line=status_line)
-        for via in req.get_all_headers("Via"):
-            reply.set_header("Via", via)
+        for idx, via in enumerate(req.get_all_headers("Via")):
+            reply.set_header("Via", _fill_via_rport(via, addr[1]) if idx == 0 else via)
         for rr in req.get_all_headers("Record-Route"):
             reply.set_header("Record-Route", rr)
         reply.set_header("From", req.get_header("From"))
@@ -1909,8 +2001,10 @@ class IndoorExtensionManager:
         # 487 Request Terminated for the original INVITE (RFC 3261)
         if call is not None:
             resp487 = SIPPacket(start_line="SIP/2.0 487 Request Terminated")
-            for via in call.via_headers:
-                resp487.set_header("Via", via)
+            for idx, via in enumerate(call.via_headers):
+                resp487.set_header(
+                    "Via", _fill_via_rport(via, call.remote_addr[1]) if idx == 0 else via
+                )
             resp487.set_header("From", call.from_header)
             resp487.set_header("To", call.to_header)
             resp487.set_header("Call-ID", call.call_id)
@@ -2016,8 +2110,10 @@ class IndoorExtensionManager:
         sdp: str = "",
     ) -> None:
         reply = SIPPacket(start_line=status_line)
-        for via in call.via_headers:
-            reply.set_header("Via", via)
+        for idx, via in enumerate(call.via_headers):
+            reply.set_header(
+                "Via", _fill_via_rport(via, call.remote_addr[1]) if idx == 0 else via
+            )
         for rr in call.record_routes:
             reply.set_header("Record-Route", rr)
         reply.set_header("From", call.from_header)

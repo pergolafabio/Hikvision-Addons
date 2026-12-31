@@ -1,5 +1,13 @@
 # Changelog (Custom Component)
 
+## 2026.12.6-beta.6 - 2026-12-31
+
+### Improved
+
+- Reply to incoming Hikvision SIP `MESSAGE` `/SIP/Control/ExIndoorInfo` (and `/SIP/Control/*`) requests with a proper `Content-Type: text/xml` `<sipMsg>` `<uri>/SIP/Response/ExIndoorInfo</uri>` + echoed `<msgId>` + `<Result>Success</Result>` body, matching real Hikvision indoor extensions
+- Populate RFC 3581 `;rport=<src_port>` on echoed top `Via` headers in all SIP responses
+- Send `<floorNum>` (derived from the room SIP number) in `<regXML>` when registering directly on an outdoor station (`outdoor_station` mode), matching real Hikvision primary indoor panels
+
 ## 2026.12.6-beta.5 - 2026-12-31
 
 ### Added

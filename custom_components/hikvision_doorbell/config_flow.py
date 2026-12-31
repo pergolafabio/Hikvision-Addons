@@ -282,8 +282,10 @@ class HikvisionDoorbellConfigFlow(ConfigFlow, domain=DOMAIN):
         res = await runtime.async_call("probe", {"config": asdict(cfg)})
         return str(res["serial_number"])
 
-    async def _async_validate_virtual_indoor(self, user_input: dict[str, Any]) -> tuple[bool, str]:
-        """Validate standalone SIP extension registration against primary indoor panel."""
+    async def _async_validate_virtual_indoor(
+        self, user_input: dict[str, Any], *, is_outdoor_station: bool = False
+    ) -> tuple[bool, str]:
+        """Validate standalone SIP registration against a primary indoor panel or outdoor station."""
         return await async_test_sip_registration(
             loop=self.hass.loop,
             host=str(user_input[CONF_HOST]).strip(),
@@ -292,6 +294,7 @@ class HikvisionDoorbellConfigFlow(ConfigFlow, domain=DOMAIN):
             serial_number=str(user_input[CONF_EXTENSION_SERIAL]).strip(),
             password=str(user_input[CONF_PASSWORD]),
             display_name=str(user_input[CONF_NAME]),
+            is_outdoor_station=is_outdoor_station,
         )
 
     async def async_step_user(
@@ -442,7 +445,9 @@ class HikvisionDoorbellConfigFlow(ConfigFlow, domain=DOMAIN):
                 return await self.async_step_virtual_indoor_station_http()
 
             try:
-                ok, reason = await self._async_validate_virtual_indoor(user_input)
+                ok, reason = await self._async_validate_virtual_indoor(
+                    user_input, is_outdoor_station=True
+                )
                 if not ok:
                     errors["base"] = reason
                 else:
@@ -611,7 +616,9 @@ class HikvisionDoorbellConfigFlow(ConfigFlow, domain=DOMAIN):
                 return await self.async_step_virtual_indoor_station_http()
 
             try:
-                ok, reason = await self._async_validate_virtual_indoor(user_input)
+                ok, reason = await self._async_validate_virtual_indoor(
+                    user_input, is_outdoor_station=is_station
+                )
                 if not ok:
                     errors["base"] = reason
                 else:
