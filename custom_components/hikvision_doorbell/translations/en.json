@@ -48,7 +48,10 @@
           "extension_reregister_interval": "Re-register interval (minutes)"
         },
         "data_description": {
-          "auto_provision_http": "Automatically creates the virtual indoor station on your outdoor unit over HTTP (port 80) and picks the next free room if 10010110001 is already taken. You will enter your outdoor station's admin login on the next step. Leave unchecked if you already added it manually in iVMS-4200."
+          "auto_provision_http": "Automatically creates the virtual indoor station on your outdoor unit over HTTP (port 80), generates a SIP password if left blank, and picks the next free room if 10010110001 is already taken. Only Device name and Outdoor station IP are required here; you will enter your outdoor station's admin login on the next step.",
+          "reg_number": "Optional with auto-register (picks the next free room automatically if already in use). Required if registered manually in iVMS-4200.",
+          "serial_number": "Optional with auto-register. Required if registered manually in iVMS-4200.",
+          "password": "Optional with auto-register (leave blank to auto-generate). Required if registered manually in iVMS-4200."
         }
       },
       "virtual_indoor_station_http": {
@@ -82,6 +85,7 @@
     "error": {
       "cannot_connect": "Failed to connect to the device. Check the IP address, port, and network reachability.",
       "invalid_auth": "Authentication failed. Check the SIP number, serial number, and SIP registration password.",
+      "missing_sip_fields": "SIP number, serial number, and SIP registration password are required unless auto-register is enabled.",
       "sdk_error": "Failed to load the Hikvision SDK shared libraries.",
       "unknown": "Unexpected error occurred."
     },

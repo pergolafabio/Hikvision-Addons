@@ -120,24 +120,43 @@ def _build_virtual_indoor_schema(
                 default=defaults.get(CONF_AUTO_PROVISION_HTTP, DEFAULT_AUTO_PROVISION_HTTP),
             )
         ] = bool
-    schema.update(
-        {
-            vol.Required(CONF_NAME, default=defaults.get(CONF_NAME, default_name)): str,
-            vol.Required(CONF_HOST, default=defaults.get(CONF_HOST, "")): str,
-            vol.Optional(
-                CONF_SIP_SERVER_PORT,
-                default=defaults.get(CONF_SIP_SERVER_PORT, DEFAULT_SIP_SERVER_PORT),
-            ): vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
-            vol.Required(
-                CONF_REG_NUMBER, default=defaults.get(CONF_REG_NUMBER, default_reg)
-            ): str,
-            vol.Required(
-                CONF_EXTENSION_SERIAL,
-                default=defaults.get(CONF_EXTENSION_SERIAL, default_serial),
-            ): str,
-            vol.Required(CONF_PASSWORD, default=defaults.get(CONF_PASSWORD, "")): str,
-        }
-    )
+        schema.update(
+            {
+                vol.Required(CONF_NAME, default=defaults.get(CONF_NAME, default_name)): str,
+                vol.Required(CONF_HOST, default=defaults.get(CONF_HOST, "")): str,
+                vol.Optional(
+                    CONF_SIP_SERVER_PORT,
+                    default=defaults.get(CONF_SIP_SERVER_PORT, DEFAULT_SIP_SERVER_PORT),
+                ): vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
+                vol.Optional(
+                    CONF_REG_NUMBER, default=defaults.get(CONF_REG_NUMBER, default_reg)
+                ): str,
+                vol.Optional(
+                    CONF_EXTENSION_SERIAL,
+                    default=defaults.get(CONF_EXTENSION_SERIAL, default_serial),
+                ): str,
+                vol.Optional(CONF_PASSWORD, default=defaults.get(CONF_PASSWORD, "")): str,
+            }
+        )
+    else:
+        schema.update(
+            {
+                vol.Required(CONF_NAME, default=defaults.get(CONF_NAME, default_name)): str,
+                vol.Required(CONF_HOST, default=defaults.get(CONF_HOST, "")): str,
+                vol.Optional(
+                    CONF_SIP_SERVER_PORT,
+                    default=defaults.get(CONF_SIP_SERVER_PORT, DEFAULT_SIP_SERVER_PORT),
+                ): vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
+                vol.Required(
+                    CONF_REG_NUMBER, default=defaults.get(CONF_REG_NUMBER, default_reg)
+                ): str,
+                vol.Required(
+                    CONF_EXTENSION_SERIAL,
+                    default=defaults.get(CONF_EXTENSION_SERIAL, default_serial),
+                ): str,
+                vol.Required(CONF_PASSWORD, default=defaults.get(CONF_PASSWORD, "")): str,
+            }
+        )
     if include_interval:
         schema[
             vol.Optional(
@@ -422,8 +441,9 @@ class HikvisionDoorbellConfigFlow(ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             host = str(user_input[CONF_HOST]).strip()
-            reg_number = str(user_input[CONF_REG_NUMBER]).strip()
-            serial_number = str(user_input[CONF_EXTENSION_SERIAL]).strip()
+            reg_number = str(user_input.get(CONF_REG_NUMBER) or "").strip()
+            serial_number = str(user_input.get(CONF_EXTENSION_SERIAL) or "").strip()
+            sip_password = str(user_input.get(CONF_PASSWORD) or "")
             sip_port = int(user_input.get(CONF_SIP_SERVER_PORT, DEFAULT_SIP_SERVER_PORT))
             rereg_min = int(
                 user_input.get(
@@ -440,45 +460,56 @@ class HikvisionDoorbellConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_NAME: user_input[CONF_NAME],
                     CONF_HOST: host,
                     CONF_SIP_SERVER_PORT: sip_port,
-                    CONF_REG_NUMBER: reg_number,
-                    CONF_EXTENSION_SERIAL: serial_number,
-                    CONF_PASSWORD: user_input[CONF_PASSWORD],
+                    CONF_REG_NUMBER: reg_number or DEFAULT_STATION_REG_NUMBER,
+                    CONF_EXTENSION_SERIAL: serial_number or DEFAULT_STATION_SERIAL,
+                    CONF_PASSWORD: sip_password,
                     CONF_AUTO_PROVISION_HTTP: True,
                 }
                 self._pending_station_rereg_min = rereg_min
                 self._pending_reconfigure_entry = None
                 return await self.async_step_virtual_indoor_station_http()
 
-            try:
-                ok, reason = await self._async_validate_virtual_indoor(
-                    user_input, is_outdoor_station=True
-                )
-                if not ok:
-                    errors["base"] = reason
-                else:
-                    unique_id = f"sip_station_{host}_{reg_number}"
-                    await self.async_set_unique_id(unique_id)
-                    self._abort_if_unique_id_configured()
-
-                    return self.async_create_entry(
-                        title=user_input[CONF_NAME],
-                        data={
-                            CONF_ENTRY_TYPE: ENTRY_TYPE_VIRTUAL_INDOOR_STATION,
-                            CONF_NAME: user_input[CONF_NAME],
-                            CONF_HOST: host,
-                            CONF_SIP_SERVER_PORT: sip_port,
+            if not reg_number or not serial_number or not sip_password:
+                errors["base"] = "missing_sip_fields"
+            else:
+                try:
+                    ok, reason = await self._async_validate_virtual_indoor(
+                        {
+                            **user_input,
                             CONF_REG_NUMBER: reg_number,
                             CONF_EXTENSION_SERIAL: serial_number,
-                            CONF_PASSWORD: user_input[CONF_PASSWORD],
-                            CONF_AUTO_PROVISION_HTTP: False,
+                            CONF_PASSWORD: sip_password,
                         },
-                        options={
-                            CONF_EXTENSION_REREGISTER_INTERVAL: rereg_min,
-                        },
+                        is_outdoor_station=True,
                     )
-            except Exception as err:
-                _LOGGER.exception("Unexpected error during virtual indoor station setup: %s", err)
-                errors["base"] = "unknown"
+                    if not ok:
+                        errors["base"] = reason
+                    else:
+                        unique_id = f"sip_station_{host}_{reg_number}"
+                        await self.async_set_unique_id(unique_id)
+                        self._abort_if_unique_id_configured()
+
+                        return self.async_create_entry(
+                            title=user_input[CONF_NAME],
+                            data={
+                                CONF_ENTRY_TYPE: ENTRY_TYPE_VIRTUAL_INDOOR_STATION,
+                                CONF_NAME: user_input[CONF_NAME],
+                                CONF_HOST: host,
+                                CONF_SIP_SERVER_PORT: sip_port,
+                                CONF_REG_NUMBER: reg_number,
+                                CONF_EXTENSION_SERIAL: serial_number,
+                                CONF_PASSWORD: sip_password,
+                                CONF_AUTO_PROVISION_HTTP: False,
+                            },
+                            options={
+                                CONF_EXTENSION_REREGISTER_INTERVAL: rereg_min,
+                            },
+                        )
+                except Exception as err:
+                    _LOGGER.exception(
+                        "Unexpected error during virtual indoor station setup: %s", err
+                    )
+                    errors["base"] = "unknown"
 
         return self.async_show_form(
             step_id="virtual_indoor_station",
@@ -599,8 +630,9 @@ class HikvisionDoorbellConfigFlow(ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             host = str(user_input[CONF_HOST]).strip()
-            reg_number = str(user_input[CONF_REG_NUMBER]).strip()
-            serial_number = str(user_input[CONF_EXTENSION_SERIAL]).strip()
+            reg_number = str(user_input.get(CONF_REG_NUMBER) or "").strip()
+            serial_number = str(user_input.get(CONF_EXTENSION_SERIAL) or "").strip()
+            sip_password = str(user_input.get(CONF_PASSWORD) or "")
             sip_port = int(user_input.get(CONF_SIP_SERVER_PORT, DEFAULT_SIP_SERVER_PORT))
             auto_http = bool(
                 is_station
@@ -612,40 +644,51 @@ class HikvisionDoorbellConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_NAME: user_input[CONF_NAME],
                     CONF_HOST: host,
                     CONF_SIP_SERVER_PORT: sip_port,
-                    CONF_REG_NUMBER: reg_number,
-                    CONF_EXTENSION_SERIAL: serial_number,
-                    CONF_PASSWORD: user_input[CONF_PASSWORD],
+                    CONF_REG_NUMBER: reg_number or DEFAULT_STATION_REG_NUMBER,
+                    CONF_EXTENSION_SERIAL: serial_number or DEFAULT_STATION_SERIAL,
+                    CONF_PASSWORD: sip_password,
                     CONF_AUTO_PROVISION_HTTP: True,
                 }
                 self._pending_reconfigure_entry = reconfigure_entry
                 return await self.async_step_virtual_indoor_station_http()
 
-            try:
-                ok, reason = await self._async_validate_virtual_indoor(
-                    user_input, is_outdoor_station=is_station
-                )
-                if not ok:
-                    errors["base"] = reason
-                else:
-                    updates: dict[str, Any] = {
-                        CONF_ENTRY_TYPE: entry_type,
-                        CONF_NAME: user_input[CONF_NAME],
-                        CONF_HOST: host,
-                        CONF_SIP_SERVER_PORT: sip_port,
-                        CONF_REG_NUMBER: reg_number,
-                        CONF_EXTENSION_SERIAL: serial_number,
-                        CONF_PASSWORD: user_input[CONF_PASSWORD],
-                    }
-                    if is_station:
-                        updates[CONF_AUTO_PROVISION_HTTP] = False
-                    return self.async_update_reload_and_abort(
-                        reconfigure_entry,
-                        title=user_input[CONF_NAME],
-                        data_updates=updates,
+            if not reg_number or not serial_number or not sip_password:
+                errors["base"] = "missing_sip_fields"
+            else:
+                try:
+                    ok, reason = await self._async_validate_virtual_indoor(
+                        {
+                            **user_input,
+                            CONF_REG_NUMBER: reg_number,
+                            CONF_EXTENSION_SERIAL: serial_number,
+                            CONF_PASSWORD: sip_password,
+                        },
+                        is_outdoor_station=is_station,
                     )
-            except Exception as err:
-                _LOGGER.exception("Unexpected error during virtual indoor reconfigure: %s", err)
-                errors["base"] = "unknown"
+                    if not ok:
+                        errors["base"] = reason
+                    else:
+                        updates: dict[str, Any] = {
+                            CONF_ENTRY_TYPE: entry_type,
+                            CONF_NAME: user_input[CONF_NAME],
+                            CONF_HOST: host,
+                            CONF_SIP_SERVER_PORT: sip_port,
+                            CONF_REG_NUMBER: reg_number,
+                            CONF_EXTENSION_SERIAL: serial_number,
+                            CONF_PASSWORD: sip_password,
+                        }
+                        if is_station:
+                            updates[CONF_AUTO_PROVISION_HTTP] = False
+                        return self.async_update_reload_and_abort(
+                            reconfigure_entry,
+                            title=user_input[CONF_NAME],
+                            data_updates=updates,
+                        )
+                except Exception as err:
+                    _LOGGER.exception(
+                        "Unexpected error during virtual indoor reconfigure: %s", err
+                    )
+                    errors["base"] = "unknown"
 
         return self.async_show_form(
             step_id="reconfigure",

@@ -1,5 +1,12 @@
 # Changelog (Custom Component)
 
+## 2026.12.6-beta.8 - 2026-12-31
+
+### Improved
+
+- Made SIP number, serial number, and SIP registration password **optional** on **Add Virtual Indoor Station (SIP)** when **Auto-register on outdoor station** is checked — only **Device name** and **Outdoor station IP address** are required, and Home Assistant automatically generates a strong SIP registration password (and picks the next free room) during HTTP ISAPI provisioning
+- When **Auto-register** is unchecked (manual iVMS-4200 mode), clearly validates that SIP number, serial number, and SIP registration password are provided
+
 ## 2026.12.6-beta.7 - 2026-12-31
 
 ### Improved

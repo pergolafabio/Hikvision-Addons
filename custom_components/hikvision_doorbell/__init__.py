@@ -498,15 +498,16 @@ async def _async_setup_standalone_virtual_indoor(
     sip_port = int(data.get(CONF_SIP_SERVER_PORT, DEFAULT_SIP_SERVER_PORT))
     default_reg = DEFAULT_STATION_REG_NUMBER if is_station else DEFAULT_REG_NUMBER
     default_serial = DEFAULT_STATION_SERIAL if is_station else DEFAULT_EXTENSION_SERIAL
-    reg_number = str(data.get(CONF_REG_NUMBER, default_reg)).strip()
-    ext_serial = str(data.get(CONF_EXTENSION_SERIAL, default_serial)).strip()
+    reg_number = str(data.get(CONF_REG_NUMBER) or default_reg).strip() or default_reg
+    ext_serial = str(data.get(CONF_EXTENSION_SERIAL) or default_serial).strip() or default_serial
+    sip_password = str(data.get(CONF_PASSWORD) or "")
 
     cfg = DoorbellConfig(
         name=data[CONF_NAME],
         ip=data[CONF_HOST],
         port=sip_port,
         username=reg_number,
-        password=data[CONF_PASSWORD],
+        password=sip_password,
         register_indoor_extension=not is_station,
         register_virtual_indoor=is_station,
         extension_reregister_interval=rereg_min,
@@ -534,8 +535,8 @@ async def _async_setup_standalone_virtual_indoor(
     await hub.async_setup_standalone_extension(
         sip_server_port=sip_port,
         reg_number=reg_number,
-        serial_number=ext_serial,
-        sip_password=cfg.password,
+        serial_number=ext_serial or None,
+        sip_password=cfg.password or None,
         reregister_minutes=rereg_min,
         target_mode="outdoor_station" if is_station else "indoor_extension",
         http_auto_provision=bool(

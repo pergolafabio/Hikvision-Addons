@@ -976,7 +976,7 @@ class IndoorExtensionManager:
         derived_serial, derived_mac, derived_password = derive_extension_identity(hub.entry_id)
         self.serial_number: str = (serial_number or derived_serial).strip()
         self._mac_address: str = derived_mac
-        self._sip_password: str = sip_password if sip_password is not None else derived_password
+        self._sip_password: str = sip_password if sip_password else derived_password
         self.supported: bool = standalone
         self.channel: Optional[int] = None
         self.reg_number: str = (reg_number or "").strip()
