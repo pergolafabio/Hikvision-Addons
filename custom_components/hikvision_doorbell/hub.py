@@ -632,6 +632,26 @@ class DoorbellHub:
             self.hass.bus.async_fire, EVENT_HIKVISION_DOORBELL_ACTIVITY, bus_data
         )
 
+    def resolve_originator_name(self, originator_ip: Optional[str]) -> Optional[str]:
+        """Resolve a friendly HA device name for a calling doorstation/intercom IP if configured."""
+        if not originator_ip:
+            return None
+        domain_data = self.hass.data.get(DOMAIN) if hasattr(self.hass, "data") else None
+        runtime = self._runtime or (
+            domain_data.get("runtime") if isinstance(domain_data, dict) else None
+        )
+        if runtime is None:
+            return None
+        fallback_name: Optional[str] = None
+        for other in runtime.hubs.values():
+            if other.config.ip != originator_ip:
+                continue
+            if not other.is_indoor:
+                return other.config.name
+            if other.entry_id != self.entry_id and fallback_name is None:
+                fallback_name = other.config.name
+        return fallback_name
+
     def fire_extension_ring(self, attributes: Optional[dict[str, Any]] = None) -> None:
         """Fire Ring event on the linked or standalone virtual indoor extension device."""
         attrs = attributes or {}

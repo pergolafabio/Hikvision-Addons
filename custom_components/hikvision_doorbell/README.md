@@ -66,9 +66,9 @@ Go to **Settings → Devices & Services → Add Integration → Hikvision Doorbe
 ### Virtual Indoor Device Entities
 
 - **Connected** (`binary_sensor`, diagnostic) & **Registration status** (`sensor`, diagnostic): shows live SIP registration state, assigned channel, SIP number, serial, and local port.
-- **Call state** (`sensor`): instant push state (`idle`, `ringing`, `answered`, `rejected`, `hangup`) driven by SIP `INVITE` / `CANCEL` / `BYE`.
-- **Answer call**, **Reject call**, **Hangup call** (`button`): SIP-based call controls (`200 OK` + SDP, `603 Decline`, `BYE`), plus a **Re-register** config button.
-- **Ring** & **Extension event** (`event`) + **Activity (Logbook)**: native HA event entities and timeline entries on the device.
+- **Call state** (`sensor`): instant push state (`idle`, `ringing`, `answered`, `rejected`, `hangup`) driven by SIP `INVITE` / `CANCEL` / `BYE`, with originator attributes (`originator`, `originator_name`, `originator_number`, `originator_ip`, `originator_uri`, `call_id`, `active_call_count`, `active_calls`) so you can tell which doorstation is calling when multiple outdoor stations ring the same indoor panel.
+- **Answer call**, **Reject call**, **Hangup call** (`button`): SIP-based call controls (`200 OK` + SDP, `603 Decline`, `BYE`) targeting the active call's exact SIP dialog, plus a **Re-register** config button. The `hikvision_doorbell.call_signal` service also accepts an optional `call_id` to answer, reject, or hang up a specific call in automations.
+- **Ring** & **Extension event** (`event`) + **Activity (Logbook)**: native HA event entities and timeline entries on the device showing who called, answered, rejected, hung up, or cancelled.
 
 ### Requirements
 

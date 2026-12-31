@@ -172,14 +172,20 @@ def _config_from_entry(entry: HikvisionConfigEntry) -> tuple[DoorbellConfig, SDK
     return cfg, sdk_level
 
 
-def _resolve_hub(runtime: SDKRuntime, doorbell_name: str | None) -> DoorbellHub:
+def _resolve_hub(
+    hass: HomeAssistant, runtime: SDKRuntime, doorbell_name: str | None
+) -> DoorbellHub:
+    domain_data = hass.data.get(DOMAIN, {})
+    standalone_hubs: dict[str, DoorbellHub] = domain_data.get("standalone_hubs", {})
+    all_hubs: list[DoorbellHub] = [*runtime.hubs.values(), *standalone_hubs.values()]
     if doorbell_name:
-        hub = runtime.get_hub_by_name(doorbell_name)
-        if hub is None:
-            raise ServiceValidationError(f"Unknown Hikvision doorbell '{doorbell_name}'")
-        return hub
-    if len(runtime.hubs) == 1:
-        return next(iter(runtime.hubs.values()))
+        target = doorbell_name.lower()
+        for hub in all_hubs:
+            if hub.config.name.lower() == target:
+                return hub
+        raise ServiceValidationError(f"Unknown Hikvision doorbell '{doorbell_name}'")
+    if len(all_hubs) == 1:
+        return all_hubs[0]
     raise ServiceValidationError(
         "Multiple Hikvision doorbells are configured; please specify the 'doorbell' parameter."
     )
@@ -190,7 +196,7 @@ def _register_services(hass: HomeAssistant, runtime: SDKRuntime) -> None:
         return
 
     async def handle_send_notice(call: ServiceCall) -> None:
-        hub = _resolve_hub(runtime, call.data.get("doorbell"))
+        hub = _resolve_hub(hass, runtime, call.data.get("doorbell"))
         try:
             await hub.async_send_notice(call.data.get("text"), call.data.get("image_path"))
         except HomeAssistantError as err:
@@ -202,7 +208,7 @@ def _register_services(hass: HomeAssistant, runtime: SDKRuntime) -> None:
             raise HomeAssistantError(msg) from err
 
     async def handle_call_isapi(call: ServiceCall) -> ServiceResponse:
-        hub = _resolve_hub(runtime, call.data.get("doorbell"))
+        hub = _resolve_hub(hass, runtime, call.data.get("doorbell"))
         method = call.data["method"]
         url = call.data["url"]
         body = call.data.get("body", "")
@@ -219,10 +225,39 @@ def _register_services(hass: HomeAssistant, runtime: SDKRuntime) -> None:
         return {"response": response}
 
     async def handle_call_signal(call: ServiceCall) -> None:
-        hub = _resolve_hub(runtime, call.data.get("doorbell"))
+        hub = _resolve_hub(hass, runtime, call.data.get("doorbell"))
         cmd = call.data["command"]
+        call_id = call.data.get("call_id")
         if cmd not in _CALL_SIGNAL_MAP:
             raise ServiceValidationError(f"Unsupported call signal command: {cmd}")
+        ext = hub.indoor_extension
+        use_sip = (
+            ext is not None
+            and cmd in ("answer", "reject", "hangUp")
+            and (hub.is_standalone_extension or call_id is not None or ext.has_active_call)
+        )
+        if use_sip and ext is not None:
+            try:
+                if cmd == "answer":
+                    await ext.async_answer(call_id=call_id)
+                elif cmd == "reject":
+                    await ext.async_reject(call_id=call_id)
+                elif cmd == "hangUp":
+                    await ext.async_hangup(call_id=call_id)
+                return
+            except HomeAssistantError as err:
+                hub.log_extension_activity("error", str(err))
+                raise
+            except Exception as err:
+                msg = f"Failed to send SIP call signal '{cmd}': {err}"
+                hub.log_extension_activity("error", msg)
+                raise HomeAssistantError(msg) from err
+
+        if hub.is_standalone_extension:
+            raise ServiceValidationError(
+                f"Command '{cmd}' is not supported on standalone virtual indoor devices"
+            )
+
         isapi_cmd, sdk_code = _CALL_SIGNAL_MAP[cmd]
         try:
             await hub.async_call_signal(isapi_cmd, sdk_code)
@@ -235,7 +270,7 @@ def _register_services(hass: HomeAssistant, runtime: SDKRuntime) -> None:
             raise HomeAssistantError(msg) from err
 
     async def handle_broadcast_audio(call: ServiceCall) -> None:
-        hub = _resolve_hub(runtime, call.data.get("doorbell"))
+        hub = _resolve_hub(hass, runtime, call.data.get("doorbell"))
         try:
             await hub.async_broadcast_on(call.data.get("audio_path"))
         except HomeAssistantError as err:
@@ -247,7 +282,7 @@ def _register_services(hass: HomeAssistant, runtime: SDKRuntime) -> None:
             raise HomeAssistantError(msg) from err
 
     async def handle_stop_broadcast(call: ServiceCall) -> None:
-        hub = _resolve_hub(runtime, call.data.get("doorbell"))
+        hub = _resolve_hub(hass, runtime, call.data.get("doorbell"))
         try:
             await hub.async_broadcast_off()
         except HomeAssistantError as err:
@@ -259,7 +294,7 @@ def _register_services(hass: HomeAssistant, runtime: SDKRuntime) -> None:
             raise HomeAssistantError(msg) from err
 
     async def handle_take_snapshot(call: ServiceCall) -> None:
-        hub = _resolve_hub(runtime, call.data.get("doorbell"))
+        hub = _resolve_hub(hass, runtime, call.data.get("doorbell"))
         try:
             data = await hub.async_take_snapshot()
         except HomeAssistantError as err:
@@ -275,7 +310,7 @@ def _register_services(hass: HomeAssistant, runtime: SDKRuntime) -> None:
             raise HomeAssistantError(msg)
 
     async def handle_unlock_door(call: ServiceCall) -> None:
-        hub = _resolve_hub(runtime, call.data.get("doorbell"))
+        hub = _resolve_hub(hass, runtime, call.data.get("doorbell"))
         door_id = int(call.data.get("door_id", 1)) - 1
         try:
             await hub.async_unlock_door(door_id)
@@ -321,6 +356,7 @@ def _register_services(hass: HomeAssistant, runtime: SDKRuntime) -> None:
             {
                 vol.Optional("doorbell"): str,
                 vol.Required("command"): vol.In(list(_CALL_SIGNAL_MAP)),
+                vol.Optional("call_id"): str,
             }
         ),
     )
@@ -510,8 +546,13 @@ async def _async_setup_standalone_virtual_indoor(
         http_password=str(data.get(CONF_HTTP_PASSWORD, "")),
     )
 
+    domain_data: dict[str, Any] = hass.data.setdefault(DOMAIN, {})
+    runtime: SDKRuntime = domain_data.setdefault("runtime", SDKRuntime(hass))
+    domain_data.setdefault("standalone_hubs", {})[entry.entry_id] = hub
+
     entry.runtime_data = hub
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+    _register_services(hass, runtime)
     await hass.config_entries.async_forward_entry_setups(entry, VIRTUAL_INDOOR_PLATFORMS)
     return True
 
@@ -525,16 +566,22 @@ async def async_unload_entry(hass: HomeAssistant, entry: HikvisionConfigEntry) -
         return False
 
     hub: DoorbellHub = entry.runtime_data
-    if is_standalone:
-        await hub.async_shutdown()
-        return True
-
     domain_data = hass.data.get(DOMAIN, {})
     runtime: SDKRuntime | None = domain_data.get("runtime")
+    standalone_hubs: dict[str, DoorbellHub] = domain_data.get("standalone_hubs", {})
+
+    if is_standalone:
+        standalone_hubs.pop(entry.entry_id, None)
+        await hub.async_shutdown()
+        if (runtime is None or not runtime.hubs) and not standalone_hubs:
+            _unregister_services(hass)
+        return True
+
     if runtime is not None:
         runtime.unregister_hub(entry.entry_id)
     await hub.async_shutdown()
     if runtime is not None and not runtime.hubs:
-        _unregister_services(hass)
+        if not standalone_hubs:
+            _unregister_services(hass)
         await runtime.async_shutdown_if_empty()
     return True

@@ -1,5 +1,17 @@
 # Changelog (Custom Component)
 
+## 2026.12.6-beta.5 - 2026-12-31
+
+### Added
+
+- Extract structured call originator metadata from incoming SIP `INVITE` packets — prioritizing SDP `c=IN IP4` (the real doorstation media IP even when relayed by an indoor station whose IP appears in `From`/`Contact`/`o=`), matching against configured HA Hikvision devices by IP with fallback to the SIP `From` display name, and parsing Hikvision SDP door attributes (`door_floor`, `door_type`, `lock_num`)
+- Expose `originator`, `originator_name`, `originator_number`, `originator_ip`, `originator_uri`, `remote_ip`, `call_id`, `door_floor`, `door_type`, `lock_num`, `active_call_count`, and `active_calls` on the Virtual Indoor **Call state** sensor, **Ring** / **Extension event** entities, and `hikvision_doorbell_event` bus events
+- Show the call originator in Home Assistant **Activity / Logbook** for ringing, answered, rejected, hung up, cancelled, and ended calls
+- Track multiple concurrent SIP call dialogs independently by `Call-ID` (preserving RFC 3261 `To` tags on `INVITE` retransmissions and preventing a `CANCEL`/`BYE` for one doorstation from clearing another active call)
+- Reply `SIP/2.0 200 OK` to incoming SIP `MESSAGE` (such as Hikvision's post-registration `/SIP/Control/ExIndoorInfo`), `INFO`, and `NOTIFY` requests
+- Match every offered SDP `m=` media line in SIP `200 OK` answers (including `a=ptime:20` and refusing offered `m=video` streams cleanly with port `0` per RFC 3264), and when hanging up a ringing call, wait for the panel's `ACK` and stream brief G.711 µ-law silence RTP to the doorstation's `c=` / `m=audio` endpoint before sending `BYE`
+- Added optional `call_id` parameter to `hikvision_doorbell.call_signal` (and enabled `call_signal` for standalone virtual indoor devices) so automations can answer, reject, or hang up a specific call when multiple doorstations ring
+
 ## 2026.12.6-beta.4 - 2026-12-31
 
 ### Added

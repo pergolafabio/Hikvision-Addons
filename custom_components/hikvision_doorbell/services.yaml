@@ -53,7 +53,7 @@ call_isapi:
 
 call_signal:
   name: Send call signal
-  description: Send a call signal command (answer, reject, hangUp, etc.).
+  description: Send a call signal command (answer, reject, hangUp, etc.). Targets an active SIP call (or specific call_id) when available on a virtual indoor device.
   fields:
     doorbell:
       name: Doorbell
@@ -70,6 +70,11 @@ call_signal:
             - hangUp
             - request
             - cancel
+    call_id:
+      name: SIP Call-ID
+      description: Optional SIP Call-ID from a ring event or Call state attribute to answer, reject, or hang up a specific call when multiple doorstations ring.
+      selector:
+        text:
 
 broadcast_audio:
   name: Broadcast audio

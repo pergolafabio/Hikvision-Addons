@@ -155,7 +155,7 @@ def _describe_isapi_alarm(event_type: str, data: dict[str, Any]) -> tuple[str, s
 
 
 def _describe_indoor_extension_event(event_type: str, data: dict[str, Any]) -> tuple[str, str]:
-    caller = data.get("caller")
+    originator = data.get("originator") or data.get("caller")
     channel = data.get("channel")
     reg_number = data.get("reg_number")
     panel_ip = data.get("panel_ip")
@@ -186,17 +186,18 @@ def _describe_indoor_extension_event(event_type: str, data: dict[str, Any]) -> t
         detail = f" ({', '.join(parts)})" if parts else ""
         return f"SIP {role} registration failed{detail}", "mdi:alert-circle"
     if event_type == "ringing":
-        msg = f"Incoming call from {caller}" if caller else "Incoming call"
+        msg = f"Incoming call from {originator}" if originator else "Incoming call"
         return msg, "mdi:bell-ring"
     if event_type == "answered":
-        msg = f"Call answered ({caller})" if caller else "Call answered"
+        msg = f"Call answered (from {originator})" if originator else "Call answered"
         return msg, "mdi:phone-in-talk"
     if event_type == "rejected":
-        msg = f"Call rejected ({caller})" if caller else "Call rejected"
+        msg = f"Call rejected (from {originator})" if originator else "Call rejected"
         return msg, "mdi:phone-cancel"
     if event_type in ("hangup", "cancelled", "call_ended"):
         label = {"hangup": "Call hung up", "cancelled": "Call cancelled", "call_ended": "Call ended"}[event_type]
-        return label, "mdi:phone-hangup"
+        msg = f"{label} (from {originator})" if originator else label
+        return msg, "mdi:phone-hangup"
     return f"Virtual indoor: {_humanize(event_type)}", "mdi:phone"
 
 
@@ -235,10 +236,10 @@ def async_describe_events(
         elif category == "indoor_extension":
             message, icon = _describe_indoor_extension_event(event_type, data)
         elif category == "ring":
-            caller = data.get("caller")
+            originator = data.get("originator") or data.get("caller")
             dev_num = data.get("device_number")
-            if caller:
-                message = f"Doorbell ringing ({caller})"
+            if originator:
+                message = f"Doorbell ringing from {originator}"
             elif dev_num and dev_num != "unknown_device":
                 message = f"Doorbell ringing (device {dev_num})"
             else:

@@ -11,6 +11,7 @@ import logging
 import random
 import re
 import socket
+import struct
 from typing import TYPE_CHECKING, Any, Optional
 import xml.etree.ElementTree as ET
 
@@ -435,6 +436,223 @@ def extract_caller_label(from_header: str) -> str:
     return disp or uri or from_header
 
 
+_IPV4_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
+
+
+def _is_usable_ip(ip: Optional[str]) -> bool:
+    if not ip:
+        return False
+    ip = ip.strip()
+    if ip in ("0.0.0.0", "127.0.0.1"):
+        return False
+    parts = ip.split(".")
+    if len(parts) != 4:
+        return False
+    try:
+        return all(0 <= int(p) <= 255 for p in parts)
+    except ValueError:
+        return False
+
+
+def _extract_sip_uri_parts(
+    header: str,
+) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+    """Parse a SIP From/Contact/PAI/RPID header into (display_name, user, host, uri)."""
+    if not header:
+        return None, None, None, None
+
+    display_name: Optional[str] = None
+    quoted_m = re.match(r'\s*"([^"]*)"', header)
+    if quoted_m:
+        cand = quoted_m.group(1).strip()
+        if cand:
+            display_name = cand
+    else:
+        unquoted_m = re.match(r"\s*([^<\";]+?)\s*<", header)
+        if unquoted_m:
+            cand = unquoted_m.group(1).strip()
+            if cand and not cand.lower().startswith(("sip:", "sips:")):
+                display_name = cand
+
+    uri_m = re.search(r"<(sips?:[^>;\s]+)", header, re.IGNORECASE)
+    if not uri_m:
+        uri_m = re.search(r"\b(sips?:[^>;\s,]+)", header, re.IGNORECASE)
+    if not uri_m:
+        return display_name, None, None, None
+
+    uri = uri_m.group(1).strip()
+    addr_part = re.sub(r"^sips?:", "", uri, flags=re.IGNORECASE)
+    if "@" in addr_part:
+        user_raw, hostport = addr_part.split("@", 1)
+        user = user_raw.strip() or None
+    else:
+        user = None
+        hostport = addr_part
+    host = hostport.split(":", 1)[0].strip() or None
+    return display_name, user, host, uri
+
+
+def _extract_sdp_ip(sdp: str) -> Optional[str]:
+    """Extract media IPv4 address strictly from SDP c=IN IP4 (not o=, which is often the indoor panel)."""
+    if not sdp:
+        return None
+    m = re.search(r"(?m)^c=IN\s+IP4\s+(\d{1,3}(?:\.\d{1,3}){3})\b", sdp)
+    if m and _is_usable_ip(m.group(1)):
+        return m.group(1)
+    return None
+
+
+def _extract_sdp_audio_port(sdp: str) -> Optional[int]:
+    """Extract remote audio RTP port from SDP m=audio <port> line."""
+    if not sdp:
+        return None
+    m = re.search(r"(?m)^m=audio\s+(\d+)\s+", sdp)
+    if not m:
+        return None
+    port = int(m.group(1))
+    return port if 0 < port <= 65535 else None
+
+
+def _extract_sdp_hikvision_attrs(sdp: str) -> dict[str, int]:
+    """Extract optional Hikvision door attributes from SDP (a=doorFloor, a=doorType, a=lockNum)."""
+    result: dict[str, int] = {}
+    if not sdp:
+        return result
+    for sdp_key, attr_key in (
+        ("doorFloor", "door_floor"),
+        ("doorType", "door_type"),
+        ("lockNum", "lock_num"),
+    ):
+        m = re.search(rf"(?m)^a={sdp_key}:(-?\d+)\b", sdp)
+        if m:
+            try:
+                result[attr_key] = int(m.group(1))
+            except ValueError:
+                pass
+    return result
+
+
+def _extract_via_ip(via_header: str) -> Optional[str]:
+    """Extract IPv4 address from a SIP Via header."""
+    if not via_header:
+        return None
+    recv_m = re.search(r";\s*received=(\d{1,3}(?:\.\d{1,3}){3})\b", via_header, re.IGNORECASE)
+    if recv_m and _is_usable_ip(recv_m.group(1)):
+        return recv_m.group(1)
+    sent_m = re.search(r"SIP/2\.0/\S+\s+(\d{1,3}(?:\.\d{1,3}){3})\b", via_header, re.IGNORECASE)
+    if sent_m and _is_usable_ip(sent_m.group(1)):
+        return sent_m.group(1)
+    return None
+
+
+def _format_originator(
+    name: Optional[str],
+    number: Optional[str],
+    ip: Optional[str],
+    fallback: str = "unknown",
+) -> str:
+    """Build a concise human-readable originator string."""
+    clean_name = (name or "").strip() or None
+    clean_num = (number or "").strip() or None
+    clean_ip = (ip or "").strip() or None
+
+    if clean_name and clean_name.lower() in ("anonymous", "unknown"):
+        clean_name = None
+
+    if clean_name and clean_num and clean_ip:
+        if clean_name == clean_num:
+            return f"{clean_num} ({clean_ip})"
+        if clean_name == clean_ip:
+            return f"{clean_num} ({clean_ip})"
+        return f"{clean_name} ({clean_num} @ {clean_ip})"
+    if clean_name and clean_ip:
+        return clean_ip if clean_name == clean_ip else f"{clean_name} ({clean_ip})"
+    if clean_name and clean_num:
+        return clean_num if clean_name == clean_num else f"{clean_name} ({clean_num})"
+    if clean_num and clean_ip:
+        return f"{clean_num} ({clean_ip})"
+    return clean_name or clean_num or clean_ip or fallback
+
+
+def parse_sip_invite_originator(
+    pkt: SIPPacket,
+    addr: tuple[str, int],
+    *,
+    panel_ip: Optional[str] = None,
+    resolved_name_fn: Optional[Any] = None,
+) -> dict[str, Optional[str]]:
+    """Extract structured originator metadata from an incoming SIP INVITE packet."""
+    remote_ip = addr[0] if addr else ""
+    from_disp, from_user, from_host, from_uri = _extract_sip_uri_parts(pkt.get_header("From"))
+    contact_disp, contact_user, contact_host, _ = _extract_sip_uri_parts(pkt.get_header("Contact"))
+    pai_disp, pai_user, pai_host, _ = _extract_sip_uri_parts(
+        pkt.get_header("P-Asserted-Identity") or pkt.get_header("Remote-Party-ID")
+    )
+    sdp_ip = _extract_sdp_ip(pkt.body)
+    hik_sdp = _extract_sdp_hikvision_attrs(pkt.body)
+    vias = pkt.get_all_headers("Via")
+    bottom_via_ip = _extract_via_ip(vias[-1]) if vias else None
+    user_agent = pkt.get_header("User-Agent") or None
+
+    # Prefer SDP c=IN IP4 first (real doorstation media IP even when relayed by indoor panel),
+    # then any header IP distinct from the relaying panel_ip.
+    ip_candidates = [sdp_ip, from_host, contact_host, pai_host, bottom_via_ip, remote_ip]
+    originator_ip: Optional[str] = None
+    if panel_ip:
+        for cand in ip_candidates:
+            if _is_usable_ip(cand) and cand != panel_ip:
+                originator_ip = cand
+                break
+    if originator_ip is None:
+        for cand in ip_candidates:
+            if _is_usable_ip(cand):
+                originator_ip = cand
+                break
+    if originator_ip is None:
+        originator_ip = from_host or contact_host or remote_ip or None
+
+    originator_number = from_user or pai_user or contact_user or None
+
+    sip_display = from_disp or pai_disp or contact_disp or None
+    if sip_display and sip_display.lower() in ("anonymous", "unknown"):
+        sip_display = None
+
+    resolved_name: Optional[str] = None
+    if resolved_name_fn is not None and originator_ip:
+        try:
+            resolved_name = resolved_name_fn(originator_ip)
+        except Exception:
+            resolved_name = None
+
+    # Match on originator_ip (SDP c=) to HA device name first; fall back to SIP From display name
+    if resolved_name:
+        originator_name = resolved_name
+    elif sip_display and sip_display not in (originator_number, originator_ip):
+        originator_name = sip_display
+    else:
+        originator_name = sip_display
+
+    originator = _format_originator(
+        originator_name,
+        originator_number,
+        originator_ip,
+        fallback=extract_caller_label(pkt.get_header("From")),
+    )
+    out: dict[str, Any] = {
+        "originator": originator,
+        "originator_name": originator_name,
+        "originator_number": originator_number,
+        "originator_ip": originator_ip,
+        "originator_uri": from_uri,
+        "remote_ip": remote_ip or None,
+        "sdp_ip": sdp_ip,
+        "user_agent": user_agent,
+        "caller": originator,
+    }
+    out.update(hik_sdp)
+    return out
+
+
 @dataclass
 class _ActiveSIPCall:
     """Tracks an active incoming SIP call dialog."""
@@ -449,10 +667,30 @@ class _ActiveSIPCall:
     remote_contact: str
     caller: str
     local_tag: str
+    originator: str = ""
+    originator_name: Optional[str] = None
+    originator_number: Optional[str] = None
+    originator_ip: Optional[str] = None
+    originator_uri: Optional[str] = None
+    remote_ip: str = ""
+    remote_rtp_ip: Optional[str] = None
+    remote_rtp_port: Optional[int] = None
+    user_agent: Optional[str] = None
     state: str = "ringing"  # ringing | answered
     out_cseq: int = 1
     remote_sdp: str = ""
+    ack_event: asyncio.Event = field(default_factory=asyncio.Event)
     extra: dict[str, Any] = field(default_factory=dict)
+
+    def to_summary(self) -> dict[str, Any]:
+        return {
+            "call_id": self.call_id,
+            "state": self.state,
+            "originator": self.originator or self.caller,
+            "originator_name": self.originator_name,
+            "originator_number": self.originator_number,
+            "originator_ip": self.originator_ip,
+        }
 
 
 class _SIPDatagramProtocol(asyncio.DatagramProtocol):
@@ -678,14 +916,79 @@ class IndoorExtensionManager:
         self._transport: Optional[asyncio.DatagramTransport] = None
         self._protocol: Optional[_SIPDatagramProtocol] = None
         self._reregister_task: Optional[asyncio.Task] = None
-        self._ring_reset_task: Optional[asyncio.Task] = None
+        self._ring_reset_tasks: dict[str, asyncio.Task] = {}
         self._pending_reg_future: Optional[asyncio.Future[bool]] = None
         self._reg_call_id: str = ""
         self._reg_cseq: int = 0
         self._reg_from_tag: str = ""
-        self._active_call: Optional[_ActiveSIPCall] = None
+        self._calls: dict[str, _ActiveSIPCall] = {}
         self._had_successful_reg: bool = False
         self._last_error_logged: Optional[str] = None
+
+    @property
+    def _active_call(self) -> Optional[_ActiveSIPCall]:
+        """Primary active call: prefers answered call, otherwise latest ringing call."""
+        for call in self._calls.values():
+            if call.state == "answered":
+                return call
+        if self._calls:
+            return list(self._calls.values())[-1]
+        return None
+
+    @property
+    def has_active_call(self) -> bool:
+        return bool(self._calls)
+
+    def _resolve_call(
+        self,
+        call_id: Optional[str] = None,
+        *,
+        require_state: Optional[str] = None,
+    ) -> Optional[_ActiveSIPCall]:
+        if call_id is not None:
+            call = self._calls.get(call_id)
+            if call is None:
+                return None
+            if require_state and call.state != require_state:
+                return None
+            return call
+        if require_state:
+            for call in reversed(list(self._calls.values())):
+                if call.state == require_state:
+                    return call
+            return None
+        return self._active_call
+
+    def _active_calls_summary(self) -> list[dict[str, Any]]:
+        return [call.to_summary() for call in self._calls.values()]
+
+    def _build_call_attrs(self, call: _ActiveSIPCall, last_event: str) -> dict[str, Any]:
+        active_list = self._active_calls_summary()
+        attrs: dict[str, Any] = {
+            "originator": call.originator or call.caller,
+            "originator_name": call.originator_name,
+            "originator_number": call.originator_number,
+            "originator_ip": call.originator_ip,
+            "originator_uri": call.originator_uri,
+            "caller": call.originator or call.caller,
+            "remote_ip": call.remote_ip or None,
+            "call_id": call.call_id,
+            "channel": self.channel,
+            "last_event": last_event,
+            "active_call_count": len(active_list),
+            "active_calls": active_list,
+        }
+        if call.user_agent:
+            attrs["originator_user_agent"] = call.user_agent
+        for extra_key in ("door_floor", "door_type", "lock_num"):
+            if extra_key in call.extra:
+                attrs[extra_key] = call.extra[extra_key]
+        return attrs
+
+    def _cancel_ring_reset(self, call_id: str) -> None:
+        task = self._ring_reset_tasks.pop(call_id, None)
+        if task and not task.done():
+            task.cancel()
 
     @property
     def _can_provision(self) -> bool:
@@ -1164,11 +1467,14 @@ class IndoorExtensionManager:
     async def async_shutdown(self) -> None:
         """Unregister SIP, stop background tasks, and clean up IOT channel on the panel."""
         self._stopping = True
-        for task in (self._reregister_task, self._ring_reset_task):
+        if self._reregister_task and not self._reregister_task.done():
+            self._reregister_task.cancel()
+        self._reregister_task = None
+        for task in list(self._ring_reset_tasks.values()):
             if task and not task.done():
                 task.cancel()
-        self._reregister_task = None
-        self._ring_reset_task = None
+        self._ring_reset_tasks.clear()
+        self._calls.clear()
 
         if self.connected and self._transport is not None and not self._transport.is_closing():
             try:
@@ -1419,10 +1725,25 @@ class IndoorExtensionManager:
             self._handle_sip_cancel(pkt, addr)
         elif method == "BYE":
             self._handle_sip_bye(pkt, addr)
-        elif method == "OPTIONS":
-            self._send_simple_response(pkt, addr, "SIP/2.0 200 OK")
+        elif method in ("OPTIONS", "MESSAGE", "INFO", "NOTIFY"):
+            to_hdr = pkt.get_header("To")
+            if ";tag=" not in to_hdr.lower():
+                tag = "".join(random.choice("0123456789abcdef") for _ in range(12))
+                to_hdr = f"{to_hdr};tag={tag}"
+            self._send_simple_response(
+                pkt,
+                addr,
+                "SIP/2.0 200 OK",
+                to_header=to_hdr,
+                include_contact=False,
+                include_allow=True,
+            )
         elif method == "ACK":
-            _LOGGER.debug("SIP ACK received for Call-ID %s", pkt.get_header("Call-ID"))
+            call_id = pkt.get_header("Call-ID")
+            call = self._calls.get(call_id)
+            if call is not None:
+                call.ack_event.set()
+            _LOGGER.debug("SIP ACK received for Call-ID %s", call_id)
 
     def _send_simple_response(
         self,
@@ -1434,6 +1755,8 @@ class IndoorExtensionManager:
         cseq_override: Optional[str] = None,
         body: str = "",
         content_type: Optional[str] = None,
+        include_contact: bool = True,
+        include_allow: bool = False,
     ) -> None:
         reply = SIPPacket(start_line=status_line)
         for via in req.get_all_headers("Via"):
@@ -1444,7 +1767,12 @@ class IndoorExtensionManager:
         reply.set_header("To", to_header or req.get_header("To"))
         reply.set_header("Call-ID", req.get_header("Call-ID"))
         reply.set_header("CSeq", cseq_override or req.get_header("CSeq"))
-        reply.set_header("Contact", f"<sip:{self.reg_number}@{self.local_ip}:{self.sip_port}>")
+        if include_contact:
+            reply.set_header("Contact", f"<sip:{self.reg_number}@{self.local_ip}:{self.sip_port}>")
+        if include_allow:
+            reply.set_header(
+                "Allow", "INVITE, ACK, CANCEL, BYE, OPTIONS, INFO, MESSAGE"
+            )
         reply.set_header("User-Agent", SIP_USER_AGENT)
         if content_type:
             reply.set_header("Content-Type", content_type)
@@ -1456,6 +1784,17 @@ class IndoorExtensionManager:
         from_hdr = pkt.get_header("From")
         to_hdr = pkt.get_header("To")
         cseq = pkt.get_header("CSeq") or "1 INVITE"
+
+        existing_call = self._calls.get(call_id)
+        if existing_call is not None:
+            # Retransmission of an already-tracked INVITE: preserve the original To tag (RFC 3261)
+            self._send_simple_response(pkt, addr, "SIP/2.0 100 Trying", to_header=to_hdr)
+            if existing_call.state == "ringing":
+                self._send_simple_response(
+                    pkt, addr, "SIP/2.0 180 Ringing", to_header=existing_call.to_header
+                )
+            return
+
         local_tag = "".join(random.choice("0123456789abcdef") for _ in range(8))
         if ";tag=" not in to_hdr.lower():
             to_hdr_tagged = f"{to_hdr};tag={local_tag}"
@@ -1466,19 +1805,25 @@ class IndoorExtensionManager:
         self._send_simple_response(pkt, addr, "SIP/2.0 100 Trying", to_header=to_hdr)
         self._send_simple_response(pkt, addr, "SIP/2.0 180 Ringing", to_header=to_hdr_tagged)
 
-        # Ignore retransmission of an already-tracked call
-        if self._active_call and self._active_call.call_id == call_id:
-            return
-
-        contact_m = re.search(r"<(sip:[^>]+)>", pkt.get_header("Contact"))
+        contact_m = re.search(r"<(sips?:[^>]+)>", pkt.get_header("Contact"), re.IGNORECASE)
         remote_contact = (
             contact_m.group(1)
             if contact_m
-            else f"sip:{self._hub.config.ip}:{self._sip_server_port}"
+            else f"sip:{addr[0]}:{addr[1]}"
         )
-        caller = extract_caller_label(from_hdr)
+        resolver = getattr(self._hub, "resolve_originator_name", None)
+        orig = parse_sip_invite_originator(
+            pkt,
+            addr,
+            panel_ip=self._hub.config.ip,
+            resolved_name_fn=resolver,
+        )
+        originator = orig["originator"] or extract_caller_label(from_hdr)
 
-        self._active_call = _ActiveSIPCall(
+        extra_sdp = {
+            k: orig[k] for k in ("door_floor", "door_type", "lock_num") if k in orig
+        }
+        call = _ActiveSIPCall(
             call_id=call_id,
             remote_addr=addr,
             from_header=from_hdr,
@@ -1487,92 +1832,181 @@ class IndoorExtensionManager:
             record_routes=pkt.get_all_headers("Record-Route"),
             invite_cseq=cseq,
             remote_contact=remote_contact,
-            caller=caller,
+            caller=originator,
             local_tag=local_tag,
+            originator=originator,
+            originator_name=orig["originator_name"],
+            originator_number=orig["originator_number"],
+            originator_ip=orig["originator_ip"],
+            originator_uri=orig["originator_uri"],
+            remote_ip=addr[0],
+            remote_rtp_ip=orig.get("sdp_ip"),
+            remote_rtp_port=_extract_sdp_audio_port(pkt.body),
+            user_agent=orig["user_agent"],
             remote_sdp=pkt.body,
+            extra=extra_sdp,
+        )
+        self._calls[call_id] = call
+
+        _LOGGER.info(
+            "Incoming SIP call on %s from %s (number=%s, ip=%s, via=%s, call_id=%s)",
+            self._hub.config.name,
+            originator,
+            call.originator_number,
+            call.originator_ip,
+            addr[0],
+            call_id,
+        )
+        _LOGGER.debug(
+            "Incoming SIP INVITE details for %s: From=%r Contact=%r Via=%r User-Agent=%r SDP_IP=%r",
+            self._hub.config.name,
+            from_hdr,
+            pkt.get_header("Contact"),
+            pkt.get_all_headers("Via"),
+            call.user_agent,
+            orig["sdp_ip"],
         )
 
-        attrs = {
-            "caller": caller,
-            "call_id": call_id,
-            "channel": self.channel,
-            "last_event": "ringing",
-        }
-        self._set_call_state("ringing", attrs)
+        attrs = self._build_call_attrs(call, "ringing")
+        primary = self._active_call
+        if primary is call:
+            self._set_call_state("ringing", attrs)
+        elif primary is not None:
+            # Another call is already answered; keep answered state but refresh active_calls list
+            self._set_call_state(
+                primary.state,
+                self._build_call_attrs(primary, self.call_attributes.get("last_event", primary.state)),
+            )
         self._hub.fire_extension_ring(attrs)
         self._hub.fire_extension_event("ringing", attrs, fire_bus=False)
 
         # Safety reset in case CANCEL is missed
-        if self._ring_reset_task and not self._ring_reset_task.done():
-            self._ring_reset_task.cancel()
+        self._cancel_ring_reset(call_id)
 
         async def _reset_stale_ring(expected_call_id: str) -> None:
             try:
                 await asyncio.sleep(RING_RESET_SECONDS)
-                if (
-                    self._active_call
-                    and self._active_call.call_id == expected_call_id
-                    and self.call_state == "ringing"
-                ):
-                    self._active_call = None
-                    self._set_call_state("idle", {**self.call_attributes, "last_event": "timeout"})
+                stale = self._calls.get(expected_call_id)
+                if stale is not None and stale.state == "ringing":
+                    self._calls.pop(expected_call_id, None)
+                    self._ring_reset_tasks.pop(expected_call_id, None)
+                    self._sync_call_state_after_removal(stale, "timeout", emit_event=False)
             except asyncio.CancelledError:
                 pass
 
-        self._ring_reset_task = self._hub.hass.async_create_task(_reset_stale_ring(call_id))
+        self._ring_reset_tasks[call_id] = self._hub.hass.async_create_task(
+            _reset_stale_ring(call_id)
+        )
 
     def _handle_sip_cancel(self, pkt: SIPPacket, addr: tuple[str, int]) -> None:
         call_id = pkt.get_header("Call-ID")
-        active = self._active_call
-        to_hdr = active.to_header if active and active.call_id == call_id else pkt.get_header("To")
+        call = self._calls.get(call_id)
+        to_hdr = call.to_header if call is not None else pkt.get_header("To")
 
         # 200 OK for CANCEL
         self._send_simple_response(pkt, addr, "SIP/2.0 200 OK", to_header=to_hdr)
 
         # 487 Request Terminated for the original INVITE (RFC 3261)
-        if active and active.call_id == call_id:
+        if call is not None:
             resp487 = SIPPacket(start_line="SIP/2.0 487 Request Terminated")
-            for via in active.via_headers:
+            for via in call.via_headers:
                 resp487.set_header("Via", via)
-            resp487.set_header("From", active.from_header)
-            resp487.set_header("To", active.to_header)
-            resp487.set_header("Call-ID", active.call_id)
-            resp487.set_header("CSeq", active.invite_cseq)
+            resp487.set_header("From", call.from_header)
+            resp487.set_header("To", call.to_header)
+            resp487.set_header("Call-ID", call.call_id)
+            resp487.set_header("CSeq", call.invite_cseq)
             resp487.set_header("User-Agent", SIP_USER_AGENT)
-            self._send_sip(resp487, addr)
-            self._clear_active_call("cancelled", "Incoming call cancelled / answered elsewhere")
+            self._send_sip(resp487, call.remote_addr)
+            self._finish_call(call_id, "cancelled")
 
     def _handle_sip_bye(self, pkt: SIPPacket, addr: tuple[str, int]) -> None:
+        call_id = pkt.get_header("Call-ID")
         self._send_simple_response(pkt, addr, "SIP/2.0 200 OK")
-        self._clear_active_call("call_ended", "Call ended by remote party")
+        if call_id in self._calls:
+            self._finish_call(call_id, "call_ended")
+        elif not self._calls and self.call_state != "idle":
+            self._set_call_state("idle", {**self.call_attributes, "last_event": "call_ended"})
 
-    def _clear_active_call(self, event_name: str, _activity_msg: str) -> None:
-        if self._ring_reset_task and not self._ring_reset_task.done():
-            self._ring_reset_task.cancel()
-        prev_attrs = dict(self.call_attributes)
-        self._active_call = None
-        attrs = {**prev_attrs, "last_event": event_name}
-        self._set_call_state("idle", attrs)
-        self._hub.fire_extension_event(event_name, attrs)
+    def _finish_call(
+        self,
+        call_id: str,
+        event_name: str,
+        *,
+        pulse_state: Optional[str] = None,
+    ) -> None:
+        self._cancel_ring_reset(call_id)
+        ended = self._calls.pop(call_id, None)
+        if ended is None:
+            return
+        self._sync_call_state_after_removal(
+            ended, event_name, pulse_state=pulse_state, emit_event=True
+        )
+
+    def _sync_call_state_after_removal(
+        self,
+        ended: _ActiveSIPCall,
+        event_name: str,
+        *,
+        pulse_state: Optional[str] = None,
+        emit_event: bool = True,
+    ) -> None:
+        ended_attrs = self._build_call_attrs(ended, event_name)
+        remaining = self._active_call
+        if remaining is None:
+            if pulse_state:
+                self._set_call_state(pulse_state, ended_attrs)
+            if emit_event:
+                self._hub.fire_extension_event(event_name, ended_attrs)
+            self._set_call_state("idle", ended_attrs)
+            return
+
+        # Another call is still active: fire event for the ended call and reflect the remaining call
+        if emit_event:
+            self._hub.fire_extension_event(event_name, ended_attrs)
+        self._set_call_state(remaining.state, self._build_call_attrs(remaining, remaining.state))
 
     # ------------------------------------------------------------------
     # Call control actions (Answer / Reject / Hangup)
     # ------------------------------------------------------------------
 
-    def _build_answer_sdp(self) -> str:
+    def _build_answer_sdp(self, remote_sdp: str = "") -> str:
+        """Build an RFC 3264 SDP answer matching every offered m= line (refusing video with port 0)."""
         session_id = str(random.randint(1000000, 9999999))
         rtp_port = 10000 + (self.channel or 5) * 2
-        return (
-            "v=0\r\n"
-            f"o=HomeAssistant {session_id} {session_id} IN IP4 {self.local_ip}\r\n"
-            "s=HomeAssistant\r\n"
-            f"c=IN IP4 {self.local_ip}\r\n"
-            "t=0 0\r\n"
-            f"m=audio {rtp_port} RTP/AVP 0 8\r\n"
-            "a=rtpmap:0 PCMU/8000\r\n"
-            "a=rtpmap:8 PCMA/8000\r\n"
-            "a=sendrecv\r\n"
-        )
+        lines = [
+            "v=0",
+            f"o=HomeAssistant {session_id} {session_id} IN IP4 {self.local_ip}",
+            "s=HomeAssistant",
+            f"c=IN IP4 {self.local_ip}",
+            "t=0 0",
+        ]
+        offered_media = re.findall(r"(?m)^m=(\S+)\s+\d+\s+(\S+)\s+([^\r\n]+)", remote_sdp or "")
+        if not offered_media:
+            lines.extend(
+                [
+                    f"m=audio {rtp_port} RTP/AVP 0 8",
+                    "a=rtpmap:0 PCMU/8000",
+                    "a=rtpmap:8 PCMA/8000",
+                    "a=sendrecv",
+                ]
+            )
+        else:
+            for media_type, proto, fmts_raw in offered_media:
+                fmts = fmts_raw.strip().split()
+                first_fmt = fmts[0] if fmts else "0"
+                if media_type.lower() == "audio":
+                    accepted = [f for f in ("0", "8") if f in fmts] or ["0", "8"]
+                    lines.append(f"m=audio {rtp_port} {proto} {' '.join(accepted)}")
+                    if "0" in accepted:
+                        lines.append("a=rtpmap:0 PCMU/8000")
+                    if "8" in accepted:
+                        lines.append("a=rtpmap:8 PCMA/8000")
+                    lines.append("a=ptime:20")
+                    lines.append("a=sendrecv")
+                else:
+                    # Refuse video or other non-audio media streams with port 0 (RFC 3264)
+                    lines.append(f"m={media_type} 0 {proto} {first_fmt}")
+        return "\r\n".join(lines) + "\r\n"
 
     def _send_invite_final_response(
         self,
@@ -1613,19 +2047,24 @@ class IndoorExtensionManager:
         bye.set_header("User-Agent", SIP_USER_AGENT)
         self._send_sip(bye, call.remote_addr)
 
-    async def async_answer(self) -> None:
-        """Answer an active incoming SIP call (or fall back to panel callSignal)."""
-        call = self._active_call
-        if call is not None and call.state == "ringing":
-            if self._ring_reset_task and not self._ring_reset_task.done():
-                self._ring_reset_task.cancel()
-            self._send_invite_final_response(call, "SIP/2.0 200 OK", sdp=self._build_answer_sdp())
+    async def async_answer(self, call_id: Optional[str] = None) -> None:
+        """Answer an active incoming SIP call (or a specific call_id, else panel callSignal)."""
+        call = self._resolve_call(call_id, require_state="ringing")
+        if call is not None:
+            self._cancel_ring_reset(call.call_id)
+            self._send_invite_final_response(
+                call, "SIP/2.0 200 OK", sdp=self._build_answer_sdp(call.remote_sdp)
+            )
             call.state = "answered"
-            attrs = {**self.call_attributes, "last_event": "answered"}
+            attrs = self._build_call_attrs(call, "answered")
             self._set_call_state("answered", attrs)
             self._hub.fire_extension_event("answered", attrs)
             return
 
+        if call_id is not None:
+            raise HomeAssistantError(
+                f"No ringing SIP call '{call_id}' to answer on {self._hub.config.name}"
+            )
         if self._standalone:
             raise HomeAssistantError(f"No incoming SIP call to answer on {self._hub.config.name}")
 
@@ -1634,20 +2073,18 @@ class IndoorExtensionManager:
             "info", "Answer signal sent to primary indoor panel", icon="mdi:phone-check"
         )
 
-    async def async_reject(self) -> None:
-        """Reject an active incoming SIP call (or fall back to panel callSignal)."""
-        call = self._active_call
-        if call is not None and call.state == "ringing":
-            if self._ring_reset_task and not self._ring_reset_task.done():
-                self._ring_reset_task.cancel()
+    async def async_reject(self, call_id: Optional[str] = None) -> None:
+        """Reject an active incoming SIP call (or a specific call_id, else panel callSignal)."""
+        call = self._resolve_call(call_id, require_state="ringing")
+        if call is not None:
             self._send_invite_final_response(call, "SIP/2.0 603 Decline")
-            attrs = {**self.call_attributes, "last_event": "rejected"}
-            self._active_call = None
-            self._set_call_state("rejected", attrs)
-            self._hub.fire_extension_event("rejected", attrs)
-            self._set_call_state("idle", attrs)
+            self._finish_call(call.call_id, "rejected", pulse_state="rejected")
             return
 
+        if call_id is not None:
+            raise HomeAssistantError(
+                f"No ringing SIP call '{call_id}' to reject on {self._hub.config.name}"
+            )
         if self._standalone:
             raise HomeAssistantError(f"No incoming SIP call to reject on {self._hub.config.name}")
 
@@ -1656,25 +2093,63 @@ class IndoorExtensionManager:
             "info", "Reject signal sent to primary indoor panel", icon="mdi:phone-cancel"
         )
 
-    async def async_hangup(self) -> None:
-        """Hang up an active SIP call (or answer+BYE if ringing, else panel callSignal)."""
-        call = self._active_call
+    async def _async_send_rtp_silence(
+        self,
+        remote_ip: Optional[str],
+        remote_port: Optional[int],
+        duration_seconds: float = 0.7,
+    ) -> None:
+        """Stream brief G.711 u-law silence RTP packets to remote c= IP / m=audio port."""
+        if not remote_ip or not remote_port:
+            await asyncio.sleep(duration_seconds)
+            return
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setblocking(False)
+        try:
+            ssrc = random.randint(1, 0xFFFFFFFF)
+            seq = random.randint(0, 0xFFFF)
+            ts = random.randint(0, 0x7FFFFFFF)
+            silence_payload = b"\xff" * 160  # 20ms of G.711 PCMU silence
+            packets = max(1, int(duration_seconds / 0.02))
+            for _ in range(packets):
+                header = struct.pack("!BBHII", 0x80, 0x00, seq & 0xFFFF, ts & 0xFFFFFFFF, ssrc)
+                try:
+                    sock.sendto(header + silence_payload, (remote_ip, remote_port))
+                except OSError:
+                    break
+                seq += 1
+                ts += 160
+                await asyncio.sleep(0.02)
+        finally:
+            sock.close()
+
+    async def async_hangup(self, call_id: Optional[str] = None) -> None:
+        """Hang up an active SIP call (or answer + ACK + brief silence + BYE if ringing)."""
+        call = self._resolve_call(call_id)
         if call is not None:
-            if self._ring_reset_task and not self._ring_reset_task.done():
-                self._ring_reset_task.cancel()
+            self._cancel_ring_reset(call.call_id)
             if call.state == "ringing":
+                call.ack_event.clear()
                 self._send_invite_final_response(
-                    call, "SIP/2.0 200 OK", sdp=self._build_answer_sdp()
+                    call, "SIP/2.0 200 OK", sdp=self._build_answer_sdp(call.remote_sdp)
                 )
-                await asyncio.sleep(0.15)
+                try:
+                    await asyncio.wait_for(call.ack_event.wait(), timeout=1.5)
+                except TimeoutError:
+                    _LOGGER.debug(
+                        "Timed out waiting for SIP ACK on Call-ID %s before BYE", call.call_id
+                    )
+                await self._async_send_rtp_silence(
+                    call.remote_rtp_ip, call.remote_rtp_port, duration_seconds=0.7
+                )
             self._send_sip_bye(call)
-            attrs = {**self.call_attributes, "last_event": "hangup"}
-            self._active_call = None
-            self._set_call_state("hangup", attrs)
-            self._hub.fire_extension_event("hangup", attrs)
-            self._set_call_state("idle", attrs)
+            self._finish_call(call.call_id, "hangup", pulse_state="hangup")
             return
 
+        if call_id is not None:
+            raise HomeAssistantError(
+                f"No active SIP call '{call_id}' to hang up on {self._hub.config.name}"
+            )
         if self._standalone:
             raise HomeAssistantError(f"No active SIP call to hang up on {self._hub.config.name}")
 
