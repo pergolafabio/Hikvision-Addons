@@ -1,5 +1,11 @@
 # Changelog (Custom Component)
 
+## 2026.12.6-beta.9 - 2027-01-01
+
+### Fixed
+
+- Fixed native two-way audio (`isapi_audio.py`) staying silent for the entire call if `PUT /ISAPI/System/TwoWayAudio/channels/1/open` initially returns `400` while the outdoor station is still releasing a SIP ring (fixes [#3](https://github.com/pergolafabio/hikvision-doorbell/issues/3)): the local RTSP backchannel bridge now retries `/open` every `0.5 s` (up to `20` times) while microphone audio continues arriving, and recovers after mid-call write failures too
+
 ## 2026.12.6-beta.8 - 2026-12-31
 
 ### Improved

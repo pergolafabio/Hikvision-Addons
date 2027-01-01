@@ -16,12 +16,15 @@ import logging
 import os
 import re
 import struct
+import time
 import xml.etree.ElementTree as ET
 from typing import Optional
 
 _LOGGER = logging.getLogger(__name__)
 
 _ISAPI_BASE = "/ISAPI/System/TwoWayAudio/channels/1"
+_OPEN_RETRY_INTERVAL = 0.5
+_MAX_OPEN_RETRIES = 20
 
 
 def _parse_www_authenticate(header: str) -> dict[str, str]:
@@ -286,7 +289,9 @@ class IsapiBackchannelBridge:
         except Exception as err:
             _LOGGER.debug("Failed to probe ISAPI audio codec for %s (%s); defaulting to PCMU", self._host, err)
 
-    async def _open_isapi_audio_stream(self) -> Optional[asyncio.StreamWriter]:
+    async def _open_isapi_audio_stream(
+        self, *, quiet: bool = False
+    ) -> Optional[asyncio.StreamWriter]:
         """Open Hikvision TwoWayAudio session and return the open PUT /audioData writer."""
         open_path = f"{_ISAPI_BASE}/open"
         close_path = f"{_ISAPI_BASE}/close"
@@ -302,7 +307,8 @@ class IsapiBackchannelBridge:
             await self._digest_request("PUT", close_path)
             status, body = await self._digest_request("PUT", open_path)
             if status not in (200, 204):
-                _LOGGER.warning(
+                log_fn = _LOGGER.debug if quiet else _LOGGER.warning
+                log_fn(
                     "ISAPI TwoWayAudio /open failed (%d) for %s: %s",
                     status,
                     self._host,
@@ -443,6 +449,8 @@ class IsapiBackchannelBridge:
         rtp_channel = 0
         isapi_writer: Optional[asyncio.StreamWriter] = None
         isapi_opened = False
+        open_failures = 0
+        next_open_at = 0.0
 
         try:
             while True:
@@ -454,6 +462,8 @@ class IsapiBackchannelBridge:
                         await self._close_isapi_audio_stream(isapi_writer)
                         isapi_writer = None
                         isapi_opened = False
+                        open_failures = 0
+                        next_open_at = 0.0
                         continue
                 else:
                     first = await reader.read(1)
@@ -469,9 +479,33 @@ class IsapiBackchannelBridge:
                     if ch == rtp_channel and pkt:
                         payload = _extract_rtp_payload(pkt)
                         if payload:
-                            if not isapi_opened:
+                            if (
+                                isapi_writer is None
+                                and open_failures < _MAX_OPEN_RETRIES
+                                and time.monotonic() >= next_open_at
+                            ):
                                 isapi_opened = True
-                                isapi_writer = await self._open_isapi_audio_stream()
+                                isapi_writer = await self._open_isapi_audio_stream(
+                                    quiet=open_failures > 0
+                                )
+                                if isapi_writer is None:
+                                    open_failures += 1
+                                    next_open_at = time.monotonic() + _OPEN_RETRY_INTERVAL
+                                    if open_failures == _MAX_OPEN_RETRIES:
+                                        _LOGGER.warning(
+                                            "ISAPI TwoWayAudio /open failed %d times for %s; "
+                                            "pausing retries until audio goes idle",
+                                            open_failures,
+                                            self._host,
+                                        )
+                                else:
+                                    if open_failures > 0:
+                                        _LOGGER.info(
+                                            "ISAPI TwoWayAudio /open succeeded for %s after %d retries",
+                                            self._host,
+                                            open_failures,
+                                        )
+                                    open_failures = 0
                             if isapi_writer is not None:
                                 try:
                                     isapi_writer.write(payload)
@@ -484,6 +518,8 @@ class IsapiBackchannelBridge:
                                     )
                                     await self._close_isapi_audio_stream(isapi_writer)
                                     isapi_writer = None
+                                    open_failures += 1
+                                    next_open_at = time.monotonic() + _OPEN_RETRY_INTERVAL
                     continue
 
                 req = await self._read_rtsp_request(reader, first)
