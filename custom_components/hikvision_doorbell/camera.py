@@ -424,10 +424,18 @@ class HikvisionVirtualIndoorCamera(HikvisionDoorbellEntity, Camera):
             f"{bridge.media_rtsp_url}#backchannel=0",
             bridge.backchannel_rtsp_url,
         ]
+        _LOGGER.debug(
+            "Registering SIP camera go2rtc stream %s with sources %s (call_state=%s, rtp_port=%d)",
+            stream_id,
+            sources,
+            ext.call_state,
+            bridge.audio_port,
+        )
         try:
             await provider._rest_client.streams.add(stream_id, sources)
         except (Go2RtcClientError, Exception) as err:
             self._pending_candidates.pop(session_id, None)
+            _LOGGER.warning("Unable to register SIP media stream %s in go2rtc: %s", stream_id, err)
             send_message(
                 WebRTCError(
                     "go2rtc_webrtc_offer_failed",
@@ -445,8 +453,10 @@ class HikvisionVirtualIndoorCamera(HikvisionDoorbellEntity, Camera):
             if isinstance(message, Go2RtcCandidate):
                 value = WebRTCCandidate(RTCIceCandidateInit(message.candidate))
             elif isinstance(message, Go2RtcAnswer):
+                _LOGGER.debug("SIP camera %s received WebRTC SDP answer from go2rtc", stream_id)
                 value = WebRTCAnswer(message.sdp)
             elif isinstance(message, WsError):
+                _LOGGER.warning("SIP camera %s go2rtc WebRTC error: %s", stream_id, message.error)
                 value = WebRTCError("go2rtc_webrtc_offer_failed", message.error)
             else:
                 return

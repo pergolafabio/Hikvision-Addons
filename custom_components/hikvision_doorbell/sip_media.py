@@ -32,6 +32,16 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
+_PREFERRED_RTP_PORT = 9654
+
+# Minimal ITU-T H.264 Constrained Baseline 16x16 pure-black I_PCM frame (SPS, PPS, IDR)
+# Sent only while ringing before real doorbell H.264 RTP arrives so go2rtc finishes
+# WebRTC video negotiation immediately instead of stalling on "Connecting...".
+_PLACEHOLDER_SPS = bytes.fromhex("6742c01eddc4")
+_PLACEHOLDER_PPS = bytes.fromhex("68ce3880")
+_PLACEHOLDER_IDR = bytes.fromhex("6588848680") + (b"\x10" * 256) + (b"\x80" * 128) + b"\x80"
+_PLACEHOLDER_SPROP = "Z0LAHt3E,aM44gA=="
+
 
 def _extract_rtp_payload(packet: bytes) -> bytes:
     """Extract raw audio payload from an RTP packet."""
@@ -98,18 +108,17 @@ class _MediaRtspClient:
 
 
 class _SipRtpUdpProtocol(asyncio.DatagramProtocol):
-    """Receives UDP RTP packets from the Hikvision doorstation."""
+    """Receives UDP RTP packets (audio + video muxed) from the Hikvision doorstation."""
 
-    def __init__(self, bridge: SipMediaBridge, is_video_socket: bool) -> None:
+    def __init__(self, bridge: SipMediaBridge) -> None:
         self._bridge = bridge
-        self._is_video_socket = is_video_socket
         self.transport: Optional[asyncio.DatagramTransport] = None
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self.transport = transport  # type: ignore[assignment]
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
-        self._bridge._on_doorbell_rtp(data, addr, is_video_socket=self._is_video_socket)
+        self._bridge._on_doorbell_rtp(data, addr)
 
     def error_received(self, exc: Exception) -> None:
         _LOGGER.debug("SIP RTP UDP socket error: %s", exc)
@@ -122,8 +131,7 @@ class SipMediaBridge:
         self._manager = manager
         self._rtsp_server: Optional[asyncio.AbstractServer] = None
         self._rtsp_port: int = 0
-        self._audio_transport: Optional[asyncio.DatagramTransport] = None
-        self._video_transport: Optional[asyncio.DatagramTransport] = None
+        self._rtp_transport: Optional[asyncio.DatagramTransport] = None
         self.audio_port: int = 0
         self.video_port: int = 0
 
@@ -161,24 +169,26 @@ class SipMediaBridge:
         return self._received_real_audio or self._received_real_video or self.audio_packets_sent > 0
 
     async def async_start(self) -> None:
-        """Bind UDP RTP audio/video sockets and local loopback RTSP server."""
+        """Bind shared UDP RTP socket (preferring 9654 like Hikvision panels) and loopback RTSP."""
         loop = asyncio.get_running_loop()
 
-        if self._audio_transport is None or self._audio_transport.is_closing():
-            audio_t, _ = await loop.create_datagram_endpoint(
-                lambda: _SipRtpUdpProtocol(self, is_video_socket=False),
-                local_addr=("0.0.0.0", 0),
-            )
-            self._audio_transport = audio_t  # type: ignore[assignment]
-            self.audio_port = int(audio_t.get_extra_info("sockname")[1])
-
-        if self._video_transport is None or self._video_transport.is_closing():
-            video_t, _ = await loop.create_datagram_endpoint(
-                lambda: _SipRtpUdpProtocol(self, is_video_socket=True),
-                local_addr=("0.0.0.0", 0),
-            )
-            self._video_transport = video_t  # type: ignore[assignment]
-            self.video_port = int(video_t.get_extra_info("sockname")[1])
+        if self._rtp_transport is None or self._rtp_transport.is_closing():
+            rtp_t = None
+            for port_candidate in (_PREFERRED_RTP_PORT, 0):
+                try:
+                    rtp_t, _ = await loop.create_datagram_endpoint(
+                        lambda: _SipRtpUdpProtocol(self),
+                        local_addr=("0.0.0.0", port_candidate),
+                    )
+                    break
+                except OSError:
+                    if port_candidate == 0:
+                        raise
+            assert rtp_t is not None
+            self._rtp_transport = rtp_t  # type: ignore[assignment]
+            bound_port = int(rtp_t.get_extra_info("sockname")[1])
+            self.audio_port = bound_port
+            self.video_port = bound_port
 
         if self._rtsp_server is None:
             self._rtsp_server = await asyncio.start_server(
@@ -189,15 +199,14 @@ class SipMediaBridge:
             sockets = self._rtsp_server.sockets
             assert sockets
             self._rtsp_port = int(sockets[0].getsockname()[1])
-            _LOGGER.debug(
-                "Started SIP media bridge (RTSP 127.0.0.1:%d, RTP audio=%d, video=%d)",
+            _LOGGER.info(
+                "Started SIP media bridge (RTSP 127.0.0.1:%d, shared UDP RTP port=%d)",
                 self._rtsp_port,
                 self.audio_port,
-                self.video_port,
             )
 
     async def async_stop(self) -> None:
-        """Close RTSP server, connected clients, and UDP RTP sockets."""
+        """Close RTSP server, connected clients, and UDP RTP socket."""
         for client in list(self._media_clients):
             client.closed = True
             try:
@@ -215,14 +224,12 @@ class SipMediaBridge:
             self._rtsp_server = None
             self._rtsp_port = 0
 
-        for attr in ("_audio_transport", "_video_transport"):
-            transport = getattr(self, attr)
-            if transport is not None:
-                try:
-                    transport.close()
-                except Exception:
-                    pass
-                setattr(self, attr, None)
+        if self._rtp_transport is not None:
+            try:
+                self._rtp_transport.close()
+            except Exception:
+                pass
+            self._rtp_transport = None
         self.audio_port = 0
         self.video_port = 0
 
@@ -264,23 +271,59 @@ class SipMediaBridge:
     # Doorbell UDP RTP -> go2rtc /media RTSP
     # ------------------------------------------------------------------
 
-    def _on_doorbell_rtp(
-        self, data: bytes, _addr: tuple[str, int], *, is_video_socket: bool
-    ) -> None:
+    def _on_doorbell_rtp(self, data: bytes, addr: tuple[str, int]) -> None:
         if len(data) < 12 or (data[0] & 0xC0) != 0x80:
+            _LOGGER.debug(
+                "SIP RTP ignored non-RTP datagram from %s:%d (%d bytes)", addr[0], addr[1], len(data)
+            )
             return
         pt = data[1] & 0x7F
         is_audio = pt in (0, 8)
-        is_video = (not is_audio) and (pt == self._video_pt or is_video_socket or pt >= 96)
+        is_video = (not is_audio) and (pt == self._video_pt or pt >= 96)
         if not is_audio and not is_video:
+            _LOGGER.debug(
+                "SIP RTP ignored unexpected PT=%d from %s:%d (%d bytes)",
+                pt,
+                addr[0],
+                addr[1],
+                len(data),
+            )
             return
 
         if is_audio:
+            first_audio = not self._received_real_audio
             self._received_real_audio = True
             self.audio_packets_received += 1
+            if first_audio:
+                _LOGGER.info(
+                    "SIP RTP receiving doorbell audio from %s:%d (PT=%d, %d bytes, clients=%d)",
+                    addr[0],
+                    addr[1],
+                    pt,
+                    len(data),
+                    len(self._media_clients),
+                )
+                self._manager._notify()
+            elif self.audio_packets_received % 50 == 0:
+                self._manager._notify()
         else:
+            first_video = not self._received_real_video
             self._received_real_video = True
             self.video_packets_received += 1
+            if first_video:
+                nal = data[12] & 0x1F if len(data) > 12 else -1
+                _LOGGER.info(
+                    "SIP RTP receiving doorbell video from %s:%d (PT=%d, NAL=%d, %d bytes, clients=%d)",
+                    addr[0],
+                    addr[1],
+                    pt,
+                    nal,
+                    len(data),
+                    len(self._media_clients),
+                )
+                self._manager._notify()
+            elif self.video_packets_received % 100 == 0:
+                self._manager._notify()
 
         if not self._media_clients:
             return
@@ -321,7 +364,7 @@ class SipMediaBridge:
                         return
 
         dest = self._manager.active_rtp_audio_dest
-        if dest is None or self._audio_transport is None or self._audio_transport.is_closing():
+        if dest is None or self._rtp_transport is None or self._rtp_transport.is_closing():
             return
 
         payload = _extract_rtp_payload(rtp_packet)
@@ -341,8 +384,20 @@ class SipMediaBridge:
         self._out_seq = (self._out_seq + 1) & 0xFFFF
         self._out_ts = (self._out_ts + len(payload)) & 0xFFFFFFFF
         try:
-            self._audio_transport.sendto(header + payload, dest)
+            self._rtp_transport.sendto(header + payload, dest)
             self.audio_packets_sent += 1
+            if self.audio_packets_sent == 1:
+                _LOGGER.info(
+                    "SIP RTP sending mic audio from :%d to %s:%d (PT=%d, %d bytes)",
+                    self.audio_port,
+                    dest[0],
+                    dest[1],
+                    audio_pt,
+                    len(payload),
+                )
+                self._manager._notify()
+            elif self.audio_packets_sent % 50 == 0:
+                self._manager._notify()
         except OSError as err:
             _LOGGER.debug("Failed to send SIP mic RTP packet to %s: %s", dest, err)
 
@@ -392,37 +447,76 @@ class SipMediaBridge:
         writer.write(raw)
         await writer.drain()
 
-    async def _keepalive_silence_loop(self, client: _MediaRtspClient, audio_pt: int) -> None:
-        """Send gentle G.711 silence until real doorbell audio arrives so WebRTC starts cleanly."""
-        ssrc = random.randint(1, 0xFFFFFFFF)
-        seq = random.randint(0, 0xFFFF)
-        ts = random.randint(0, 0x7FFFFFFF)
+    async def _keepalive_loop(
+        self, client: _MediaRtspClient, audio_pt: int, video_pt: int
+    ) -> None:
+        """Send gentle G.711 silence + minimal black H.264 IDR until real doorbell RTP arrives."""
+        aud_ssrc = random.randint(1, 0xFFFFFFFF)
+        aud_seq = random.randint(0, 0xFFFF)
+        aud_ts = random.randint(0, 0x7FFFFFFF)
+        vid_ssrc = random.randint(1, 0xFFFFFFFF)
+        vid_seq = random.randint(0, 0xFFFF)
+        vid_ts = random.randint(0, 0x7FFFFFFF)
         silence = (b"\xd5" if audio_pt == 8 else b"\xff") * 160
+        tick = 0
         try:
             while (
                 not client.closed
                 and client.playing
                 and not client.writer.is_closing()
-                and not self._received_real_audio
+                and (not self._received_real_audio or not self._received_real_video)
             ):
-                if client.audio_ch is not None:
+                wrote = False
+                if not self._received_real_audio and client.audio_ch is not None:
                     pkt = (
                         struct.pack(
                             "!BBHII",
                             0x80,
                             audio_pt & 0x7F,
-                            seq & 0xFFFF,
-                            ts & 0xFFFFFFFF,
-                            ssrc,
+                            aud_seq & 0xFFFF,
+                            aud_ts & 0xFFFFFFFF,
+                            aud_ssrc,
                         )
                         + silence
                     )
                     client.writer.write(
                         b"$" + struct.pack("!BH", client.audio_ch, len(pkt)) + pkt
                     )
+                    aud_seq = (aud_seq + 1) & 0xFFFF
+                    aud_ts = (aud_ts + 160) & 0xFFFFFFFF
+                    wrote = True
+
+                # Send a minimal 16x16 black H.264 SPS+PPS+IDR every 0.5s (25 ticks)
+                if (
+                    not self._received_real_video
+                    and client.video_ch is not None
+                    and tick % 25 == 0
+                ):
+                    for idx, nal in enumerate(
+                        (_PLACEHOLDER_SPS, _PLACEHOLDER_PPS, _PLACEHOLDER_IDR)
+                    ):
+                        marker = 0x80 if idx == 2 else 0x00
+                        vpkt = (
+                            struct.pack(
+                                "!BBHII",
+                                0x80,
+                                marker | (video_pt & 0x7F),
+                                vid_seq & 0xFFFF,
+                                vid_ts & 0xFFFFFFFF,
+                                vid_ssrc,
+                            )
+                            + nal
+                        )
+                        client.writer.write(
+                            b"$" + struct.pack("!BH", client.video_ch, len(vpkt)) + vpkt
+                        )
+                        vid_seq = (vid_seq + 1) & 0xFFFF
+                    vid_ts = (vid_ts + 45000) & 0xFFFFFFFF
+                    wrote = True
+
+                if wrote:
                     await client.writer.drain()
-                    seq = (seq + 1) & 0xFFFF
-                    ts = (ts + 160) & 0xFFFFFFFF
+                tick += 1
                 await asyncio.sleep(0.02)
         except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError, OSError):
             pass
@@ -458,6 +552,13 @@ class SipMediaBridge:
                 cseq = headers.get("cseq", "1")
                 if "/backchannel" in uri:
                     is_backchannel = True
+                _LOGGER.debug(
+                    "SIP media RTSP <<< %s %s (cseq=%s, backchannel=%s)",
+                    method,
+                    uri,
+                    cseq,
+                    is_backchannel,
+                )
 
                 if method == "OPTIONS":
                     await self._send_rtsp_response(
@@ -484,6 +585,8 @@ class SipMediaBridge:
                     else:
                         has_video, video_pt, video_fmtp = _extract_video_sdp_params(remote_sdp)
                         self._video_pt = video_pt
+                        if "sprop-parameter-sets" not in video_fmtp.lower():
+                            video_fmtp = f"{video_fmtp};sprop-parameter-sets={_PLACEHOLDER_SPROP}"
                         sdp_lines = [
                             "v=0",
                             "o=- 0 0 IN IP4 127.0.0.1",
@@ -540,7 +643,7 @@ class SipMediaBridge:
                         self._media_clients.add(media_client)
                         audio_pt, _ = _extract_audio_pt(self._manager.active_remote_sdp)
                         silence_task = asyncio.create_task(
-                            self._keepalive_silence_loop(media_client, audio_pt)
+                            self._keepalive_loop(media_client, audio_pt, self._video_pt)
                         )
                 elif method == "GET_PARAMETER":
                     await self._send_rtsp_response(writer, cseq, [f"Session: {session_id}"])

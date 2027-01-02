@@ -1,5 +1,14 @@
 # Changelog (Custom Component)
 
+## 2026.12.6-beta.12 - 2027-01-02
+
+### Improved
+
+- **SIP Camera (`sip_media.py` / `indoor_extension.py`)**:
+  - Use a single shared UDP RTP port (preferring `9654`, falling back to ephemeral) and include Hikvision's `200 OK` SDP session attributes (`a=doorFloor:0`, `a=doorType:0`, `a=isSpecialType:2`, `a=version:V2.0.0`) matching real Hikvision indoor extensions
+  - Send `sprop-parameter-sets` + a minimal 16×16 H.264 Baseline black-frame keepalive while ringing (stopped as soon as real doorbell video arrives) so Home Assistant's `go2rtc` finishes WebRTC video negotiation immediately instead of staying on *Connecting...*
+  - Added detailed `DEBUG` logging for SIP SDP bodies, RTSP `DESCRIBE`/`SETUP`/`PLAY`, `go2rtc` WebRTC events, and incoming/outgoing UDP RTP packets (plus live HA state updates for RTP packet counters)
+
 ## 2026.12.6-beta.11 - 2027-01-02
 
 ### Added

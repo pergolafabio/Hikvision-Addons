@@ -1758,6 +1758,8 @@ class IndoorExtensionManager:
         target = addr or (self._hub.config.ip, self._sip_server_port)
         raw = pkt.to_bytes()
         _LOGGER.debug("SIP >>> %s:%d %s", target[0], target[1], pkt.start_line)
+        if _LOGGER.isEnabledFor(logging.DEBUG) and pkt.body and "Authorization" not in pkt.start_line:
+            _LOGGER.debug("SIP >>> body (%d bytes):\n%s", len(pkt.body), pkt.body)
         self._transport.sendto(raw, target)
 
     async def _async_perform_register(self, expires: int) -> bool:
@@ -1811,6 +1813,8 @@ class IndoorExtensionManager:
             return
 
         _LOGGER.debug("SIP <<< %s:%d %s", addr[0], addr[1], pkt.start_line)
+        if _LOGGER.isEnabledFor(logging.DEBUG) and pkt.body:
+            _LOGGER.debug("SIP <<< body (%d bytes):\n%s", len(pkt.body), pkt.body)
 
         if pkt.is_response:
             self._handle_sip_response(pkt, addr)
@@ -2228,11 +2232,22 @@ class IndoorExtensionManager:
         )
         lines = [
             "v=0",
-            f"o=HomeAssistant {session_id} {session_id} IN IP4 {self.local_ip}",
-            "s=HomeAssistant",
+            f"o={self.serial_number} {session_id} {session_id} IN IP4 {self.local_ip}",
+            "s=Talk session",
             f"c=IN IP4 {self.local_ip}",
             "t=0 0",
         ]
+        if accept_video and video_port > 0:
+            lines.extend(
+                [
+                    "a=doorFloor:0",
+                    "a=responseType:0",
+                    "a=doorType:0",
+                    "a=isSpecialType:2",
+                    "a=isConfirm:0",
+                    "a=version:V2.0.0",
+                ]
+            )
         offered_media = re.findall(r"(?m)^m=(\S+)\s+\d+\s+(\S+)\s+([^\r\n]+)", remote_sdp or "")
         if not offered_media:
             lines.extend(
