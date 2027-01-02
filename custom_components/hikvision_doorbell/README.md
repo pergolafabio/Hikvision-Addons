@@ -42,6 +42,8 @@ Native two-way audio in Home Assistant (2026.11+) is a Labs feature and must be 
 1. Go to **Settings → System → Labs** and enable **Two-way audio**.
 2. Access Home Assistant over **HTTPS** (required by browsers to grant microphone permission).
 
+> **Troubleshooting progressive video/audio latency (e.g. DS-KV6133-WME1):** If native WebRTC two-way audio develops progressive video latency, open your outdoor station's web UI (**Configuration → Video/Audio → Audio**) and verify that **Audio Encoding** is set to **G.711ulaw** (or G.711alaw) and **Audio Sampling Rate** is **8 kHz** rather than `16 kHz`.
+
 ## Virtual Indoor Station / Extension (Instant Ring & SIP Call Control)
 
 If your device **does not push ring events** over the SDK/ISAPI (for example apartment setups without access to the outdoor station, or models/firmware where `callStatus` polling is otherwise required) — or if your device **does not support ISAPI/SDK `answer`, `reject`, or `hangUp`** — Home Assistant can register itself over SIP in two roles depending on which device you target:
@@ -66,7 +68,8 @@ Go to **Settings → Devices & Services → Add Integration → Hikvision Doorbe
 ### Virtual Indoor Device Entities
 
 - **Connected** (`binary_sensor`, diagnostic) & **Registration status** (`sensor`, diagnostic): shows live SIP registration state, assigned channel, SIP number, serial, and local port.
-- **Call state** (`sensor`): instant push state (`idle`, `ringing`, `answered`, `rejected`, `hangup`) driven by SIP `INVITE` / `CANCEL` / `BYE`, with originator attributes (`originator`, `originator_name`, `originator_number`, `originator_ip`, `originator_uri`, `call_id`, `active_call_count`, `active_calls`) so you can tell which doorstation is calling when multiple outdoor stations ring the same indoor panel.
+- **Call state** (`sensor`): instant push state (`idle`, `ringing`, `answered`, `rejected`, `hangup`) driven by SIP `INVITE` / `CANCEL` / `BYE`, with originator attributes (`originator`, `originator_name`, `originator_number`, `originator_ip`, `originator_uri`, `call_id`, `active_call_count`, `active_calls`) and last-call summary (`last_call_result`, `last_call_start`, `last_call_end`, `last_call_duration`, `last_call_talk_duration`, `last_call_originator`).
+- **Last call result** (`sensor`, enum): records `answered`, `rejected`, or `missed` for each completed call, with `start_time`, `end_time`, `duration`, `talk_duration`, and `originator` attributes for easy call history and missed-call alerts.
 - **Answer call**, **Reject call**, **Hangup call** (`button`): SIP-based call controls (`200 OK` + SDP, `603 Decline`, `BYE`) targeting the active call's exact SIP dialog, plus a **Re-register** config button. The `hikvision_doorbell.call_signal` service also accepts an optional `call_id` to answer, reject, or hang up a specific call in automations.
 - **Ring** & **Extension event** (`event`) + **Activity (Logbook)**: native HA event entities and timeline entries on the device showing who called, answered, rejected, hung up, or cancelled.
 

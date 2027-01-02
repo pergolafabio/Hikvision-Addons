@@ -194,10 +194,22 @@ def _describe_indoor_extension_event(event_type: str, data: dict[str, Any]) -> t
     if event_type == "rejected":
         msg = f"Call rejected (from {originator})" if originator else "Call rejected"
         return msg, "mdi:phone-cancel"
-    if event_type in ("hangup", "cancelled", "call_ended"):
-        label = {"hangup": "Call hung up", "cancelled": "Call cancelled", "call_ended": "Call ended"}[event_type]
-        msg = f"{label} (from {originator})" if originator else label
-        return msg, "mdi:phone-hangup"
+    if event_type in ("hangup", "cancelled", "call_ended", "timeout"):
+        label = {
+            "hangup": "Call hung up",
+            "cancelled": "Call cancelled",
+            "call_ended": "Call ended",
+            "timeout": "Call missed",
+        }[event_type]
+        duration = data.get("duration")
+        parts: list[str] = []
+        if originator:
+            parts.append(f"from {originator}")
+        if isinstance(duration, (int, float)) and duration > 0:
+            parts.append(f"{round(duration)}s")
+        msg = f"{label} ({', '.join(parts)})" if parts else label
+        icon = "mdi:phone-missed" if event_type == "timeout" else "mdi:phone-hangup"
+        return msg, icon
     return f"Virtual indoor: {_humanize(event_type)}", "mdi:phone"
 
 

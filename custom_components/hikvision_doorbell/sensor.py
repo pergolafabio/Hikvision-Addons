@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from homeassistant.components.sensor import SensorEntity
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -31,6 +31,8 @@ class HikvisionDoorbellSensor(HikvisionDoorbellEntity, SensorEntity):
         device_info: DeviceInfo | None = None,
         icon: str | None = None,
         entity_category: EntityCategory | None = None,
+        device_class: SensorDeviceClass | None = None,
+        options: list[str] | None = None,
         always_available: bool = False,
     ) -> None:
         super().__init__(
@@ -45,6 +47,10 @@ class HikvisionDoorbellSensor(HikvisionDoorbellEntity, SensorEntity):
         self._attrs_fn = attrs_fn
         if entity_category is not None:
             self._attr_entity_category = entity_category
+        if device_class is not None:
+            self._attr_device_class = device_class
+        if options is not None:
+            self._attr_options = options
 
     @property
     def native_value(self) -> Any:
@@ -184,6 +190,18 @@ async def async_setup_entry(
                     attrs_fn=lambda: ext.call_attributes,
                     device_info=hub.extension_device_info,
                     icon="mdi:bell-ring",
+                    always_available=True,
+                ),
+                HikvisionDoorbellSensor(
+                    hub,
+                    "indoor_ext_last_call_result",
+                    "Last call result",
+                    lambda: ext.last_call_result,
+                    attrs_fn=lambda: ext.last_call_attributes,
+                    device_info=hub.extension_device_info,
+                    icon="mdi:phone-log",
+                    device_class=SensorDeviceClass.ENUM,
+                    options=["answered", "rejected", "missed"],
                     always_available=True,
                 ),
             ]

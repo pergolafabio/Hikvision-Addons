@@ -511,6 +511,7 @@ class DoorbellHub:
         # Background tasks
         self._tasks: list[asyncio.Task] = []
         self._snapshot_task: Optional[asyncio.Task] = None
+        self._snapshot_lock = asyncio.Lock()
         self._motion_clear_task: Optional[asyncio.Task] = None
         self._poll_error_logged: set[str] = set()
 
@@ -1547,15 +1548,21 @@ class DoorbellHub:
                 _LOGGER.debug("HTTP snapshot failed on channel %s for %s: %s", channel, self.config.name, err)
         return None
 
+    async def async_fetch_snapshot(self) -> Optional[bytes]:
+        """Fetch a fresh JPEG snapshot without updating Latest Snapshot or logging Activity."""
+        async with self._snapshot_lock:
+            # Fast path: HTTP ISAPI Digest in HA Core (never touches OpenSSL in SDK worker)
+            data = await self.hass.async_add_executor_job(self._fetch_http_snapshot)
+            if not data and self._runtime is not None:
+                # Fallback: SDK snapshot capture inside isolated worker
+                res = await self._runtime.async_call("take_snapshot", {"entry_id": self.entry_id})
+                img_b64 = res.get("image_b64")
+                if img_b64:
+                    data = base64.b64decode(img_b64)
+            return data
+
     async def async_take_snapshot(self) -> Optional[bytes]:
-        # Fast path: HTTP ISAPI Digest in HA Core (never touches OpenSSL in SDK worker)
-        data = await self.hass.async_add_executor_job(self._fetch_http_snapshot)
-        if not data:
-            # Fallback: SDK snapshot capture inside isolated worker
-            res = await self._runtime.async_call("take_snapshot", {"entry_id": self.entry_id})
-            img_b64 = res.get("image_b64")
-            if img_b64:
-                data = base64.b64decode(img_b64)
+        data = await self.async_fetch_snapshot()
         if data:
             self._update_snapshot_bytes(data)
             size_kb = max(1, round(len(data) / 1024))

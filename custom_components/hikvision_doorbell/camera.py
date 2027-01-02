@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import datetime
 import logging
+import time
 from typing import Any
 from urllib.parse import quote
 
@@ -36,6 +38,7 @@ from .isapi_audio import IsapiBackchannelBridge
 _LOGGER = logging.getLogger(__name__)
 
 PARALLEL_UPDATES = 1
+_CAMERA_STILL_MAX_AGE_SECONDS = 5.0
 
 
 class HikvisionDoorbellCamera(HikvisionDoorbellEntity, Camera):
@@ -54,6 +57,8 @@ class HikvisionDoorbellCamera(HikvisionDoorbellEntity, Camera):
         self._webrtc_sessions: dict[str, Any] = {}
         self._pending_candidates: dict[str, list[RTCIceCandidateInit]] = {}
         self._audio_bridge: IsapiBackchannelBridge | None = None
+        self._cached_image: bytes | None = None
+        self._cached_image_time: float = 0.0
 
     async def async_will_remove_from_hass(self) -> None:
         """Clean up local RTSP->ISAPI two-way audio bridge on unload."""
@@ -92,10 +97,35 @@ class HikvisionDoorbellCamera(HikvisionDoorbellEntity, Camera):
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
-        """Return a JPEG snapshot from the doorbell."""
-        if self._hub.latest_snapshot_bytes:
+        """Return a fresh JPEG snapshot from the doorbell (reusing stills for up to 5 s)."""
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        snap_time = self._hub.latest_snapshot_time
+        if (
+            self._hub.latest_snapshot_bytes
+            and snap_time is not None
+            and (now_utc - snap_time).total_seconds() <= _CAMERA_STILL_MAX_AGE_SECONDS
+        ):
             return self._hub.latest_snapshot_bytes
-        return await self._hub.async_take_snapshot()
+
+        now_mono = time.monotonic()
+        if (
+            self._cached_image is not None
+            and (now_mono - self._cached_image_time) <= _CAMERA_STILL_MAX_AGE_SECONDS
+        ):
+            return self._cached_image
+
+        try:
+            fresh = await self._hub.async_fetch_snapshot()
+        except Exception as err:
+            _LOGGER.debug("Fresh camera snapshot failed for %s: %s", self._hub.config.name, err)
+            fresh = None
+
+        if fresh:
+            self._cached_image = fresh
+            self._cached_image_time = time.monotonic()
+            return fresh
+
+        return self._cached_image or self._hub.latest_snapshot_bytes
 
     def _get_go2rtc_provider(self) -> Any | None:
         """Return Home Assistant's built-in go2rtc WebRTCProvider if loaded."""

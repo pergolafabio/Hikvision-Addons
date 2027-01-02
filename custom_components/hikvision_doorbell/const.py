@@ -286,4 +286,5 @@ EXTENSION_EVENT_TYPES: list[str] = [
     "hangup",
     "cancelled",
     "call_ended",
+    "timeout",
 ]

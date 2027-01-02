@@ -12,6 +12,7 @@ import random
 import re
 import socket
 import struct
+import time
 from typing import TYPE_CHECKING, Any, Optional
 import xml.etree.ElementTree as ET
 
@@ -679,6 +680,12 @@ class _ActiveSIPCall:
     state: str = "ringing"  # ringing | answered
     out_cseq: int = 1
     remote_sdp: str = ""
+    started_at: datetime.datetime = field(
+        default_factory=lambda: datetime.datetime.now(datetime.timezone.utc)
+    )
+    started_mono: float = field(default_factory=time.monotonic)
+    answered_at: Optional[datetime.datetime] = None
+    answered_mono: Optional[float] = None
     ack_event: asyncio.Event = field(default_factory=asyncio.Event)
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -690,6 +697,7 @@ class _ActiveSIPCall:
             "originator_name": self.originator_name,
             "originator_number": self.originator_number,
             "originator_ip": self.originator_ip,
+            "start_time": self.started_at.isoformat(timespec="seconds"),
         }
 
 
@@ -819,6 +827,7 @@ class _SIPProbeProtocol(asyncio.DatagramProtocol):
         self._from_tag = "".join(random.choice("0123456789abcdef") for _ in range(8))
         self._cseq = 1
         self._unregistering = False
+        self._auth_sent = False
 
     def _build_reg(self, expires: int, auth_header: Optional[str] = None) -> bytes:
         branch = f"z9hG4bK{random.randint(100000, 999999)}"
@@ -866,8 +875,13 @@ class _SIPProbeProtocol(asyncio.DatagramProtocol):
         pkt = SIPPacket.parse(data)
         if not pkt.is_response:
             return
+        if pkt.get_header("Call-ID") != self._call_id:
+            return
         code = pkt.status_code
         if code == 401 and self.transport is not None:
+            if self._auth_sent:
+                self._future.set_result((False, "invalid_auth"))
+                return
             www_auth = pkt.get_header("WWW-Authenticate")
             if not www_auth:
                 self._future.set_result((False, "cannot_connect"))
@@ -877,6 +891,7 @@ class _SIPProbeProtocol(asyncio.DatagramProtocol):
                 auth_val = build_digest_auth(
                     www_auth, "REGISTER", self._reg_number, self._password, uri
                 )
+                self._auth_sent = True
                 self._cseq += 1
                 self.transport.sendto(
                     self._build_reg(expires=0 if self._unregistering else 60, auth_header=auth_val),
@@ -888,6 +903,7 @@ class _SIPProbeProtocol(asyncio.DatagramProtocol):
             if not self._unregistering and self.transport is not None:
                 # Immediately send best-effort Expires: 0 so probe leaves no stale registration
                 self._unregistering = True
+                self._auth_sent = False
                 self._cseq += 1
                 try:
                     self.transport.sendto(self._build_reg(expires=0), addr)
@@ -987,6 +1003,8 @@ class IndoorExtensionManager:
         self.registration_status: str = "initializing"
         self.call_state: str = "idle"
         self.call_attributes: dict[str, Any] = {}
+        self.last_call_result: Optional[str] = None
+        self.last_call_attributes: dict[str, Any] = {}
         self.last_registered: Optional[str] = None
         self.last_error: Optional[str] = None
         self.panel_register_status: Optional[str] = None
@@ -1001,6 +1019,7 @@ class IndoorExtensionManager:
         self._reg_call_id: str = ""
         self._reg_cseq: int = 0
         self._reg_from_tag: str = ""
+        self._reg_auth_sent: bool = False
         self._calls: dict[str, _ActiveSIPCall] = {}
         self._had_successful_reg: bool = False
         self._last_error_logged: Optional[str] = None
@@ -1054,16 +1073,67 @@ class IndoorExtensionManager:
             "remote_ip": call.remote_ip or None,
             "call_id": call.call_id,
             "channel": self.channel,
+            "start_time": call.started_at.isoformat(timespec="seconds"),
             "last_event": last_event,
             "active_call_count": len(active_list),
             "active_calls": active_list,
         }
+        if call.answered_at is not None:
+            attrs["answered_time"] = call.answered_at.isoformat(timespec="seconds")
+        if self.last_call_result is not None:
+            attrs["last_call_result"] = self.last_call_result
+            if "start_time" in self.last_call_attributes:
+                attrs["last_call_start"] = self.last_call_attributes["start_time"]
+            if "end_time" in self.last_call_attributes:
+                attrs["last_call_end"] = self.last_call_attributes["end_time"]
+            if "duration" in self.last_call_attributes:
+                attrs["last_call_duration"] = self.last_call_attributes["duration"]
+            if "talk_duration" in self.last_call_attributes:
+                attrs["last_call_talk_duration"] = self.last_call_attributes["talk_duration"]
+            if "originator" in self.last_call_attributes:
+                attrs["last_call_originator"] = self.last_call_attributes["originator"]
         if call.user_agent:
             attrs["originator_user_agent"] = call.user_agent
         for extra_key in ("door_floor", "door_type", "lock_num"):
             if extra_key in call.extra:
                 attrs[extra_key] = call.extra[extra_key]
         return attrs
+
+    def _record_call_result(
+        self, ended: _ActiveSIPCall, event_name: str
+    ) -> tuple[str, dict[str, Any]]:
+        """Classify a completed SIP call as answered / rejected / missed with timing details."""
+        ended_at = datetime.datetime.now(datetime.timezone.utc)
+        now_mono = time.monotonic()
+        duration = round(max(0.0, now_mono - ended.started_mono), 1)
+        if ended.answered_mono is not None:
+            result = "answered"
+            talk_duration = round(max(0.0, now_mono - ended.answered_mono), 1)
+        elif event_name in ("rejected", "hangup"):
+            result = "rejected"
+            talk_duration = 0.0
+        else:
+            result = "missed"
+            talk_duration = 0.0
+
+        summary: dict[str, Any] = {
+            "start_time": ended.started_at.isoformat(timespec="seconds"),
+            "end_time": ended_at.isoformat(timespec="seconds"),
+            "duration": duration,
+            "talk_duration": talk_duration,
+            "originator": ended.originator or ended.caller,
+            "originator_name": ended.originator_name,
+            "originator_number": ended.originator_number,
+            "originator_ip": ended.originator_ip,
+            "call_id": ended.call_id,
+            "last_event": event_name,
+        }
+        if ended.answered_at is not None:
+            summary["answered_time"] = ended.answered_at.isoformat(timespec="seconds")
+
+        self.last_call_result = result
+        self.last_call_attributes = summary
+        return result, summary
 
     def _cancel_ring_reset(self, call_id: str) -> None:
         task = self._ring_reset_tasks.pop(call_id, None)
@@ -1473,22 +1543,31 @@ class IndoorExtensionManager:
 
     async def _reregister_loop(self) -> None:
         retry_delay = 15
+        auth_fail_count = 0
         while not self._stopping:
             ok = await self._async_perform_register(expires=self.expires_seconds)
             if ok:
                 retry_delay = 15
+                auth_fail_count = 0
                 if not self._standalone:
                     await self._async_refresh_panel_status()
                 wait_seconds = self.reregister_interval
-            else:
-                wait_seconds = retry_delay
-                retry_delay = min(retry_delay * 2, 60)
-                if self._can_provision and self.registration_status == "auth_failed" and self.supported:
-                    # Panel may have rebooted or dropped channel; re-provision before next retry
+            elif self.registration_status == "auth_failed":
+                auth_fail_count += 1
+                if self._can_provision and self.supported and auth_fail_count == 1:
+                    # Panel may have rebooted or dropped channel; re-provision once promptly
                     try:
                         await self._async_provision_current_target()
                     except Exception as err:
                         _LOGGER.debug("Channel re-provision retry failed: %s", err)
+                    wait_seconds = 15
+                else:
+                    # Back off to 2-5 minutes on repeated auth failures to avoid station lockout
+                    wait_seconds = min(120 * auth_fail_count, 300)
+            else:
+                auth_fail_count = 0
+                wait_seconds = retry_delay
+                retry_delay = min(retry_delay * 2, 60)
             try:
                 await asyncio.sleep(wait_seconds)
             except asyncio.CancelledError:
@@ -1655,6 +1734,7 @@ class IndoorExtensionManager:
         self._reg_call_id = "".join(random.choice("0123456789") for _ in range(10))
         self._reg_from_tag = "".join(random.choice("0123456789abcdef") for _ in range(8))
         self._reg_cseq = 1
+        self._reg_auth_sent = False
         self._pending_expires = expires
 
         fut: asyncio.Future[bool] = self._hub.hass.loop.create_future()
@@ -1716,7 +1796,30 @@ class IndoorExtensionManager:
             )
 
         if cseq_method == "REGISTER":
+            if pkt.get_header("Call-ID") != self._reg_call_id:
+                return
+            if self._pending_reg_future is None or self._pending_reg_future.done():
+                return
+
             if code == 401:
+                if self._reg_auth_sent:
+                    err = f"SIP REGISTER unauthorized ({pkt.start_line})"
+                    _LOGGER.warning("%s: %s", self._hub.config.name, err)
+                    self._set_reg_state("auth_failed", False, error=err)
+                    if self._last_error_logged != err:
+                        self._last_error_logged = err
+                        self._hub.fire_extension_event(
+                            "registration_failed",
+                            {
+                                "status_code": code,
+                                "reason": pkt.start_line,
+                                "reg_number": self.reg_number,
+                                "target_mode": self._target_mode,
+                            },
+                        )
+                    self._finish_reg_future(False)
+                    return
+
                 www_auth = pkt.get_header("WWW-Authenticate")
                 if not www_auth:
                     self._finish_reg_future(False)
@@ -1726,6 +1829,7 @@ class IndoorExtensionManager:
                     auth_val = build_digest_auth(
                         www_auth, "REGISTER", self.reg_number, self._sip_password, uri
                     )
+                    self._reg_auth_sent = True
                     self._reg_cseq += 1
                     auth_pkt = self._build_register_packet(
                         self._reg_cseq, self._pending_expires, auth_header=auth_val
@@ -1982,7 +2086,7 @@ class IndoorExtensionManager:
                 if stale is not None and stale.state == "ringing":
                     self._calls.pop(expected_call_id, None)
                     self._ring_reset_tasks.pop(expected_call_id, None)
-                    self._sync_call_state_after_removal(stale, "timeout", emit_event=False)
+                    self._sync_call_state_after_removal(stale, "timeout", emit_event=True)
             except asyncio.CancelledError:
                 pass
 
@@ -2044,7 +2148,13 @@ class IndoorExtensionManager:
         pulse_state: Optional[str] = None,
         emit_event: bool = True,
     ) -> None:
+        result, summary = self._record_call_result(ended, event_name)
         ended_attrs = self._build_call_attrs(ended, event_name)
+        ended_attrs["call_result"] = result
+        ended_attrs["end_time"] = summary["end_time"]
+        ended_attrs["duration"] = summary["duration"]
+        ended_attrs["talk_duration"] = summary["talk_duration"]
+
         remaining = self._active_call
         if remaining is None:
             if pulse_state:
@@ -2152,6 +2262,8 @@ class IndoorExtensionManager:
                 call, "SIP/2.0 200 OK", sdp=self._build_answer_sdp(call.remote_sdp)
             )
             call.state = "answered"
+            call.answered_at = datetime.datetime.now(datetime.timezone.utc)
+            call.answered_mono = time.monotonic()
             attrs = self._build_call_attrs(call, "answered")
             self._set_call_state("answered", attrs)
             self._hub.fire_extension_event("answered", attrs)

@@ -1,5 +1,18 @@
 # Changelog (Custom Component)
 
+## 2026.12.6-beta.10 - 2027-01-02
+
+### Added
+
+- Added **Last call result** (`answered` / `rejected` / `missed`) enum sensor on Virtual Indoor devices with `start_time`, `end_time`, `duration`, `talk_duration`, and `originator` attributes (also mirrored on the **Call state** sensor and call-ended events) for call history and missed-call alerts
+- Included call duration in Virtual Indoor Activity / Logbook entries for finished, cancelled, hung-up, and timed-out calls
+- Added two-way audio troubleshooting tip in `README.md` for progressive WebRTC latency when the outdoor station audio sampling rate is set to `16 kHz` instead of `8 kHz` / `G.711ulaw` (closes [#4](https://github.com/pergolafabio/hikvision-doorbell/issues/4))
+
+### Fixed
+
+- Fixed endless SIP `REGISTER` loop when a station responds with `401 Unauthorized` to a wrong password (fixes [#5](https://github.com/pergolafabio/hikvision-doorbell/issues/5)): both the setup probe (`_SIPProbeProtocol`) and runtime registration (`IndoorExtensionManager`) now send Digest credentials once per attempt, treat a second `401` immediately as `invalid_auth` / `auth_failed`, and back off to 2–5 minutes on repeated auth failures to prevent station lockouts
+- Fixed `camera` entity (`async_camera_image`) returning a stale `latest_snapshot_bytes` from a previous visitor forever — it now reuses recent snapshots for up to `5 s` and fetches a fresh snapshot afterward without overwriting the `Latest Snapshot` image entity or spamming Activity logs
+
 ## 2026.12.6-beta.9 - 2027-01-01
 
 ### Fixed
