@@ -22,6 +22,7 @@ from requests.auth import HTTPDigestAuth
 from homeassistant.exceptions import HomeAssistantError
 
 from .const import RING_RESET_SECONDS
+from .sip_media import SipMediaBridge
 
 if TYPE_CHECKING:
     from .hub import DoorbellHub
@@ -1021,8 +1022,36 @@ class IndoorExtensionManager:
         self._reg_from_tag: str = ""
         self._reg_auth_sent: bool = False
         self._calls: dict[str, _ActiveSIPCall] = {}
+        self.media_bridge: Optional[SipMediaBridge] = None
         self._had_successful_reg: bool = False
         self._last_error_logged: Optional[str] = None
+
+    @property
+    def active_remote_sdp(self) -> str:
+        call = self._active_call
+        return call.remote_sdp if call is not None else ""
+
+    @property
+    def active_rtp_audio_dest(self) -> Optional[tuple[str, int]]:
+        call = self._active_call
+        if call is None:
+            return None
+        ip = call.remote_rtp_ip or call.remote_ip
+        port = call.remote_rtp_port
+        if ip and port:
+            return (ip, port)
+        return None
+
+    async def async_ensure_media_bridge(self) -> SipMediaBridge:
+        """Start (or reuse) the local SIP RTP <-> loopback RTSP bridge."""
+        created = self.media_bridge is None
+        if created:
+            self.media_bridge = SipMediaBridge(self)
+        assert self.media_bridge is not None
+        await self.media_bridge.async_start()
+        if created and self.has_active_call:
+            self.media_bridge.on_call_started(self.active_remote_sdp)
+        return self.media_bridge
 
     @property
     def _active_call(self) -> Optional[_ActiveSIPCall]:
@@ -1635,6 +1664,13 @@ class IndoorExtensionManager:
         self._ring_reset_tasks.clear()
         self._calls.clear()
 
+        if self.media_bridge is not None:
+            try:
+                await self.media_bridge.async_stop()
+            except Exception as err:
+                _LOGGER.debug("Error stopping SIP media bridge: %s", err)
+            self.media_bridge = None
+
         if self.connected and self._transport is not None and not self._transport.is_closing():
             try:
                 await asyncio.wait_for(self._async_perform_register(expires=0), timeout=3.0)
@@ -2043,6 +2079,8 @@ class IndoorExtensionManager:
             extra=extra_sdp,
         )
         self._calls[call_id] = call
+        if self.media_bridge is not None and len(self._calls) == 1:
+            self.media_bridge.on_call_started(pkt.body)
 
         _LOGGER.info(
             "Incoming SIP call on %s from %s (number=%s, ip=%s, via=%s, call_id=%s)",
@@ -2157,6 +2195,8 @@ class IndoorExtensionManager:
 
         remaining = self._active_call
         if remaining is None:
+            if self.media_bridge is not None:
+                self.media_bridge.on_call_ended()
             if pulse_state:
                 self._set_call_state(pulse_state, ended_attrs)
             if emit_event:
@@ -2173,10 +2213,19 @@ class IndoorExtensionManager:
     # Call control actions (Answer / Reject / Hangup)
     # ------------------------------------------------------------------
 
-    def _build_answer_sdp(self, remote_sdp: str = "") -> str:
-        """Build an RFC 3264 SDP answer matching every offered m= line (refusing video with port 0)."""
+    def _build_answer_sdp(self, remote_sdp: str = "", *, accept_video: bool = False) -> str:
+        """Build an RFC 3264 SDP answer matching every offered m= line."""
         session_id = str(random.randint(1000000, 9999999))
-        rtp_port = 10000 + (self.channel or 5) * 2
+        audio_port = (
+            self.media_bridge.audio_port
+            if self.media_bridge is not None and self.media_bridge.audio_port
+            else 10000 + (self.channel or 5) * 2
+        )
+        video_port = (
+            self.media_bridge.video_port
+            if accept_video and self.media_bridge is not None and self.media_bridge.video_port
+            else 0
+        )
         lines = [
             "v=0",
             f"o=HomeAssistant {session_id} {session_id} IN IP4 {self.local_ip}",
@@ -2188,9 +2237,10 @@ class IndoorExtensionManager:
         if not offered_media:
             lines.extend(
                 [
-                    f"m=audio {rtp_port} RTP/AVP 0 8",
+                    f"m=audio {audio_port} RTP/AVP 0 8",
                     "a=rtpmap:0 PCMU/8000",
                     "a=rtpmap:8 PCMA/8000",
+                    "a=ptime:20",
                     "a=sendrecv",
                 ]
             )
@@ -2198,17 +2248,30 @@ class IndoorExtensionManager:
             for media_type, proto, fmts_raw in offered_media:
                 fmts = fmts_raw.strip().split()
                 first_fmt = fmts[0] if fmts else "0"
-                if media_type.lower() == "audio":
+                mtype = media_type.lower()
+                if mtype == "audio":
                     accepted = [f for f in ("0", "8") if f in fmts] or ["0", "8"]
-                    lines.append(f"m=audio {rtp_port} {proto} {' '.join(accepted)}")
+                    lines.append(f"m=audio {audio_port} {proto} {' '.join(accepted)}")
                     if "0" in accepted:
                         lines.append("a=rtpmap:0 PCMU/8000")
                     if "8" in accepted:
                         lines.append("a=rtpmap:8 PCMA/8000")
                     lines.append("a=ptime:20")
                     lines.append("a=sendrecv")
+                elif mtype == "video" and video_port > 0:
+                    lines.append(f"m=video {video_port} {proto} {first_fmt}")
+                    rtpmap_m = re.search(rf"(?m)^a=rtpmap:{re.escape(first_fmt)}\s+([^\r\n]+)", remote_sdp)
+                    lines.append(
+                        f"a=rtpmap:{first_fmt} {rtpmap_m.group(1).strip()}"
+                        if rtpmap_m
+                        else f"a=rtpmap:{first_fmt} H264/90000"
+                    )
+                    fmtp_m = re.search(rf"(?m)^a=fmtp:{re.escape(first_fmt)}\s+([^\r\n]+)", remote_sdp)
+                    if fmtp_m:
+                        lines.append(f"a=fmtp:{first_fmt} {fmtp_m.group(1).strip()}")
+                    lines.append("a=recvonly")
                 else:
-                    # Refuse video or other non-audio media streams with port 0 (RFC 3264)
+                    # Refuse video (when not accepting media) or other streams with port 0 (RFC 3264)
                     lines.append(f"m={media_type} 0 {proto} {first_fmt}")
         return "\r\n".join(lines) + "\r\n"
 
@@ -2258,8 +2321,11 @@ class IndoorExtensionManager:
         call = self._resolve_call(call_id, require_state="ringing")
         if call is not None:
             self._cancel_ring_reset(call.call_id)
+            await self.async_ensure_media_bridge()
             self._send_invite_final_response(
-                call, "SIP/2.0 200 OK", sdp=self._build_answer_sdp(call.remote_sdp)
+                call,
+                "SIP/2.0 200 OK",
+                sdp=self._build_answer_sdp(call.remote_sdp, accept_video=True),
             )
             call.state = "answered"
             call.answered_at = datetime.datetime.now(datetime.timezone.utc)

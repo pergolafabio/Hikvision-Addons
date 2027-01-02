@@ -287,12 +287,215 @@ class HikvisionDoorbellCamera(HikvisionDoorbellEntity, Camera):
             super().close_webrtc_session(session_id)
 
 
+class HikvisionVirtualIndoorCamera(HikvisionDoorbellEntity, Camera):
+    """SIP-only camera with two-way audio for Virtual Indoor Extension / Station devices.
+
+    Streams H.264 video + G.711 two-way audio purely from SIP-negotiated UDP RTP
+    via HA's built-in go2rtc (no RTSP connection or admin password on the doorstation).
+    Pressing Start Two-Way Audio during an incoming ring answers the SIP call.
+    """
+
+    _attr_supported_features = CameraEntityFeature.STREAM
+    _attr_use_stream_for_stills = False
+
+    def __init__(self, hub: DoorbellHub) -> None:
+        Camera.__init__(self)
+        HikvisionDoorbellEntity.__init__(
+            self,
+            hub,
+            "indoor_ext_camera",
+            "SIP Camera",
+            device_info=hub.extension_device_info,
+            always_available=True,
+        )
+        if CameraEntityCapabilities is not None:
+            self._attr_camera_entity_capabilities = CameraEntityCapabilities(
+                two_way_audio=True
+            )
+        self._webrtc_sessions: dict[str, Any] = {}
+        self._pending_candidates: dict[str, list[RTCIceCandidateInit]] = {}
+
+    @property
+    def _stream_identifier(self) -> str:
+        safe_serial = "".join(
+            ch if ch.isalnum() or ch == "_" else "_"
+            for ch in self._hub.serial_number.lower()
+        )
+        return f"hikvision_sip_{safe_serial}"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        ext = self._hub.indoor_extension
+        if ext is None:
+            return {}
+        attrs: dict[str, Any] = {
+            "call_state": ext.call_state,
+            "originator": ext.call_attributes.get("originator"),
+        }
+        bridge = ext.media_bridge
+        if bridge is not None:
+            attrs["sip_media_active"] = bridge.media_active
+            attrs["video_packets_received"] = bridge.video_packets_received
+            attrs["audio_packets_received"] = bridge.audio_packets_received
+            attrs["audio_packets_sent"] = bridge.audio_packets_sent
+        return attrs
+
+    async def stream_source(self) -> str | None:
+        """Return local SIP media loopback RTSP URL only when a SIP call is active."""
+        ext = self._hub.indoor_extension
+        if ext is None or not ext.has_active_call:
+            return None
+        bridge = await ext.async_ensure_media_bridge()
+        return bridge.media_rtsp_url
+
+    async def async_camera_image(
+        self, width: int | None = None, height: int | None = None
+    ) -> bytes | None:
+        """No idle RTSP still; SIP video streams during an active call."""
+        return None
+
+    def _get_go2rtc_provider(self) -> Any | None:
+        """Return Home Assistant's built-in go2rtc WebRTCProvider if loaded."""
+        for entry in self.hass.config_entries.async_entries("go2rtc"):
+            provider = getattr(entry, "runtime_data", None)
+            if (
+                provider is not None
+                and hasattr(provider, "_rest_client")
+                and hasattr(provider, "_url")
+                and hasattr(provider, "_session")
+            ):
+                return provider
+        return None
+
+    async def async_handle_async_webrtc_offer(
+        self,
+        offer_sdp: str,
+        session_id: str,
+        send_message: WebRTCSendMessage,
+    ) -> None:
+        """Open SIP media WebRTC stream during an active incoming call (Option A)."""
+        ext = self._hub.indoor_extension
+        if ext is None or not ext.has_active_call:
+            self._pending_candidates.pop(session_id, None)
+            send_message(
+                WebRTCError(
+                    "no_active_call",
+                    "No incoming SIP call active. Open this camera when the doorbell rings and press Start two-way audio to answer.",
+                )
+            )
+            return
+
+        provider = self._get_go2rtc_provider()
+        if provider is None:
+            self._pending_candidates.pop(session_id, None)
+            send_message(
+                WebRTCError(
+                    "go2rtc_unavailable",
+                    "Home Assistant's go2rtc integration is required for SIP two-way audio.",
+                )
+            )
+            return
+
+        try:
+            from go2rtc_client.exceptions import Go2RtcClientError
+            from go2rtc_client.ws import (
+                Go2RtcWsClient,
+                ReceiveMessages,
+                WebRTCAnswer as Go2RtcAnswer,
+                WebRTCCandidate as Go2RtcCandidate,
+                WebRTCOffer as Go2RtcOffer,
+                WsError,
+            )
+        except ImportError:
+            self._pending_candidates.pop(session_id, None)
+            send_message(
+                WebRTCError(
+                    "go2rtc_unavailable",
+                    "go2rtc_client is not installed in this Home Assistant environment.",
+                )
+            )
+            return
+
+        self._pending_candidates.setdefault(session_id, [])
+        bridge = await ext.async_ensure_media_bridge()
+        stream_id = self._stream_identifier
+
+        sources = [
+            f"{bridge.media_rtsp_url}#backchannel=0",
+            bridge.backchannel_rtsp_url,
+        ]
+        try:
+            await provider._rest_client.streams.add(stream_id, sources)
+        except (Go2RtcClientError, Exception) as err:
+            self._pending_candidates.pop(session_id, None)
+            send_message(
+                WebRTCError(
+                    "go2rtc_webrtc_offer_failed",
+                    f"Unable to register SIP media stream in go2rtc: {err}",
+                )
+            )
+            return
+
+        ws_client = Go2RtcWsClient(provider._session, provider._url, source=stream_id)
+        self._webrtc_sessions[session_id] = ws_client
+
+        @callback
+        def on_messages(message: ReceiveMessages) -> None:
+            value: WebRTCMessage
+            if isinstance(message, Go2RtcCandidate):
+                value = WebRTCCandidate(RTCIceCandidateInit(message.candidate))
+            elif isinstance(message, Go2RtcAnswer):
+                value = WebRTCAnswer(message.sdp)
+            elif isinstance(message, WsError):
+                value = WebRTCError("go2rtc_webrtc_offer_failed", message.error)
+            else:
+                return
+            send_message(value)
+
+        ws_client.subscribe(on_messages)
+        config = self.async_get_webrtc_client_configuration()
+        await ws_client.send(Go2RtcOffer(offer_sdp, config.configuration.ice_servers))
+        for pending in self._pending_candidates.pop(session_id, []):
+            await ws_client.send(Go2RtcCandidate(pending.candidate))
+
+    async def async_on_webrtc_candidate(
+        self, session_id: str, candidate: RTCIceCandidateInit
+    ) -> None:
+        """Forward (or buffer early) browser ICE candidates to go2rtc WebRTC session."""
+        ws_client = self._webrtc_sessions.get(session_id)
+        if ws_client is None:
+            if session_id in self._pending_candidates:
+                self._pending_candidates.setdefault(session_id, []).append(candidate)
+            return
+
+        from go2rtc_client.ws import WebRTCCandidate as Go2RtcCandidate
+
+        await ws_client.send(Go2RtcCandidate(candidate.candidate))
+
+    @callback
+    def close_webrtc_session(self, session_id: str) -> None:
+        """Close the go2rtc WebRTC session and hang up if this camera answered the SIP call."""
+        self._pending_candidates.pop(session_id, None)
+        ws_client = self._webrtc_sessions.pop(session_id, None)
+        if ws_client is not None:
+            self.hass.async_create_task(ws_client.close())
+        if not self._webrtc_sessions:
+            ext = self._hub.indoor_extension
+            if ext is not None and ext.media_bridge is not None:
+                self.hass.async_create_task(ext.media_bridge.async_on_camera_closed())
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: HikvisionConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up Hikvision Doorbell camera entity (outdoor stations)."""
+    """Set up Hikvision Doorbell camera entities (outdoor stations & virtual indoor SIP devices)."""
     hub: DoorbellHub = entry.runtime_data
-    if not hub.is_indoor:
-        async_add_entities([HikvisionDoorbellCamera(hub)])
+    entities: list[Camera] = []
+    if not hub.is_indoor and not hub.is_standalone_extension:
+        entities.append(HikvisionDoorbellCamera(hub))
+    if hub.indoor_extension is not None:
+        entities.append(HikvisionVirtualIndoorCamera(hub))
+    if entities:
+        async_add_entities(entities)

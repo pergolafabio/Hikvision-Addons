@@ -1,5 +1,14 @@
 # Changelog (Custom Component)
 
+## 2026.12.6-beta.11 - 2027-01-02
+
+### Added
+
+- Added **SIP Camera** (`camera` entity with native Home Assistant two-way audio) on Virtual Indoor Extension and Virtual Indoor Station devices (`sip_media.py` + `HikvisionVirtualIndoorCamera`):
+  - Uses 100% SIP-negotiated UDP RTP for both live H.264 video and G.711 PCMU/PCMA two-way audio via HA's built-in `go2rtc` (no RTSP connection or outdoor `admin` password required)
+  - Opening the camera when no call is active displays a clear *"No incoming SIP call active"* message
+  - Opening during an incoming ring and pressing **Start two-way audio** automatically answers the SIP call (`200 OK` accepting audio + video), stops the ringing, streams live SIP H.264 video + visitor audio + browser microphone audio, and sends SIP `BYE` when the camera is closed
+
 ## 2026.12.6-beta.10 - 2027-01-02
 
 ### Added

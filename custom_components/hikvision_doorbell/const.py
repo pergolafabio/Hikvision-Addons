@@ -57,6 +57,7 @@ ENTRY_TYPE_VIRTUAL_INDOOR = "virtual_indoor"
 ENTRY_TYPE_VIRTUAL_INDOOR_STATION = "virtual_indoor_station"
 
 VIRTUAL_INDOOR_PLATFORMS: list[Platform] = [
+    Platform.CAMERA,
     Platform.SENSOR,
     Platform.BINARY_SENSOR,
     Platform.BUTTON,
