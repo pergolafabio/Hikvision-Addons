@@ -15,9 +15,13 @@ MQTT-based Home Assistant App that connects your Hikvision IP doorbells and indo
 [![Add repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fpergolafabio%2FHikvision-Addons)
 [![Open Hikvision Doorbell App](https://my.home-assistant.io/badges/supervisor_addon.svg)](https://my.home-assistant.io/redirect/supervisor_addon/?addon=aff2db71_hikvision_doorbell&repository_url=https%3A%2F%2Fgithub.com%2Fpergolafabio%2FHikvision-Addons)
 
-## [Hikvision Doorbell Custom Component (Native / Two-Way Audio)](https://github.com/pergolafabio/hikvision-doorbell)
+## [Hikvision Doorbell Custom Component (Native / Two-Way Audio & SIP Video Talk)](https://github.com/pergolafabio/hikvision-doorbell)
 
-Native Home Assistant integration (`custom_components/hikvision_doorbell`) with **no MQTT broker required**, UI config flow setup, isolated SDK worker process, and a **native Home Assistant Camera entity with Two-Way Audio** (RTSP + ISAPI via Home Assistant's built-in `go2rtc`, HA 2026.11+) (`amd64` / `aarch64`).
+Native Home Assistant integration (`custom_components/hikvision_doorbell`) with **no MQTT broker required**, UI config flow setup, isolated SDK worker process, and **full native live Video + Two-Way Audio** via Home Assistant's built-in `go2rtc` (HA 2026.11+, `amd64` / `aarch64`):
+
+- **Outdoor Station Camera + Two-Way Audio (RTSP + ISAPI):** Live RTSP camera entity with native HA two-way talk and on-demand fresh snapshots.
+- **Virtual Indoor SIP Camera + Real SIP Two-Way Talk:** Answer incoming calls directly from the camera entity with **live H.264 video and full two-way audio purely over SIP + UDP RTP** — no RTSP port `554` and no outdoor station `admin` password required (automatically answers when you press *Start two-way audio* and hangs up when you press *Stop two-way audio* or close the camera).
+- **Zero-YAML UI Setup:** Guided config flow for SDK devices, standalone Virtual Indoor Extensions, and one-click HTTP port-80 auto-registered Virtual Indoor Stations.
 
 **Quick install:**
 1. Click the button below (or in **Marketplace → ⋮ → Custom repositories**, add `https://github.com/pergolafabio/hikvision-doorbell` as **Integration**), download **Hikvision Doorbell**, and restart HA. *(Manual: extract `hikvision_doorbell.zip` from the [latest Release](https://github.com/pergolafabio/hikvision-doorbell/releases) into `/config/`.)*
@@ -26,6 +30,18 @@ Native Home Assistant integration (`custom_components/hikvision_doorbell`) with 
 [![Open your Home Assistant instance and open a repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=pergolafabio&repository=hikvision-doorbell&category=integration)
 
 > **Note (Two-Way Audio):** Native two-way audio in Home Assistant (2026.11+) is currently a Labs feature and must be enabled under **Settings → System → Labs → Two-way audio** (requires accessing Home Assistant over HTTPS for browser microphone access).
+
+### Which one should I choose? (Custom Component vs MQTT App)
+
+| Feature | Custom Component (Native) | MQTT App (Add-on / Docker) |
+| --- | :---: | :---: |
+| **MQTT broker required?** | No | Yes |
+| **UI Config Flow setup** | Yes | App YAML config / `.env` |
+| **SDK Events, Relays, Users, Passwords, Notices, Scenes, ISAPI** | Yes | Yes |
+| **Virtual Indoor SIP (Ring, Originator, Call History, Answer/Reject/Hangup)** | Yes | Yes |
+| **Live Outdoor Camera + Native Two-Way Audio (RTSP + ISAPI)** | **Yes** | Snapshots only |
+| **Live Virtual Indoor SIP Camera + Real SIP Two-Way Talk (Video + Audio over SIP)** | **Yes** | No (MQTT only) |
+| **Standalone Docker / non-HA (OpenHAB, etc.) & `i386`** | No | **Yes** |
 
 ## What It Can Do
 
