@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import Any
 
@@ -462,23 +463,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: HikvisionConfigEntry) ->
             else f"{hub.config.name} Virtual Indoor"
         )
         ext_model = "Virtual Indoor Extension" if hub.is_indoor else "Virtual Indoor Station"
-        ext_device = device_registry.async_get_or_create(
-            config_entry_id=entry.entry_id,
-            identifiers={(DOMAIN, f"{hub.serial_number}_indoor_extension")},
-            name=ext_name,
-            manufacturer="Hikvision",
-            model=ext_model,
-            sw_version=hub.sw_version,
-            via_device=(DOMAIN, hub.serial_number),
-        )
+        ext_kwargs: dict[str, Any] = {
+            "config_entry_id": entry.entry_id,
+            "identifiers": {(DOMAIN, f"{hub.serial_number}_indoor_extension")},
+            "name": ext_name,
+            "manufacturer": "Hikvision",
+            "model": ext_model,
+            "sw_version": hub.sw_version,
+        }
+        if "via_device_id" in inspect.signature(device_registry.async_get_or_create).parameters:
+            ext_kwargs["via_device_id"] = parent_device.id
+        else:
+            ext_kwargs["via_device"] = (DOMAIN, hub.serial_number)
+        ext_device = device_registry.async_get_or_create(**ext_kwargs)
         hub.extension_device_id = ext_device.id
         await hub.async_start_indoor_extension()
     else:
-        stale_ext_device = device_registry.async_get_device(
-            identifiers={(DOMAIN, f"{hub.serial_number}_indoor_extension")}
-        )
-        if stale_ext_device is not None:
-            device_registry.async_remove_device(stale_ext_device.id)
+        ext_identifier = (DOMAIN, f"{hub.serial_number}_indoor_extension")
+        for dev in dr.async_entries_for_config_entry(device_registry, entry.entry_id):
+            if ext_identifier in dev.identifiers:
+                device_registry.async_remove_device(dev.id)
 
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     _register_services(hass, runtime)

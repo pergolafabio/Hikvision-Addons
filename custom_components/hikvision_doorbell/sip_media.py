@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 _PREFERRED_RTP_PORT = 9654
+_MIC_STOP_HANGUP_TIMEOUT = 1.5  # seconds of no mic RTP after answering -> hang up SIP call
 
 # Minimal ITU-T H.264 Constrained Baseline 16x16 pure-black I_PCM frame (SPS, PPS, IDR)
 # Sent only while ringing before real doorbell H.264 RTP arrives so go2rtc finishes
@@ -136,8 +137,11 @@ class SipMediaBridge:
         self.video_port: int = 0
 
         self._media_clients: set[_MediaRtspClient] = set()
+        self._backchannel_writers: set[asyncio.StreamWriter] = set()
         self._answer_lock = asyncio.Lock()
         self._answered_by_camera: bool = False
+        self._last_mic_rtp_ts: float = 0.0
+        self._mic_watchdog_task: Optional[asyncio.Task] = None
         self._received_real_audio: bool = False
         self._received_real_video: bool = False
         self._video_pt: int = 96
@@ -207,6 +211,7 @@ class SipMediaBridge:
 
     async def async_stop(self) -> None:
         """Close RTSP server, connected clients, and UDP RTP socket."""
+        self._cancel_mic_watchdog()
         for client in list(self._media_clients):
             client.closed = True
             try:
@@ -214,6 +219,12 @@ class SipMediaBridge:
             except Exception:
                 pass
         self._media_clients.clear()
+        for bc_writer in list(self._backchannel_writers):
+            try:
+                bc_writer.close()
+            except Exception:
+                pass
+        self._backchannel_writers.clear()
 
         if self._rtsp_server is not None:
             self._rtsp_server.close()
@@ -233,11 +244,50 @@ class SipMediaBridge:
         self.audio_port = 0
         self.video_port = 0
 
+    def _cancel_mic_watchdog(self) -> None:
+        task = self._mic_watchdog_task
+        if task is not None and not task.done():
+            task.cancel()
+        self._mic_watchdog_task = None
+
+    def _start_mic_watchdog(self) -> None:
+        if self._mic_watchdog_task is None or self._mic_watchdog_task.done():
+            self._mic_watchdog_task = asyncio.create_task(self._mic_watchdog_loop())
+
+    async def _mic_watchdog_loop(self) -> None:
+        """Hang up the SIP call if browser mic RTP stops (user clicked Stop two-way audio)."""
+        try:
+            while self._answered_by_camera and self._manager.call_state == "answered":
+                await asyncio.sleep(0.25)
+                if not self._answered_by_camera or self._manager.call_state != "answered":
+                    break
+                idle_for = asyncio.get_running_loop().time() - self._last_mic_rtp_ts
+                if idle_for >= _MIC_STOP_HANGUP_TIMEOUT:
+                    await self._async_hangup_from_camera(
+                        f"Two-way audio stopped ({idle_for:.1f}s without mic RTP) on virtual indoor camera"
+                    )
+                    break
+        except asyncio.CancelledError:
+            pass
+
+    async def _async_hangup_from_camera(self, reason: str) -> None:
+        """Send SIP BYE once if this camera answered the currently active call."""
+        if self._answered_by_camera and self._manager.call_state == "answered":
+            self._answered_by_camera = False
+            self._cancel_mic_watchdog()
+            _LOGGER.info("%s; hanging up SIP call", reason)
+            try:
+                await self._manager.async_hangup()
+            except Exception as err:
+                _LOGGER.debug("SIP hangup (%s) failed: %s", reason, err)
+
     def on_call_started(self, remote_sdp: str) -> None:
         """Reset per-call counters when a new incoming SIP INVITE arrives."""
         _, video_pt, _ = _extract_video_sdp_params(remote_sdp)
         self._video_pt = video_pt
         self._answered_by_camera = False
+        self._cancel_mic_watchdog()
+        self._last_mic_rtp_ts = 0.0
         self._received_real_audio = False
         self._received_real_video = False
         self.video_packets_received = 0
@@ -248,8 +298,9 @@ class SipMediaBridge:
         self._out_ts = random.randint(0, 0x7FFFFFFF)
 
     def on_call_ended(self) -> None:
-        """Notify connected /media RTSP clients when the SIP call ends."""
+        """Notify connected /media and /backchannel RTSP clients when the SIP call ends."""
         self._answered_by_camera = False
+        self._cancel_mic_watchdog()
         for client in list(self._media_clients):
             client.closed = True
             try:
@@ -257,15 +308,16 @@ class SipMediaBridge:
             except Exception:
                 pass
         self._media_clients.clear()
+        for bc_writer in list(self._backchannel_writers):
+            try:
+                bc_writer.close()
+            except Exception:
+                pass
+        self._backchannel_writers.clear()
 
     async def async_on_camera_closed(self) -> None:
         """Hang up an answered call when the last HA WebRTC camera session closes."""
-        if self._answered_by_camera and self._manager.call_state == "answered":
-            self._answered_by_camera = False
-            try:
-                await self._manager.async_hangup()
-            except Exception as err:
-                _LOGGER.debug("SIP hangup on camera close failed: %s", err)
+        await self._async_hangup_from_camera("Virtual indoor camera closed")
 
     # ------------------------------------------------------------------
     # Doorbell UDP RTP -> go2rtc /media RTSP
@@ -350,6 +402,7 @@ class SipMediaBridge:
 
     async def _handle_backchannel_rtp(self, rtp_packet: bytes) -> None:
         """Handle one mic RTP packet from go2rtc: answer if ringing, then forward via UDP RTP."""
+        self._last_mic_rtp_ts = asyncio.get_running_loop().time()
         if self._manager.call_state == "ringing":
             async with self._answer_lock:
                 if self._manager.call_state == "ringing":
@@ -359,6 +412,8 @@ class SipMediaBridge:
                     try:
                         await self._manager.async_answer()
                         self._answered_by_camera = True
+                        self._last_mic_rtp_ts = asyncio.get_running_loop().time()
+                        self._start_mic_watchdog()
                     except Exception as err:
                         _LOGGER.warning("Failed to answer SIP call on mic start: %s", err)
                         return
@@ -437,8 +492,9 @@ class SipMediaBridge:
         cseq: str,
         extra_headers: list[str] | None = None,
         body: bytes = b"",
+        status: str = "200 OK",
     ) -> None:
-        lines = ["RTSP/1.0 200 OK", f"CSeq: {cseq}"]
+        lines = [f"RTSP/1.0 {status}", f"CSeq: {cseq}"]
         if extra_headers:
             lines.extend(extra_headers)
         if body:
@@ -567,6 +623,12 @@ class SipMediaBridge:
                         ["Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER"],
                     )
                 elif method == "DESCRIBE":
+                    if not self._manager.has_active_call:
+                        _LOGGER.debug(
+                            "SIP media RTSP >>> 404 Not Found for %s (no active SIP call)", uri
+                        )
+                        await self._send_rtsp_response(writer, cseq, status="404 Not Found")
+                        break
                     remote_sdp = self._manager.active_remote_sdp
                     audio_pt, audio_codec = _extract_audio_pt(remote_sdp)
                     if is_backchannel:
@@ -638,7 +700,9 @@ class SipMediaBridge:
                     )
                 elif method == "PLAY":
                     await self._send_rtsp_response(writer, cseq, [f"Session: {session_id}"])
-                    if not is_backchannel:
+                    if is_backchannel:
+                        self._backchannel_writers.add(writer)
+                    else:
                         media_client.playing = True
                         self._media_clients.add(media_client)
                         audio_pt, _ = _extract_audio_pt(self._manager.active_remote_sdp)
@@ -659,6 +723,12 @@ class SipMediaBridge:
         finally:
             media_client.closed = True
             self._media_clients.discard(media_client)
+            if is_backchannel:
+                self._backchannel_writers.discard(writer)
+                if self._answered_by_camera and self._manager.call_state == "answered":
+                    asyncio.create_task(
+                        self._async_hangup_from_camera("Two-way audio backchannel closed")
+                    )
             if silence_task and not silence_task.done():
                 silence_task.cancel()
             writer.close()

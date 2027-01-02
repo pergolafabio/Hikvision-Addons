@@ -81,7 +81,7 @@ The **SIP Camera** entity on Virtual Indoor devices streams video and two-way au
 1. **When no call is active (`idle`):** There is no live stream — opening the camera displays *"No incoming SIP call active. Open this camera when the doorbell rings and press Start two-way audio to answer."*
 2. **When the doorbell rings (`ringing`):** Open the **SIP Camera** entity in Home Assistant (the doorbell keeps ringing — opening the camera alone does **not** auto-answer, so dashboards stay safe).
 3. **Press *Start two-way audio*:** Home Assistant automatically answers the SIP call (`200 OK`), stops the ringing on your panels, starts live SIP H.264 video + visitor audio, and streams your browser/phone microphone straight to the doorstation speaker.
-4. **Close the camera:** Automatically sends SIP `BYE` to hang up the call and records the call result (`answered`) and duration.
+4. **Press *Stop two-way audio* or close the camera:** Automatically sends SIP `BYE` to hang up the call and records the call result (`answered`) and duration.
 
 > **Requirements for SIP Camera:** Enable **Settings → System → Labs → Two-way audio**, access Home Assistant over **HTTPS**, and ensure Home Assistant can route UDP packets to the doorstation's LAN IP (shown in `originator_ip`).
 

@@ -1,5 +1,15 @@
 # Changelog (Custom Component)
 
+## 2026.12.6-beta.13 - 2027-01-02
+
+### Improved
+
+- **SIP Camera (`sip_media.py`)**:
+  - Pressing **Stop two-way audio** on the SIP Camera now automatically hangs up the SIP call (`SIP BYE`), both when the frontend tears down `/backchannel` immediately and when Home Assistant's built-in camera dialog stops sending browser microphone RTP packets (1.5 s watchdog)
+  - Return `RTSP 404 Not Found` on `DESCRIBE` when no SIP call is active and close active `/backchannel` sessions when a call ends remotely, so `go2rtc` stops cleanly instead of reconnecting to silence
+- **Home Assistant 2027.8 compatibility (`__init__.py`)**:
+  - Replaced deprecated `device_registry.async_get_or_create(..., via_device=...)` with `via_device_id` (with fallback for older HA) and replaced deprecated `device_registry.async_get_device(...)` with `dr.async_entries_for_config_entry(...)`
+
 ## 2026.12.6-beta.12 - 2027-01-02
 
 ### Improved
