@@ -70,9 +70,20 @@ Go to **Settings → Devices & Services → Add Integration → Hikvision Doorbe
 - **Connected** (`binary_sensor`, diagnostic) & **Registration status** (`sensor`, diagnostic): shows live SIP registration state, assigned channel, SIP number, serial, and local port.
 - **Call state** (`sensor`): instant push state (`idle`, `ringing`, `answered`, `rejected`, `hangup`) driven by SIP `INVITE` / `CANCEL` / `BYE`, with originator attributes (`originator`, `originator_name`, `originator_number`, `originator_ip`, `originator_uri`, `call_id`, `active_call_count`, `active_calls`) and last-call summary (`last_call_result`, `last_call_start`, `last_call_end`, `last_call_duration`, `last_call_talk_duration`, `last_call_originator`).
 - **Last call result** (`sensor`, enum): records `answered`, `rejected`, or `missed` for each completed call, with `start_time`, `end_time`, `duration`, `talk_duration`, and `originator` attributes for easy call history and missed-call alerts.
-- **SIP Camera** (`camera`, experimental): SIP-only camera with native HA two-way audio (`two_way_audio=True`, no RTSP connection or outdoor `admin` password required). Only streams during an active incoming call (opening while idle displays *"No incoming SIP call active"*). Opening during a ring and pressing **Start two-way audio** automatically answers the SIP call (`200 OK`), stops ringing, starts live SIP H.264 video + visitor audio, streams your microphone to the doorstation speaker, and hangs up (`BYE`) when closed.
+- **SIP Camera** (`camera`, experimental): SIP-only camera with native HA two-way audio (`two_way_audio=True`, no RTSP connection or outdoor `admin` password required).
 - **Answer call**, **Reject call**, **Hangup call** (`button`): SIP-based call controls (`200 OK` + SDP, `603 Decline`, `BYE`) targeting the active call's exact SIP dialog, plus a **Re-register** config button. The `hikvision_doorbell.call_signal` service also accepts an optional `call_id` to answer, reject, or hang up a specific call in automations.
 - **Ring** & **Extension event** (`event`) + **Activity (Logbook)**: native HA event entities and timeline entries on the device showing who called, answered, rejected, hung up, or cancelled.
+
+### Using the SIP Camera (Incoming Call Video & Two-Way Audio)
+
+The **SIP Camera** entity on Virtual Indoor devices streams video and two-way audio **purely over SIP + UDP RTP** (no RTSP port `554` and no outdoor station `admin` password required):
+
+1. **When no call is active (`idle`):** There is no live stream — opening the camera displays *"No incoming SIP call active. Open this camera when the doorbell rings and press Start two-way audio to answer."*
+2. **When the doorbell rings (`ringing`):** Open the **SIP Camera** entity in Home Assistant (the doorbell keeps ringing — opening the camera alone does **not** auto-answer, so dashboards stay safe).
+3. **Press *Start two-way audio*:** Home Assistant automatically answers the SIP call (`200 OK`), stops the ringing on your panels, starts live SIP H.264 video + visitor audio, and streams your browser/phone microphone straight to the doorstation speaker.
+4. **Close the camera:** Automatically sends SIP `BYE` to hang up the call and records the call result (`answered`) and duration.
+
+> **Requirements for SIP Camera:** Enable **Settings → System → Labs → Two-way audio**, access Home Assistant over **HTTPS**, and ensure Home Assistant can route UDP packets to the doorstation's LAN IP (shown in `originator_ip`).
 
 ### Requirements
 
