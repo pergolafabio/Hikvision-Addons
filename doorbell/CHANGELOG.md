@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.0.42 - 2027-01-02
+
+### Added
+
+- Added MQTT Discovery **`lock` entities** alongside the existing relay switches (zero breaking changes):
+  - **`Door N lock`** (`lock.<doorbell>_door_lock_<n>`): unlocks momentary door output relays (`UNLOCK`), pulses `UNLOCKED` for 2 seconds before returning to `LOCKED`, mirrors unlock attributes (`last_unlocked`, method, user), ignores retained commands for safety, and stays synced with both `Door N relay` switch and SDK `UNLOCK_LOG` events
+  - **`Com N lock`** (`lock.<doorbell>_com_lock_<n>`, indoor panels): controls indoor COM / A0 relays (`UNLOCK` opens, `LOCK` closes), ignores retained commands, and stays synced with `Com N relay` switch
+
 ## 3.0.41 - 2027-01-02
 
 ### Added

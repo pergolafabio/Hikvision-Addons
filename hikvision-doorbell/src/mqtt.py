@@ -9,7 +9,7 @@ import paho.mqtt.client as mqtt
 from paho.mqtt.client import MQTTMessage
 from ha_mqtt_discoverable import Settings, DeviceInfo, Discoverable, EntityInfo
 from ha_mqtt_discoverable.utils import clean_string
-from ha_mqtt_discoverable.sensors import BinarySensor, BinarySensorInfo, SensorInfo, Sensor, SwitchInfo, Switch, DeviceTrigger, DeviceTriggerInfo
+from ha_mqtt_discoverable.sensors import BinarySensor, BinarySensorInfo, Lock, LockInfo, SensorInfo, Sensor, SwitchInfo, Switch, DeviceTrigger, DeviceTriggerInfo
 from loguru import logger
 # from home_assistant import sanitize_doorbell_name
 from sdk.hcnetsdk import (NET_DVR_ALARMER,
@@ -349,6 +349,7 @@ class MQTTHandler(EventHandler):
         self._snapshot_tasks: dict[Doorbell, asyncio.Task] = {}
         self._motion_clear_tasks: dict[Doorbell, asyncio.Task] = {}
         self._restore_timers: list[threading.Timer] = []
+        self._door_relock_timers: dict[tuple[Doorbell, int], threading.Timer] = {}
         self._poll_error_logged: set[Doorbell] = set()
         
         # Save the MQTT config, needed when a doorbell that was offline is set up later
@@ -538,6 +539,19 @@ class MQTTHandler(EventHandler):
             _register_reconnect_handler(door_switch)
             self._sensors[doorbell][f'door_{door_id}'] = door_switch
 
+            door_lock_info = LockInfo(
+                name=f"Door {door_id+1} lock",
+                unique_id=f"{device.identifiers}-door_lock_{door_id}",
+                device=device,
+                object_id=f"{sanitized_doorbell_name}_door_lock_{door_id}",
+            )
+            lock_settings = Settings(mqtt=mqtt_settings, entity=door_lock_info, manual_availability=True)
+            door_lock = Lock(lock_settings, lambda client, _, message, d=doorbell, i=door_id: self.door_lock_callback(client, (d, i), message))
+            door_lock.locked()
+            door_lock.set_availability(True)
+            _register_reconnect_handler(door_lock)
+            self._sensors[doorbell][f'door_lock_{door_id}'] = door_lock
+
         ##################
         # Output ports
         # Create com1 and com2 ports for indoor stations
@@ -545,7 +559,7 @@ class MQTTHandler(EventHandler):
         if doorbell._type is DeviceType.INDOOR:
             
             num_coms = doorbell.get_num_coms_indoor()
-            logger.debug("Configuring {} door switches", num_coms)
+            logger.debug("Configuring {} COM relays", num_coms)
             for com_id in range(num_coms):
                 com_switch_info = SwitchInfo(
                     name=f"Com {com_id+1} relay",
@@ -560,6 +574,19 @@ class MQTTHandler(EventHandler):
                 _register_reconnect_handler(com_switch)
                 self._sensors[doorbell][f'com_{com_id}'] = com_switch
 
+                com_lock_info = LockInfo(
+                    name=f"Com {com_id+1} lock",
+                    unique_id=f"{device.identifiers}-com_lock_{com_id}",
+                    device=device,
+                    object_id=f"{sanitized_doorbell_name}_com_lock_{com_id}",
+                )
+                com_lock_settings = Settings(mqtt=mqtt_settings, entity=com_lock_info, manual_availability=True)
+                com_lock = Lock(com_lock_settings, lambda client, _, message, d=doorbell, i=com_id: self.com_lock_callback(client, (d, i), message))
+                com_lock.locked()
+                com_lock.set_availability(True)
+                _register_reconnect_handler(com_lock)
+                self._sensors[doorbell][f'com_lock_{com_id}'] = com_lock
+
     def close(self) -> None:
         """Cancel background polling tasks, motion timers, and pending event-restore timers."""
         for task_dict in (self._call_sensor_tasks, self._snapshot_tasks, self._motion_clear_tasks):
@@ -569,6 +596,9 @@ class MQTTHandler(EventHandler):
         for timer in self._restore_timers:
             timer.cancel()
         self._restore_timers.clear()
+        for timer in list(self._door_relock_timers.values()):
+            timer.cancel()
+        self._door_relock_timers.clear()
 
     def record_activity(
         self,
@@ -655,23 +685,89 @@ class MQTTHandler(EventHandler):
             if hasattr(self, "record_activity"):
                 self.record_activity(doorbell, f"Error: Auto-snapshot failed ({format_sdk_error(err)})", level="error")
 
+    def _cancel_door_relock_timer(self, doorbell: Doorbell, door_id: int) -> None:
+        timer = self._door_relock_timers.pop((doorbell, door_id), None)
+        if timer is not None:
+            timer.cancel()
+
+    def _pulse_door_lock_unlocked(self, doorbell: Doorbell, door_id: int, duration: float = 2.0) -> None:
+        """Briefly show a momentary door lock as unlocked and automatically return it to locked."""
+        self._cancel_door_relock_timer(doorbell, door_id)
+        door_lock = cast(Optional[Lock], self._sensors.get(doorbell, {}).get(f"door_lock_{door_id}"))
+        if door_lock is None:
+            return
+        door_lock.unlocked()
+
+        def _relock() -> None:
+            self._door_relock_timers.pop((doorbell, door_id), None)
+            try:
+                door_lock.locked()
+            except Exception as err:
+                logger.debug("Unable to relock Door {} lock on {}: {}", door_id + 1, doorbell._config.name, err)
+
+        timer = threading.Timer(duration, _relock)
+        timer.daemon = True
+        self._door_relock_timers[(doorbell, door_id)] = timer
+        timer.start()
+
     def com_switch_callback(self, client, user_data: tuple[Doorbell, int], message: MQTTMessage):
         doorbell, com_id = user_data
         command = message.payload.decode("utf-8")
         logger.debug("Received command: {}, com_id: {}, doorbell: {}", command, com_id, doorbell._config.name)
 
         try:
+            com_switch = cast(Optional[Switch], self._sensors.get(doorbell, {}).get(f"com_{com_id}"))
+            com_lock = cast(Optional[Lock], self._sensors.get(doorbell, {}).get(f"com_lock_{com_id}"))
             match command:
                 case "ON":
                     doorbell.unlock_com(com_id)
+                    if com_switch is not None:
+                        com_switch.on()
+                    if com_lock is not None:
+                        com_lock.unlocked()
                 case "OFF":
                     doorbell.lock_com(com_id)
+                    if com_switch is not None:
+                        com_switch.off()
+                    if com_lock is not None:
+                        com_lock.locked()
 
         except SDKError as e:
             logger.error("Failed to control COM {}, doorbell {}: {}",com_id,doorbell._config.name,e)
             self.record_activity(doorbell, f"Error: Failed to control COM {com_id + 1} ({format_sdk_error(e)})", level="error")
         except Exception as e:
             logger.error("Unexpected error controlling COM {}, doorbell {}",com_id,doorbell._config.name)
+            self.record_activity(doorbell, f"Error: Failed to control COM {com_id + 1} ({e})", level="error")
+
+    def com_lock_callback(self, client, user_data: tuple[Doorbell, int], message: MQTTMessage):
+        if message.retain:
+            return
+        doorbell, com_id = user_data
+        command = message.payload.decode("utf-8").strip().upper()
+        logger.debug("Received lock command: {}, com_id: {}, doorbell: {}", command, com_id, doorbell._config.name)
+
+        try:
+            com_switch = cast(Optional[Switch], self._sensors.get(doorbell, {}).get(f"com_{com_id}"))
+            com_lock = cast(Optional[Lock], self._sensors.get(doorbell, {}).get(f"com_lock_{com_id}"))
+            match command:
+                case "UNLOCK":
+                    doorbell.unlock_com(com_id)
+                    if com_lock is not None:
+                        com_lock.unlocked()
+                    if com_switch is not None:
+                        com_switch.on()
+                case "LOCK":
+                    doorbell.lock_com(com_id)
+                    if com_lock is not None:
+                        com_lock.locked()
+                    if com_switch is not None:
+                        com_switch.off()
+
+        except SDKError as e:
+            logger.error("Failed to control COM {} lock, doorbell {}: {}", com_id, doorbell._config.name, e)
+            self.record_activity(doorbell, f"Error: Failed to control COM {com_id + 1} ({format_sdk_error(e)})", level="error")
+        except Exception as e:
+            logger.error("Unexpected error controlling COM {} lock, doorbell {}", com_id, doorbell._config.name)
             self.record_activity(doorbell, f"Error: Failed to control COM {com_id + 1} ({e})", level="error")
 
     def door_switch_callback(self, client, user_data: tuple[Doorbell, int], message: MQTTMessage):
@@ -682,11 +778,15 @@ class MQTTHandler(EventHandler):
             case "ON":
                 try:
                     doorbell.unlock_door(door_id)
+                    last_unlocked = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    attributes = {"last_unlocked": last_unlocked}
                     door_switch = self._sensors.get(doorbell, {}).get(f"door_{door_id}")
                     if door_switch:
-                        last_unlocked = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        attributes = {"last_unlocked": last_unlocked}
                         door_switch.set_attributes(attributes)
+                    door_lock = self._sensors.get(doorbell, {}).get(f"door_lock_{door_id}")
+                    if door_lock:
+                        door_lock.set_attributes(attributes)
+                        self._pulse_door_lock_unlocked(doorbell, door_id)
 
                 except SDKError as e:
                     logger.error("Failed to unlock door {}, doorbell {}: {}",door_id,doorbell._config.name, e)
@@ -694,6 +794,40 @@ class MQTTHandler(EventHandler):
                 except Exception as e:
                     logger.error("Unexpected error controlling the doorbell {}",doorbell._config.name)
                     self.record_activity(doorbell, f"Error: Failed to unlock Door {door_id + 1} ({e})", level="error")
+
+    def door_lock_callback(self, client, user_data: tuple[Doorbell, int], message: MQTTMessage):
+        if message.retain:
+            return
+        doorbell, door_id = user_data
+        command = message.payload.decode("utf-8").strip().upper()
+        logger.debug("Received lock command: {}, door_id: {}, doorbell: {}", command, door_id, doorbell._config.name)
+        match command:
+            case "UNLOCK":
+                try:
+                    doorbell.unlock_door(door_id)
+                    last_unlocked = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    attributes = {"last_unlocked": last_unlocked}
+                    door_switch = self._sensors.get(doorbell, {}).get(f"door_{door_id}")
+                    if door_switch:
+                        door_switch.set_attributes(attributes)
+                    door_lock = self._sensors.get(doorbell, {}).get(f"door_lock_{door_id}")
+                    if door_lock:
+                        door_lock.set_attributes(attributes)
+                        self._pulse_door_lock_unlocked(doorbell, door_id)
+                except SDKError as e:
+                    logger.error("Failed to unlock door {} lock, doorbell {}: {}", door_id, doorbell._config.name, e)
+                    self.record_activity(doorbell, f"Error: Failed to unlock Door {door_id + 1} ({format_sdk_error(e)})", level="error")
+                except Exception as e:
+                    logger.error("Unexpected error unlocking door {} lock on {}", door_id, doorbell._config.name)
+                    self.record_activity(doorbell, f"Error: Failed to unlock Door {door_id + 1} ({e})", level="error")
+            case "LOCK":
+                self._cancel_door_relock_timer(doorbell, door_id)
+                door_lock = cast(Optional[Lock], self._sensors.get(doorbell, {}).get(f"door_lock_{door_id}"))
+                if door_lock is not None:
+                    door_lock.locked()
+                door_switch = cast(Optional[Switch], self._sensors.get(doorbell, {}).get(f"door_{door_id}"))
+                if door_switch is not None:
+                    door_switch.off()
                 
     @override
     async def motion_detection(
@@ -866,6 +1000,7 @@ class MQTTHandler(EventHandler):
             logger.info("Door {} unlocked by {} , updating sensor and device trigger", door_id+1, actor)
             entity_id = f'door_{door_id}'
             door_sensor = cast(Switch, self._sensors[doorbell].get(entity_id))
+            door_lock = cast(Optional[Lock], self._sensors[doorbell].get(f'door_lock_{door_id}'))
             last_unlocked = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             attributes: dict[str, Any] = {
                 'unlock_type': unlock_name,
@@ -879,6 +1014,10 @@ class MQTTHandler(EventHandler):
                 attributes['name'] = user_name
             door_sensor.set_attributes(attributes)
             door_sensor.on()
+            if door_lock is not None:
+                self._cancel_door_relock_timer(doorbell, door_id)
+                door_lock.set_attributes(attributes)
+                door_lock.unlocked()
             logger.debug("Doorbell updating sensor {}", door_sensor)
             unlock_msg = f"Door {door_id + 1} unlocked via {unlock_name}"
             if user_name:
@@ -891,9 +1030,11 @@ class MQTTHandler(EventHandler):
             trigger = DeviceTriggerMetadata(name=f"Door unlocked", type="door open", subtype=f"door {door_id}", payload=attributes)
             self.handle_device_trigger(doorbell, trigger, "video_intercom_event")
 
-            # Wait some seconds, then turn off the switch entity (since the door relay in the doorbell is momentary)
+            # Wait some seconds, then turn off the switch/lock entity (since the door relay in the doorbell is momentary)
             await asyncio.sleep(2)
             door_sensor.off()
+            if door_lock is not None:
+                door_lock.locked()
             
         # Extract the type of event as a Python enum
         try:

@@ -36,8 +36,7 @@ class HikvisionDoorSwitch(HikvisionDoorbellEntity, SwitchEntity):
         await self._async_run_action(self._hub.async_unlock_door(self._door_id))
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        self._hub.door_states[self._door_id] = False
-        self.async_write_ha_state()
+        self._hub.set_door_locked(self._door_id)
 
 
 class HikvisionComSwitch(HikvisionDoorbellEntity, SwitchEntity):

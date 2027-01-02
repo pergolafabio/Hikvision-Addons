@@ -1,5 +1,13 @@
 # Changelog (Custom Component)
 
+## 2026.12.6-beta.14 - 2027-01-02
+
+### Added
+
+- Added native Home Assistant **`lock` entities** (`lock.py`) alongside the existing relay switches (zero breaking changes):
+  - **`Door N lock`** (`lock.<device>_door_n_lock`): unlocks momentary door output relays (`lock.unlock`), pulses `unlocked` for 2 seconds before returning to `locked`, mirrors unlock attributes (`last_unlocked`, method, user), and syncs with both the `Door N relay` switch and SDK `UNLOCK_LOG` events
+  - **`Com N lock`** (`lock.<device>_com_n_lock`, indoor panels): controls indoor COM / A0 relays (`lock.unlock` opens / energizes, `lock.lock` closes / de-energizes) and stays synced with the `Com N relay` switch
+
 ## 2026.12.6-beta.13 - 2027-01-02
 
 ### Improved

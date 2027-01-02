@@ -166,8 +166,12 @@ For each of your doorbells, the following entities are available:
 - Event entities
   - `Ring`, `Motion detection`, `Video intercom alarm`, `Video intercom event`, `Access control alarm`, `ISAPI alarm` (fired together with the device triggers; badge/face unlocks also include the user name).
   - The last event of each entity is remembered across app restarts and replayed 10 seconds after startup with attributes `replayed: true` and `original_time` so automations can ignore startup replays.
+- Locks
+  - `Door N lock` (one for each available door relay; unlocks the momentary door output relay, pulses `unlocked` for 2 seconds, and mirrors unlock attributes with `Door N relay`)
+  - `Com N lock` (Indoor only: one for each COM / A0 relay; `unlock` opens and `lock` closes the relay, synced with `Com N relay`)
 - Switches
   - `Door relays` (one for each available relay, open the door connected to the output relay of the device)
+  - `Com relays` (Indoor only: one for each COM / A0 relay)
   - `Motion detection` (Outdoor only: enable/disable motion detection on the door station, initialized with the live state on startup)
 - Number sliders
   - `Audio output volume` (Speaker/ringtone volume slider, initialized with the device's live level and min/max range on startup; set to `0` to mute)

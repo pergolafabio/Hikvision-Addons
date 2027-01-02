@@ -17,6 +17,7 @@ PLATFORMS: list[Platform] = [
     Platform.EVENT,
     Platform.IMAGE,
     Platform.SWITCH,
+    Platform.LOCK,
     Platform.BUTTON,
     Platform.SELECT,
     Platform.NUMBER,

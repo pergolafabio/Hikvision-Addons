@@ -47,6 +47,7 @@ def handler(mocked_doorbell: Doorbell, mocker: MockerFixture) -> MQTTHandler:
     mocker.patch("mqtt.Sensor")
     mocker.patch("mqtt.BinarySensor")
     mocker.patch("mqtt.Switch")
+    mocker.patch("mqtt.Lock")
     mocker.patch("mqtt.DeviceTrigger")
     mocker.patch("mqtt.Event", side_effect=lambda *args, **kwargs: mocker.Mock())
 
@@ -64,6 +65,7 @@ def test_online_sensor_is_created_when_enabled(mocked_doorbell: Doorbell, mocker
     mocker.patch("mqtt.Sensor")
     mocker.patch("mqtt.BinarySensor")
     mocker.patch("mqtt.Switch")
+    mocker.patch("mqtt.Lock")
     mocker.patch("mqtt.DeviceTrigger")
     mocker.patch("mqtt.Event", side_effect=lambda *args, **kwargs: mocker.Mock())
 
@@ -552,6 +554,7 @@ def test_last_activity_sensor_created_with_diagnostic_and_force_update(
     sensor_cls = mocker.patch("mqtt.Sensor", side_effect=lambda *args, **kwargs: mocker.Mock())
     mocker.patch("mqtt.BinarySensor")
     mocker.patch("mqtt.Switch")
+    mocker.patch("mqtt.Lock")
     mocker.patch("mqtt.DeviceTrigger")
     mocker.patch("mqtt.Event", side_effect=lambda *args, **kwargs: mocker.Mock())
 
@@ -614,3 +617,70 @@ def test_last_activity_records_unlock_privacy_and_truncation(
     mocked_doorbell.get_user_name.return_value = None
     asyncio.run(handler.video_intercom_event(mocked_doorbell, 0, mocker.Mock(), unlock, 0, None))
     assert activity_sensor.set_state.call_args.args == ("Door 1 unlocked via PASSWORD (public)",)
+
+
+def test_door_and_com_lock_entities_created_and_synced(mocker: MockerFixture):
+    """Door N lock and indoor Com N lock are created, ignore retained commands, and stay synced."""
+    indoor = mocker.Mock()
+    indoor._type = DeviceType.INDOOR
+    indoor._config.name = "Indoor panel"
+    indoor._config.call_state_poll = None
+    indoor._config.online_sensor = False
+    indoor._config.privacy_mode = False
+    indoor._device_info.serialNumber = lambda: "INDOOR123"
+    indoor.get_num_outputs_indoor.return_value = 2
+    indoor.get_num_coms_indoor.return_value = 2
+
+    registry = Registry()
+    registry[0] = indoor
+    mocker.patch("mqtt.extract_device_info", return_value=DeviceInfo(name="Indoor panel", identifiers="INDOOR123"))
+    mocker.patch("mqtt.get_shared_client", return_value=Client())
+    mocker.patch("mqtt.Sensor", side_effect=lambda *args, **kwargs: mocker.Mock())
+    mocker.patch("mqtt.BinarySensor", side_effect=lambda *args, **kwargs: mocker.Mock())
+    mocker.patch("mqtt.Switch", side_effect=lambda *args, **kwargs: mocker.Mock())
+    lock_cls = mocker.patch("mqtt.Lock", side_effect=lambda *args, **kwargs: mocker.Mock())
+    mocker.patch("mqtt.DeviceTrigger")
+    mocker.patch("mqtt.Event", side_effect=lambda *args, **kwargs: mocker.Mock())
+
+    handler = MQTTHandler(AppConfig.MQTT(host="localhost"), registry)
+    try:
+        sensors = handler._sensors[indoor]
+        assert "door_0" in sensors and "door_lock_0" in sensors
+        assert "door_1" in sensors and "door_lock_1" in sensors
+        assert "com_0" in sensors and "com_lock_0" in sensors
+        assert "com_1" in sensors and "com_lock_1" in sensors
+
+        lock_names = [call.args[0].entity.name for call in lock_cls.call_args_list]
+        assert lock_names == ["Door 1 lock", "Door 2 lock", "Com 1 lock", "Com 2 lock"]
+
+        # Retained UNLOCK messages must be ignored for security
+        retained_msg = mocker.Mock(payload=b"UNLOCK", retain=True)
+        handler.door_lock_callback(None, (indoor, 0), retained_msg)
+        handler.com_lock_callback(None, (indoor, 0), retained_msg)
+        indoor.unlock_door.assert_not_called()
+        indoor.unlock_com.assert_not_called()
+
+        # Non-retained Door lock UNLOCK calls unlock_door & updates both lock and switch
+        msg_unlock = mocker.Mock(payload=b"UNLOCK", retain=False)
+        handler.door_lock_callback(None, (indoor, 0), msg_unlock)
+        indoor.unlock_door.assert_called_once_with(0)
+        sensors["door_lock_0"].unlocked.assert_called_once()
+        sensors["door_0"].set_attributes.assert_called_once()
+
+        # Non-retained Door lock LOCK marks locked
+        msg_lock = mocker.Mock(payload=b"LOCK", retain=False)
+        handler.door_lock_callback(None, (indoor, 0), msg_lock)
+        sensors["door_lock_0"].locked.assert_called()
+
+        # COM lock UNLOCK / LOCK controls unlock_com / lock_com and syncs COM switch
+        handler.com_lock_callback(None, (indoor, 1), msg_unlock)
+        indoor.unlock_com.assert_called_once_with(1)
+        sensors["com_lock_1"].unlocked.assert_called_once()
+        sensors["com_1"].on.assert_called_once()
+
+        handler.com_lock_callback(None, (indoor, 1), msg_lock)
+        indoor.lock_com.assert_called_once_with(1)
+        sensors["com_lock_1"].locked.assert_called()
+        sensors["com_1"].off.assert_called()
+    finally:
+        handler.close()

@@ -513,6 +513,7 @@ class DoorbellHub:
         self._snapshot_task: Optional[asyncio.Task] = None
         self._snapshot_lock = asyncio.Lock()
         self._motion_clear_task: Optional[asyncio.Task] = None
+        self._door_relock_tasks: dict[int, asyncio.Task] = {}
         self._poll_error_logged: set[str] = set()
 
     @property
@@ -995,6 +996,10 @@ class DoorbellHub:
             self._snapshot_task.cancel()
         if self._motion_clear_task and not self._motion_clear_task.done():
             self._motion_clear_task.cancel()
+        for task in list(self._door_relock_tasks.values()):
+            if not task.done():
+                task.cancel()
+        self._door_relock_tasks.clear()
         if not self.is_standalone_extension and self._runtime is not None:
             try:
                 await self._runtime.async_call("disconnect", {"entry_id": self.entry_id}, timeout=5.0)
@@ -1231,8 +1236,7 @@ class DoorbellHub:
                 ", ".join(details),
             )
             self.door_attributes[door_id] = attrs
-            self.door_states[door_id] = True
-            self.notify_entities()
+            self._pulse_door_unlocked(door_id)
             self._handle_trigger(
                 {
                     "name": "Door unlocked",
@@ -1242,9 +1246,6 @@ class DoorbellHub:
                 },
                 "video_intercom_event",
             )
-            await asyncio.sleep(2)
-            self.door_states[door_id] = False
-            self.notify_entities()
 
         match event_type:
             case VideoInterComEventType.UNLOCK_LOG:
@@ -1431,6 +1432,35 @@ class DoorbellHub:
     # Actions invoked by HA entities and services
     # ------------------------------------------------------------------
 
+    def _pulse_door_unlocked(self, door_id: int, duration: float = 2.0) -> None:
+        """Mark a momentary door relay unlocked briefly and auto-relock after duration seconds."""
+        prev = self._door_relock_tasks.pop(door_id, None)
+        if prev and not prev.done():
+            prev.cancel()
+        self.door_states[door_id] = True
+        self.notify_entities()
+
+        async def _relock() -> None:
+            try:
+                await asyncio.sleep(duration)
+                self.door_states[door_id] = False
+                self.notify_entities()
+            except asyncio.CancelledError:
+                pass
+            finally:
+                if self._door_relock_tasks.get(door_id) is asyncio.current_task():
+                    self._door_relock_tasks.pop(door_id, None)
+
+        self._door_relock_tasks[door_id] = self.hass.async_create_task(_relock())
+
+    def set_door_locked(self, door_id: int) -> None:
+        """Clear momentary unlocked state on a door relay (used by lock.lock / switch.turn_off)."""
+        prev = self._door_relock_tasks.pop(door_id, None)
+        if prev and not prev.done():
+            prev.cancel()
+        self.door_states[door_id] = False
+        self.notify_entities()
+
     async def async_unlock_door(self, door_id: int) -> None:
         _LOGGER.info("Received unlock command for %s door %d", self.config.name, door_id + 1)
         await self._runtime.async_call("unlock_door", {"entry_id": self.entry_id, "door_id": door_id})
@@ -1438,7 +1468,7 @@ class DoorbellHub:
         self.door_attributes[door_id] = {
             "last_unlocked": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         }
-        self.notify_entities()
+        self._pulse_door_unlocked(door_id)
 
     async def async_set_com(self, com_id: int, state: bool) -> None:
         _LOGGER.info(
