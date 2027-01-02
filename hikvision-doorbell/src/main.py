@@ -11,6 +11,7 @@ from doorbell import Doorbell, Registry
 from event import ConsoleHandler, EventManager
 from mqtt import MQTTHandler
 from mqtt_input import MQTTInput
+from virtual_indoor_mqtt import VirtualIndoorCoordinator
 from config import mqtt_config_from_supervisor
 from sdk.utils import SDKConfig, SDKError, loadSDK, setupSDK, shutdownSDK
 from loguru import logger
@@ -18,7 +19,15 @@ from loguru import logger
 from input import InputReader
 
 
-async def retry_connection(index, doorbell_config, sdk, doorbell_registry, mqtt_handler=None, mqtt_input=None):
+async def retry_connection(
+    index,
+    doorbell_config,
+    sdk,
+    doorbell_registry,
+    mqtt_handler=None,
+    mqtt_input=None,
+    virtual_indoor_coordinator: VirtualIndoorCoordinator | None = None,
+):
     """Background task that retries connection for a specific doorbell indefinitely"""
     while True:
         await asyncio.sleep(30) # Wait 30 seconds before retrying
@@ -46,6 +55,9 @@ async def retry_connection(index, doorbell_config, sdk, doorbell_registry, mqtt_
                 else:
                     from mqtt_input import MQTTInput
                     MQTTInput(mqtt_handler._mqtt_config, {index: doorbell})
+
+            if virtual_indoor_coordinator is not None:
+                await virtual_indoor_coordinator.async_add_linked_doorbell(doorbell_registry[index])
 
             logger.info(f"Doorbell {doorbell_config.name} is now ONLINE and armed.")
             break # Exit the loop once connected
@@ -93,6 +105,17 @@ async def main():
                     data['doorbells'] = []
             else:
                 data['doorbells'] = []
+
+            # VIRTUAL_INDOORS is an optional JSON string in .env for standalone SIP devices
+            virtual_indoors_json = os.getenv('VIRTUAL_INDOORS')
+            if virtual_indoors_json:
+                try:
+                    data['virtual_indoors'] = json.loads(virtual_indoors_json)
+                except json.JSONDecodeError as e:
+                    logger.error(f"Invalid VIRTUAL_INDOORS JSON in .env: {e}")
+                    data['virtual_indoors'] = []
+            else:
+                data['virtual_indoors'] = []
             
             # System from env - using __ delimiter
             data['system'] = {
@@ -119,6 +142,8 @@ async def main():
             data['system'] = {}
         if 'doorbells' not in data:
             data['doorbells'] = []
+        if 'virtual_indoors' not in data:
+            data['virtual_indoors'] = []
         
         # If mqtt is an empty dict, remove it (will be loaded from supervisor)
         if data.get('mqtt') == {}:
@@ -126,6 +151,8 @@ async def main():
 
         # Create config using Pydantic validation
         config = AppConfig(**data)
+        if config.virtual_indoors:
+            config.doorbells = [d for d in config.doorbells if d.ip.strip()]
         
         # MANUALLY LOAD MQTT FROM SUPERVISOR if not provided
         if config.mqtt is None:
@@ -169,22 +196,30 @@ async def main():
     # Remove the default handler installed by loguru (it redirects to stderr)
     logger.remove()
     logger.add(sys.stdout, colorize=True, level=config.system.log_level.value)
-    logger.debug('Importing Hikvision SDK')
-
-    # Setup the SDK
-    sdk = loadSDK()
-    logger.debug("Hikvision SDK loaded")
-    sdk_config: SDKConfig = {
-        "log_level": config.system.sdk_log_level,
-        "log_dir": "./SDKLogs"
-    }
-    setupSDK(sdk, sdk_config)
+    # Setup the SDK only when at least one SDK doorbell is configured
+    sdk = None
+    if config.doorbells:
+        logger.debug('Importing Hikvision SDK')
+        sdk = loadSDK()
+        logger.debug("Hikvision SDK loaded")
+        sdk_config: SDKConfig = {
+            "log_level": config.system.sdk_log_level,
+            "log_dir": "./SDKLogs"
+        }
+        setupSDK(sdk, sdk_config)
+    else:
+        logger.info("No SDK doorbells configured; skipping Hikvision SDK initialization (SIP-only mode)")
 
     doorbell_registry = Registry()
     failed_indices = []
     retry_tasks: list[asyncio.Task] = []
     mqtt_inst = None
     mqtt_input = None
+    virtual_indoor_coordinator = VirtualIndoorCoordinator(
+        mqtt_config=config.mqtt,
+        doorbell_configs=config.doorbells,
+        doorbell_registry=doorbell_registry,
+    )
 
     try:
         for index, doorbell_config in enumerate(config.doorbells):
@@ -198,46 +233,71 @@ async def main():
                 # START BACKGROUND TASK: Keep trying this specific doorbell
                 failed_indices.append(index)
 
-        event_manager = EventManager(
-            sdk,
-            doorbell_registry,
-            enable_exception_callback=any(doorbell.online_sensor for doorbell in config.doorbells),
-        )
-        console = ConsoleHandler()
-        event_manager.register_handler(console)
-
-        # If MQTT configuration is defined, register its event handler and its input manager
-        if config.mqtt:
-            mqtt_inst = MQTTHandler(config.mqtt, doorbell_registry)
-            event_manager.register_handler(mqtt_inst)
-            # Create the MQTT input to manage commands coming from HA
-            mqtt_input = MQTTInput(config.mqtt, doorbell_registry)
-
-        # Start listening for events
-        event_manager.start()
-
-        # Schedule retry tasks for devices that failed to authenticate at startup
-        for index in failed_indices:
-            retry_tasks.append(
-                asyncio.create_task(
-                    retry_connection(index, config.doorbells[index], sdk, doorbell_registry, mqtt_inst, mqtt_input)
-                )
+        if sdk is not None:
+            event_manager = EventManager(
+                sdk,
+                doorbell_registry,
+                enable_exception_callback=any(doorbell.online_sensor for doorbell in config.doorbells),
             )
+            console = ConsoleHandler()
+            event_manager.register_handler(console)
 
-        # Arm the ones that are online
-        for index, doorbell in list(doorbell_registry.items()):
-            try:
-                doorbell.setup_alarm()
-            except Exception as e:
-                logger.error(f"Failed to arm doorbell {index}: {e}")
-                doorbell.logout()
-                del doorbell_registry[index]
-                # Also start retry if arming fails
+            # If MQTT configuration is defined, register its event handler and its input manager
+            if config.mqtt:
+                mqtt_inst = MQTTHandler(config.mqtt, doorbell_registry)
+                event_manager.register_handler(mqtt_inst)
+                # Create the MQTT input to manage commands coming from HA
+                mqtt_input = MQTTInput(config.mqtt, doorbell_registry)
+
+            # Start listening for events
+            event_manager.start()
+
+            # Schedule retry tasks for devices that failed to authenticate at startup
+            for index in failed_indices:
                 retry_tasks.append(
                     asyncio.create_task(
-                        retry_connection(index, config.doorbells[index], sdk, doorbell_registry, mqtt_inst, mqtt_input)
+                        retry_connection(
+                            index,
+                            config.doorbells[index],
+                            sdk,
+                            doorbell_registry,
+                            mqtt_inst,
+                            mqtt_input,
+                            virtual_indoor_coordinator,
+                        )
                     )
                 )
+
+            # Arm the ones that are online
+            for index, doorbell in list(doorbell_registry.items()):
+                try:
+                    doorbell.setup_alarm()
+                except Exception as e:
+                    logger.error(f"Failed to arm doorbell {index}: {e}")
+                    doorbell.logout()
+                    del doorbell_registry[index]
+                    # Also start retry if arming fails
+                    retry_tasks.append(
+                        asyncio.create_task(
+                            retry_connection(
+                                index,
+                                config.doorbells[index],
+                                sdk,
+                                doorbell_registry,
+                                mqtt_inst,
+                                mqtt_input,
+                                virtual_indoor_coordinator,
+                            )
+                        )
+                    )
+
+            # Start linked Virtual Indoor extensions/stations for online SDK devices
+            for doorbell in list(doorbell_registry.values()):
+                await virtual_indoor_coordinator.async_add_linked_doorbell(doorbell)
+
+        # Start standalone Virtual Indoor extensions/stations (no SDK required)
+        for vi_cfg in config.virtual_indoors:
+            await virtual_indoor_coordinator.async_add_standalone(vi_cfg)
 
         # Create reader to receive commands from STDIN
         input_reader = InputReader(doorbell_registry)
@@ -260,6 +320,7 @@ async def main():
             task.cancel()
         if retry_tasks:
             await asyncio.gather(*retry_tasks, return_exceptions=True)
+        await virtual_indoor_coordinator.async_shutdown()
         if mqtt_inst is not None:
             mqtt_inst.close()
         if mqtt_input is not None:
@@ -270,7 +331,8 @@ async def main():
             except Exception as logout_err:
                 logger.debug(f"Error logging out doorbell: {logout_err}")
         doorbell_registry.clear()
-        shutdownSDK(sdk)
+        if sdk is not None:
+            shutdownSDK(sdk)
 
 
 def signal_handler(task: asyncio.Task):

@@ -33,6 +33,7 @@ Both the MQTT App and the Custom Component expose your Hikvision outdoor and ind
 
 - **Real-Time Events & Sensors:** Incoming doorbell ring / call state, missed calls, motion detection, door unlock / access control events (card, face, fingerprint, PIN, indoor unlock), tamper & zone alarms, and device online/offline status.
 - **Door & Call Control:** Unlock doors and indoor COM relays, answer / reject / hang up calls, initiate intercom calls, and reboot stations.
+- **Virtual Indoor Extensions & Stations (SIP):** Register Home Assistant as a virtual Hikvision indoor extension (on a primary indoor panel) or virtual primary indoor station (directly on an outdoor station, with optional HTTP port-80 auto-provisioning — no SDK or iVMS-4200 required) for instant SIP ring/originator sensors, call history (`Last call result`), and SIP Answer/Reject/Hangup controls. Available in both the MQTT App and the Custom Component (the Custom Component additionally provides a **live SIP Camera with Two-Way Audio**).
 - **Snapshots & Live Video:** Automatic snapshots on ring and unlock/authentication events, on-demand snapshot capture, plus a **live Camera entity with Two-Way Audio** (Custom Component).
 - **Audio & Device Settings:** Output & talk volume sliders, outdoor motion detection switch & sensitivity slider, outdoor backlight mode (`on` / `off` / `auto`), and indoor station scenes (Home, Away, Sleep, Custom).
 - **Notices & Announcements:** Send text and image notices directly to indoor stations, and broadcast audio messages.

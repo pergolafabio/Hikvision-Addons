@@ -100,6 +100,32 @@ class AppConfig(GoodConf):
         call_state_poll: Optional[int] = None
         scene_state_poll: Optional[int] = 15
         alarm_state_poll: Optional[int] = 15
+        register_indoor_extension: Optional[bool] = False
+        register_virtual_indoor: Optional[bool] = False
+        extension_reregister_interval: Optional[int] = 5
+
+    class VirtualIndoor(BaseModel):
+        name: str = Field(description="Custom name of the standalone virtual indoor SIP device")
+        ip: str = Field(description="IP address of the primary indoor station (extension mode) or outdoor station (station mode)")
+        mode: str = Field(default="extension", description="'extension' (on primary indoor station) or 'station' (directly on outdoor station)")
+        sip_port: Optional[int] = 5065
+        reg_number: Optional[str] = None
+        serial_number: Optional[str] = None
+        password: Optional[str] = ""
+        reregister_interval: Optional[int] = 5
+        auto_provision_http: Optional[bool] = False
+        http_port: Optional[int] = 80
+        http_username: Optional[str] = "admin"
+        http_password: Optional[str] = ""
+        local_ip: Optional[str] = None
+
+        @field_validator("mode", mode="before")
+        @classmethod
+        def validate_mode(cls, v):
+            val = str(v or "extension").strip().lower()
+            if val not in ("extension", "station"):
+                raise ValueError("mode must be 'extension' or 'station'")
+            return val
 
     class HomeAssistant(BaseModel):
         url: AnyHttpUrl = Field(description="Base url of Home Assistant")
@@ -137,6 +163,10 @@ class AppConfig(GoodConf):
             return level
 
     doorbells: list[Doorbell] = Field(default_factory=list, description="List of doorbells to connect to")
+    virtual_indoors: list[VirtualIndoor] = Field(
+        default_factory=list,
+        description="Optional list of standalone SIP virtual indoor extensions or stations (no SDK required)",
+    )
     home_assistant: Optional[HomeAssistant] = None 
     # Use a factory function to automatically load the MQTT configuration using the supervisor API, if MQTT is available
     mqtt: Optional[MQTT] = None

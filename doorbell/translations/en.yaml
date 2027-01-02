@@ -64,6 +64,78 @@ configuration:
         name: Alarm State Poll Interval
         description: >-
           (optional) Make the alarm state poll every x sec, default to 15, scene toggle needs to be enabled to activate the polling
+      register_indoor_extension:
+        name: Register Virtual Indoor Extension (SIP)
+        description: >-
+          (optional, primary indoor panels only) Auto-creates a virtual indoor extension via SDK ISAPI and registers over SIP (UDP port 5060 must be free) to receive instant ring/originator events and SIP Answer/Reject/Hangup controls.
+      register_virtual_indoor:
+        name: Register Virtual Indoor Station (SIP)
+        description: >-
+          (optional, outdoor stations only) Auto-creates a primary virtual indoor station via SDK ISAPI (10010110001+) and registers over SIP (UDP port 5060 must be free) to receive instant ring/originator events and SIP Answer/Reject/Hangup controls.
+      extension_reregister_interval:
+        name: Virtual Indoor Re-register Interval (minutes)
+        description: >-
+          (optional) How often the virtual indoor extension/station renews its SIP registration (1-60 minutes, default 5).
+  virtual_indoors:
+    name: Standalone Virtual Indoor Devices (SIP, no SDK required)
+    description: >-
+      Optional list of standalone SIP virtual indoor extensions (on a primary indoor station) or virtual indoor stations (directly on an outdoor station). UDP port 5060 must be free on the host.
+    item:
+      name: Virtual Indoor Device
+      description: A standalone SIP virtual indoor extension or station.
+    fields:
+      name:
+        name: Name
+        description: >-
+          Device name shown in Home Assistant via MQTT Discovery.
+      ip:
+        name: Target Station IP Address
+        description: >-
+          IP address of your primary indoor station (mode: extension) or outdoor station (mode: station).
+      mode:
+        name: Mode
+        description: >-
+          'extension' to register as an indoor extension on a primary indoor station (default), or 'station' to register directly on an outdoor station as a primary indoor station.
+      sip_port:
+        name: SIP Server Port
+        description: >-
+          (optional) Hikvision SIP registration port on the target station (default 5065).
+      reg_number:
+        name: SIP Registration Number
+        description: >-
+          (optional) SIP number (defaults to 10000000005 for extension mode or 10010110001 for station mode).
+      serial_number:
+        name: Virtual Serial Number
+        description: >-
+          (optional) Virtual device serial (defaults to Q12345678 for extension mode or J11222333 for station mode).
+      password:
+        name: SIP Registration Password
+        description: >-
+          SIP registration password configured in iVMS-4200 (optional when auto_provision_http is enabled in station mode).
+      reregister_interval:
+        name: Re-register Interval (minutes)
+        description: >-
+          (optional) How often to renew SIP registration (1-60 minutes, default 5).
+      auto_provision_http:
+        name: Auto-register on Outdoor Station (HTTP port 80, no iVMS-4200)
+        description: >-
+          (optional, station mode only) Automatically creates the virtual indoor station on the outdoor unit over HTTP ISAPI (port 80) and picks the next free room if Room 1 is taken.
+      http_port:
+        name: Outdoor HTTP Port
+        description: >-
+          (optional) HTTP ISAPI port on the outdoor station when auto_provision_http is enabled (default 80).
+      http_username:
+        name: Outdoor Admin Username
+        description: >-
+          (optional) Admin username for HTTP ISAPI provisioning (default admin).
+      http_password:
+        name: Outdoor Admin Password
+        description: >-
+          (optional) Admin password for HTTP ISAPI provisioning when auto_provision_http is enabled.
+      local_ip:
+        name: Local LAN IP Override
+        description: >-
+          (optional) Override the local IP advertised in SIP Contact headers (only needed for bridged Docker setups without host networking).
   system:
     name: System
     description: >-

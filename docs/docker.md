@@ -64,6 +64,63 @@ secrets:
     file: ./doorbells_config.json   # path on the host
 ```
 
+## Virtual Indoor Extensions & Stations (SIP) in Docker
+
+Existing standalone Docker configurations require **no changes** — Virtual Indoor support is completely opt-in.
+
+When you enable a Virtual Indoor device (either via `register_indoor_extension` / `register_virtual_indoor` inside `DOORBELLS`, or via the optional `VIRTUAL_INDOORS` environment variable), Hikvision sends incoming SIP `INVITE` packets to **UDP port `5060`**. Make sure UDP `5060` is free on your Docker host and use one of the two networking setups below:
+
+### Option A: Host networking (Recommended)
+
+`network_mode: host` lets the container bind UDP `5060` directly on the host and automatically detect the real LAN IP:
+
+```yaml
+services:
+  doorbell:
+    image: ghcr.io/pergolafabio/hikvision-doorbell:latest
+    network_mode: host
+    env_file:
+      - development.env
+    tty: true
+```
+
+Example `development.env` using a linked extension on an SDK indoor panel, a standalone SIP extension, or a standalone outdoor virtual indoor station (with HTTP port 80 auto-registration — no SDK and no iVMS-4200 required):
+
+```env
+# Linked virtual indoor extension on an SDK indoor station (optional):
+DOORBELLS=[{"name":"Outdoor", "ip": "192.168.0.70", "username": "admin", "password": "xxx"}, {"name":"Indoor", "ip": "192.168.0.71", "username": "admin", "password": "xxx", "register_indoor_extension": true}]
+
+# Standalone Virtual Indoor SIP devices (optional; omit DOORBELLS completely to run in SIP-only mode without loading HCNetSDK):
+# 1) Standalone extension on a primary indoor station (registered in iVMS-4200 first):
+# VIRTUAL_INDOORS=[{"name":"Virtual Extension", "ip": "192.168.0.71", "mode": "extension", "reg_number": "10000000005", "serial_number": "Q12345678", "password": "sip_password"}]
+# 2) Standalone virtual indoor station directly on an outdoor station (auto-provisioned over HTTP port 80):
+VIRTUAL_INDOORS=[{"name":"Front Door Virtual Indoor", "ip": "192.168.0.70", "mode": "station", "auto_provision_http": true, "http_username": "admin", "http_password": "xxx"}]
+
+MQTT__HOST=192.168.0.17
+MQTT__USERNAME=admin
+MQTT__PASSWORD=xxx
+SYSTEM__LOG_LEVEL=INFO
+SYSTEM__SDK_LOG_LEVEL=NONE
+```
+
+### Option B: Bridged networking (Port mapping + `local_ip`)
+
+If you cannot use `network_mode: host` (for example on Docker Desktop or Synology bridge mode), map UDP `5060` and pass your Docker host's LAN IP via `local_ip`:
+
+```yaml
+services:
+  doorbell:
+    image: ghcr.io/pergolafabio/hikvision-doorbell:latest
+    ports:
+      - "5060:5060/udp"
+    environment:
+      - VIRTUAL_INDOORS=[{"name":"Front Door Virtual Indoor", "ip": "192.168.0.70", "mode": "station", "auto_provision_http": true, "http_username": "admin", "http_password": "xxx", "local_ip": "192.168.0.50"}]
+      - MQTT__HOST=192.168.0.17
+      - MQTT__USERNAME=admin
+      - MQTT__PASSWORD=xxx
+      - SYSTEM__LOG_LEVEL=INFO
+```
+
 
 ## Dockerhub
 

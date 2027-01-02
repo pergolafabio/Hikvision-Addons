@@ -1,6 +1,6 @@
 name: Hikvision Doorbell (Beta)
 description: Connect your Hikvision doorbells to Home Assistant (Beta version)
-version: '3.0.0-beta.180'
+version: '3.0.0-beta.181'
 image: ghcr.io/pergolafabio/hikvision-doorbell
 slug: hikvision_doorbell_beta
 url: https://github.com/pergolafabio/Hikvision-Addons/tree/main/doorbell_beta
@@ -12,6 +12,7 @@ stage: experimental
 startup: application
 boot: auto
 stdin: true
+host_network: true
 homeassistant_api: true
 map:
   - media:rw
@@ -29,6 +30,7 @@ options:
       privacy_mode: false
       scenes: false
       online_sensor: false
+  virtual_indoors: []
   system:
     log_level: INFO
     sdk_log_level: NONE
@@ -51,6 +53,23 @@ schema:
       call_state_poll: "int?"
       scene_state_poll: "int?"
       alarm_state_poll: "int?"
+      register_indoor_extension: "bool?"
+      register_virtual_indoor: "bool?"
+      extension_reregister_interval: "int?"
+  virtual_indoors:
+    - name: str
+      ip: str
+      mode: match(^extension|station$)?
+      sip_port: "int?"
+      reg_number: "str?"
+      serial_number: "str?"
+      password: "str?"
+      reregister_interval: "int?"
+      auto_provision_http: "bool?"
+      http_port: "int?"
+      http_username: "str?"
+      http_password: "str?"
+      local_ip: "str?"
   system:
     log_level: match(^ERROR|WARNING|INFO|DEBUG$)
     sdk_log_level: match(^NONE|ERROR|INFO|DEBUG$)?

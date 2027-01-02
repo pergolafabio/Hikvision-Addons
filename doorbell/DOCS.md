@@ -28,6 +28,9 @@ For each of your doorbells, repeat the following configuration:
 | call_state_poll | 5             | (optional) Make the call state poll every 5 sec, for devices that dont support the ringing event, devices for example running 3.7.x or newer... 
 | scene_state_poll | 15           | (optional) Make the scene state poll every 15 sec if scenes are enabled
 | alarm_state_poll | 15           | (optional) Make the alarm state poll every 15 sec if scenes are enabled
+| register_indoor_extension | false | (optional, primary indoor panels only) Auto-provisions a linked Virtual Indoor Extension via SDK ISAPI and registers over SIP (UDP 5060) for instant ring/originator events and SIP Answer/Reject/Hangup controls
+| register_virtual_indoor | false | (optional, outdoor stations only) Auto-provisions a linked Virtual Indoor Station (`10010110001+`) via SDK ISAPI and registers over SIP (UDP 5060) for instant ring/originator events and SIP Answer/Reject/Hangup controls
+| extension_reregister_interval | 5 | (optional) SIP registration renewal interval in minutes (1–60) for linked virtual indoor devices
 
 
 #### Example config
@@ -45,8 +48,69 @@ The following configuration setups two doorbells, named `Front door` and `Rear d
   password: password
   scenes: true
   call_state_poll: 5
+  register_indoor_extension: true
 
 ```
+
+### Virtual Indoor Extensions & Stations (SIP)
+
+Home Assistant can register itself as a **virtual Hikvision indoor extension** (on a primary indoor station) or a **virtual primary indoor station** (directly on an outdoor station) over SIP. This is especially useful when your intercom does not emit SDK ring events (e.g. newer `3.7.x+` firmware) or does not support SDK Answer/Reject/Hangup commands without Hik-Connect.
+
+> **Requirements & Note:**
+> - **UDP port `5060`** must be free on the Home Assistant host (Hikvision sends incoming SIP `INVITE` messages to port `5060`; the app uses `host_network: true` so it binds directly to the host LAN IP and only opens UDP `5060` when at least one virtual indoor device is configured).
+> - Because this app communicates via **MQTT**, it provides instant SIP ring/originator sensors, call history (`Last call result`), events, and SIP Answer/Reject/Hangup buttons. For a **native live SIP Camera with Two-Way Audio**, use the [Hikvision Doorbell Custom Component](https://github.com/pergolafabio/hikvision-doorbell).
+
+There are two ways to configure Virtual Indoor devices:
+
+1. **Linked to an SDK device** (under `doorbells:` above):
+   - Set `register_indoor_extension: true` on a **primary indoor station** (auto-creates an extension channel over SDK ISAPI), or
+   - Set `register_virtual_indoor: true` on an **outdoor station** (auto-creates a primary indoor station channel `10010110001+` over SDK ISAPI).
+2. **Standalone (no SDK required)** under `virtual_indoors:`:
+   - If you only configure `virtual_indoors:` (with `doorbells:` empty), the app runs in **SIP-only mode** and skips loading the Hikvision SDK completely.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| name | | Device name shown in Home Assistant via MQTT Discovery |
+| ip | | IP address of the primary indoor station (`mode: extension`) or outdoor station (`mode: station`) |
+| mode | `extension` | `extension` (register on a primary indoor station) or `station` (register directly on an outdoor station) |
+| sip_port | `5065` | (optional) Target station SIP registration port |
+| reg_number | `10000000005` / `10010110001` | (optional) SIP number (`10000000005` for `extension`, `10010110001` for `station`; use `10010110002` if Room 1 is already taken manually) |
+| serial_number | `Q12345678` / `J11222333` | (optional) Virtual device serial number |
+| password | | SIP registration password configured in iVMS-4200 (optional when `auto_provision_http: true` in `station` mode — auto-generated if omitted) |
+| reregister_interval | `5` | (optional) SIP registration renewal interval in minutes (1–60) |
+| auto_provision_http | `false` | (optional, `station` mode only) Automatically creates and cleans up the virtual indoor station on the outdoor unit via HTTP ISAPI (port 80) — no iVMS-4200 and no SDK required; automatically picks the next free room if Room 1 is occupied |
+| http_port | `80` | (optional) Outdoor station HTTP ISAPI port when `auto_provision_http: true` |
+| http_username | `admin` | (optional) Outdoor station admin username when `auto_provision_http: true` |
+| http_password | | (optional) Outdoor station admin password when `auto_provision_http: true` |
+| local_ip | | (optional) Override local LAN IP advertised in SIP `Contact` headers (only needed for bridged Docker containers without `network_mode: host`) |
+
+#### Example `virtual_indoors` config
+```yaml
+virtual_indoors:
+  # Option 1: Standalone indoor extension registered on a primary indoor station (added in iVMS-4200 first)
+  - name: "Living Room Virtual Extension"
+    ip: 192.168.0.71
+    mode: extension
+    reg_number: "10000000005"
+    serial_number: "Q12345678"
+    password: "your_sip_reg_password"
+
+  # Option 2: Standalone primary indoor station directly on an outdoor station (auto-provisioned via HTTP port 80, no iVMS-4200 needed)
+  - name: "Front Door Virtual Indoor"
+    ip: 192.168.0.70
+    mode: station
+    auto_provision_http: true
+    http_username: admin
+    http_password: "outdoor_admin_password"
+```
+
+#### Entities created per Virtual Indoor device
+- `Connected` (diagnostic `binary_sensor`) & `Registration status` (diagnostic `sensor`) with channel, SIP number, serial, and last registration attributes
+- `Call state` (`sensor`: `idle`, `ringing`, `answered`, `rejected`, `hangup`) with full originator attributes (`originator`, `originator_name`, `originator_number`, `originator_ip`, `call_id`, `active_call_count`, `active_calls`, `door_floor`, `door_type`, `lock_num`) and last-call summary
+- `Last call result` (enum `sensor`: `answered`, `rejected`, `missed`) with `start_time`, `end_time`, `duration`, `talk_duration`, and `originator` attributes
+- `Last activity` (diagnostic `sensor`) logging ISAPI provisioning, SIP registration, incoming callers, call durations, and errors
+- `Ring` & `Extension event` (`event` entities)
+- `Answer call`, `Reject call`, `Hangup call`, and `Re-register` (`button` entities; Answer/Reject/Hangup also accept an optional `call_id` or `{"call_id": "..."}` MQTT payload when targeting a specific active call)
 
 ### System
 The following system settings are available:

@@ -26,6 +26,7 @@ You feedback is very welcome! If you have any doubt, would like to report an iss
 - Remote actions such as **answering**/**rejecting** the call, **hanging** up.
 
    _This can be exploited in an HA automation. When for example a Zigbee door sensor signals a door opened, the ringing on the indoor stations and on the Hik-Connect devices is stopped. See the documentation for more details._
+- **Virtual Indoor Extensions & Stations (SIP)**: register Home Assistant as a virtual indoor extension on a primary indoor panel (or directly on an outdoor station, with optional HTTP port-80 auto-provisioning and **SIP-only mode** requiring no SDK) to receive instant SIP ring/originator sensors, `Last call result` call history, and reliable SIP Answer / Reject / Hangup buttons — even on firmware or devices where SDK ring events or call controls don't work. *(Note: native live SIP Camera + Two-Way Audio requires the Custom Component.)*
 - **Manage users & badges** on supported outdoor stations (create, edit, and delete users, assign multiple badges, choose Lock 1 or Lock 2, and set validity date/time ranges)
 - **Manage public door passwords** on supported outdoor stations (`Public 1`–`Public 16`, Lock 1 or Lock 2, and remarks)
 - **Send notices** (text and optional JPEG image) to indoor stations

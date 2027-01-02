@@ -1,5 +1,17 @@
 # Changelog
 
+## 3.0.0-beta.181 - 2027-01-02
+
+### Added
+
+- **Virtual Indoor Extensions & Stations (SIP)** — migrated from the Custom Component into the MQTT App with full MQTT Discovery and zero breaking changes for existing HA App or standalone Docker setups:
+  - **Linked mode** (optional flags under `doorbells:`): enable `register_indoor_extension: true` on a primary indoor panel or `register_virtual_indoor: true` on an outdoor station (with optional `extension_reregister_interval`) to auto-provision the IOT channel over SDK ISAPI and register via SIP
+  - **Standalone mode** (optional `virtual_indoors:` list in config, or `VIRTUAL_INDOORS` JSON env var in standalone Docker): add standalone SIP extensions (`mode: extension`, on a primary indoor panel) or standalone primary indoor stations (`mode: station`, directly on an outdoor station) — with optional `auto_provision_http: true` over HTTP port 80 (no SDK and no iVMS-4200 required). When `doorbells:` is empty, the app runs in **SIP-only mode** and skips loading HCNetSDK completely
+  - **MQTT Discovery entities**: `Connected` (diagnostic binary sensor), `Registration status` (diagnostic sensor), `Call state` (with full SIP originator details from SDP `c=`, multi-call tracking, and door attributes), `Last call result` (`answered` / `rejected` / `missed` enum sensor with duration & talk duration), `Last activity` diagnostic sensor, `Ring` & `Extension event` entities, plus SIP `Answer call`, `Reject call`, `Hangup call`, and `Re-register` buttons (call buttons also accept an optional `call_id` MQTT payload)
+  - Shared process-wide UDP `5060` SIP dispatcher (only bound when at least one virtual indoor device is configured), Hikvision `<sipMsg>` XML replies, RFC 3581 `rport`, `401` auth lockout backoff, and ACK-wait + G.711 silence before `BYE`
+  - Enabled `host_network: true` in `config.yaml` so the HA App can bind UDP `5060` directly on the host LAN IP (plus optional `local_ip` override for bridged standalone Docker setups)
+  - Updated `doorbell/DOCS.md`, `doorbell/README.md`, `README.md`, and `docs/docker.md` with configuration tables and Docker Compose / `.env` examples
+
 ## 3.0.0-beta.180 - 2026-12-15
 
 ### Added
